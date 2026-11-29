@@ -39,7 +39,7 @@ the current install. **A BLOCK means stop here**; the host stays on v2.
 
 Watch for these lines:
 
-- `netplan: bridge br0 over ... (adoption required)`: step 4 is needed.
+- `netplan: bridge br0 over ... (adoption required)`: do step 4.
 - `OPERATOR-CONSOLE REQUIRED`: management appears to use the bridge. Do not
   continue without console access.
 
@@ -53,25 +53,25 @@ Installing `libreqos` stops the v2 daemons. If the install is refused on a
 BLOCK, restart the v2 daemons and fix the block before retrying. Your v2
 configs are read in place, never rewritten.
 
-## 4. Adopt the Linux bridge
+## 4. Take the dataplane ports out of the v2 Linux bridge
 
-Run the network-mode adoption in `sudo lqos_setup tui` (or the WebUI). It
-removes the bridge from netplan as a reversible change. **Write down the backup
-id it prints**; the rollback needs it. If you lose it, list the stored backups
-(newest in `last_backup_id`, the others in `recent_backups`):
+v3 does not use a Linux bridge: the DPDK bridge takes the two dataplane ports
+over. Setup does **not** edit netplan.
 
-```bash
-sudo /opt/libreqos/src/bin/lqos_netplan_helper status
-```
+- **If management is on the v2 bridge** (it has an IP address), move
+  management to another port first. Binding takes the dataplane ports away
+  from the kernel, and anything that rides on them stops.
+- **Then remove the v2 bridge from netplan.** Delete the bridge and its member
+  entries from the file that defines them (often `/etc/netplan/libreqos.yaml`).
+  Keep a copy of the file, then run `sudo netplan apply`.
 
-Then check that management still answers before you go on.
+A leftover bridge with no address is harmless: it loses its members when the
+ports are bound. Removing it keeps netplan tidy.
 
 ## 5. Finish setup
 
 Continue in `lqos_setup tui`: pick the NIC pair and activate. The services then
-start, and `libreqos-bridge-bind.service` binds the dataplane NICs to DPDK. The
-bind is refused while a NIC is still in a netplan bridge; if you see that error,
-the adoption did not take, or another netplan file still owns the NIC.
+start, and `libreqos-bridge-bind.service` binds the dataplane NICs to DPDK.
 
 ## 6. Check the migrated configuration
 
@@ -97,13 +97,8 @@ shows the bridge attached, and that traffic is shaped.
 
 ## 8. Roll back if needed
 
-1. Restore the netplan adoption backup (its id is from step 4, or from
-   `lqos_netplan_helper status`) so the bridge is back. This restores the saved
-   netplan files and runs `netplan apply`, so use the console:
-
-   ```bash
-   sudo /opt/libreqos/src/bin/lqos_netplan_helper rollback <backup-id>
-   ```
+1. Put the v2 bridge back in netplan from the copy you kept in step 4, then
+   run `sudo netplan apply`. Use the console: this changes host networking.
 2. Run the rollback, using a saved v2 `.deb` or the v2 archive:
 
    ```bash

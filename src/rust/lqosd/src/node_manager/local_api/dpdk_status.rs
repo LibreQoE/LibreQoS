@@ -227,7 +227,7 @@ fn read_bridge_env() -> BTreeMap<String, String> {
 
 /// The bridge's autobalance default when `bridge.env` does not set the key.
 /// Mirrors `placement_autobalance_enabled()` in `bridge_rs/src/config.rs`
-/// (DEFAULT OFF since docs/autobalance_default_off_card.md); change both together.
+/// (DEFAULT OFF since the 2026-11-27 driver call); change both together.
 pub(crate) const AUTOBALANCE_DEFAULT: bool = false;
 
 /// The EFFECTIVE autobalance posture: the configured value, else the default.
@@ -635,8 +635,8 @@ fn now_unix() -> u64 {
 mod tests {
     use super::*;
 
-    /// docs/autobalance_default_off_card.md: an absent key reports OFF, never
-    /// "unknown" or on; an explicit value wins.
+    /// Driver call 2026-11-27 (default OFF): an absent key reports OFF, never
+    /// "unknown"; an explicit value wins.
     #[test]
     fn effective_autobalance_defaults_off_and_respects_the_configured_value() {
         assert!(!AUTOBALANCE_DEFAULT);

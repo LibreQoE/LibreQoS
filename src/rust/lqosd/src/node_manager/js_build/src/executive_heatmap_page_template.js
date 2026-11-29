@@ -20,7 +20,7 @@ import {t, tAttr} from "./i18n/index.js";
 const DEFAULT_PAGE_SIZE = 50;
 const PAGE_REFRESH_MS = 5000;
 
-// translatable: false — "Retransmit" "Download" "Upload" "Site" "Circuit" "Asn" — the heatmap API request tokens (metric and entity_kinds) the server matches, never rendered
+// translatable: false — "Retransmit" "Download" "Upload" "Site" "Circuit" — the heatmap API request tokens (metric and entity_kinds) the server matches, never rendered
 const metricConfigs = {
     rtt: {
         title: () => t("executive.heatmap.title.rtt"),
@@ -183,7 +183,7 @@ function renderHeatmapTable(targetId, metricKey) {
     const state = {
         query: {
             metric: cfg.metric,
-            entity_kinds: ["Site", "Circuit", "Asn"],
+            entity_kinds: ["Site", "Circuit"],
             page: 0,
             page_size: DEFAULT_PAGE_SIZE,
             sort: "LatestValue",
@@ -205,22 +205,17 @@ function renderHeatmapTable(targetId, metricKey) {
         const body = (data?.rows || []).map((row) => renderMetricRow(cfg, metricKey, row)).join("");
 
         const html = `
-            <div class="card shadow-sm">
-                <div class="card-body">
-                    <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-2">
-                        <div class="exec-section-title mb-0"><i class="fas ${cfg.icon} me-2 text-primary"></i>${cfg.title()}</div>
-                        <div class="d-flex align-items-center gap-2">
-                            <span class="small text-muted">${t("common.state.updated", {time: formatTime(generatedAt)})}</span>
-                            <button class="btn btn-sm btn-outline-secondary" ${hasPrev ? `data-exec-page="${page - 1}"` : "disabled"}>${t("common.page.prev")}</button>
-                            <span class="small text-muted">${t("common.page.position", {page: page + 1, pages: totalPages})}</span>
-                            <button class="btn btn-sm btn-outline-secondary" ${hasNext ? `data-exec-page="${page + 1}"` : "disabled"}>${t("common.page.next")}</button>
-                        </div>
-                    </div>
-                    <p class="text-muted small mb-3">${cfg.description()}</p>
-                    ${renderLegend(cfg)}
-                    <div class="exec-heat-rows" role="list">${body || `<div class="text-muted small">${t("executive.page.no_rows")}</div>`}</div>
+            <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3">
+                <p class="text-muted small mb-0">${cfg.description()}</p>
+                <div class="d-flex align-items-center gap-2">
+                    <span class="small text-muted">${t("common.state.updated", {time: formatTime(generatedAt)})}</span>
+                    <button class="btn btn-sm btn-outline-secondary" ${hasPrev ? `data-exec-page="${page - 1}"` : "disabled"}>${t("common.page.prev")}</button>
+                    <span class="small text-muted">${t("common.page.position", {page: page + 1, pages: totalPages})}</span>
+                    <button class="btn btn-sm btn-outline-secondary" ${hasNext ? `data-exec-page="${page + 1}"` : "disabled"}>${t("common.page.next")}</button>
                 </div>
             </div>
+            ${renderLegend(cfg)}
+            <div class="exec-heat-rows" role="list">${body || `<div class="text-muted small">${t("executive.page.no_rows")}</div>`}</div>
         `;
         replaceHeatmapHtml(target, html, (nextHtml) => {
             disposeTooltipsWithin(target);

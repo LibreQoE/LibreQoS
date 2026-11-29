@@ -6,7 +6,8 @@ import {t} from "../i18n/index.js";
 import {cakeLegendFormatter, cakeSeriesDisplay} from "./cake_tin_labels.mjs";
 export {cakeLegendFormatter};
 
-export const CAKE_CHART_WINDOW_SECONDS = 180;
+import {CAKE_CHART_WINDOW_SECONDS, cakeHistoryWindow} from "./cake_history_window.mjs";
+export {CAKE_CHART_WINDOW_SECONDS, cakeHistoryWindow};
 
 export function cakeChartXAxis(windowSize = CAKE_CHART_WINDOW_SECONDS) {
     const labels = new Array(windowSize).fill("");
@@ -181,7 +182,9 @@ export function cakeTooltip(unitFormatter) {
 }
 
 export function formatCakeBytes(value) {
-    return `${scaleNumber(Math.abs(toNumber(value, 0)), 1)}B`;
+    const n = Math.abs(toNumber(value, 0));
+    if (n >= 1000) return `${scaleNumber(n, 1)}B`;
+    return `${Math.round(n)}B`;
 }
 
 export function formatCakeBitsPerSecond(value) {
@@ -189,7 +192,10 @@ export function formatCakeBitsPerSecond(value) {
 }
 
 export function formatCakePackets(value) {
-    return `${scaleNumber(Math.abs(toNumber(value, 0)), 0)} pkts`;
+    const n = Math.abs(toNumber(value, 0));
+    if (n >= 1000) return `${scaleNumber(n, 1)} pkts`;
+    if (n >= 10) return `${Math.round(n)} pkts`;
+    return `${trimTrailingZeros(n.toFixed(2))} pkts`;
 }
 
 export function formatCakeMillisecondsFromUs(value) {
@@ -264,26 +270,3 @@ export function cakePerDirectionOption(msg, titleText, field, unitFormatter) {
     };
 }
 
-export function cakeHistoryWindow(msg, windowSize = CAKE_CHART_WINDOW_SECONDS) {
-    if (!msg || !Array.isArray(msg.history) || msg.history.length === 0) {
-        return new Array(windowSize).fill(null);
-    }
-
-    const historySize = msg.history.length;
-    const historyHead = Number.isFinite(msg.history_head) ? msg.history_head : 0;
-    const ordered = [];
-
-    for (let i = historyHead; i < historySize; i++) {
-        ordered.push(msg.history[i]);
-    }
-    for (let i = 0; i < historyHead; i++) {
-        ordered.push(msg.history[i]);
-    }
-
-    const available = ordered.slice(-Math.min(windowSize, ordered.length));
-    if (available.length >= windowSize) {
-        return available;
-    }
-
-    return new Array(windowSize - available.length).fill(null).concat(available);
-}

@@ -7,17 +7,18 @@ host.
 
 | Unit | Role | Starts |
 |---|---|---|
+| `libreqos-hugepages-numa` | reserves 2 MiB hugepages on the dataplane NIC's NUMA node (and zeroes others), scaling from 6 GiB up with circuit count | at boot |
 | `libreqos-setup` | one-shot hugepage/NIC check | first |
 | `libreqos-lqosd` | control plane, local API, WebUI | after setup |
 | `libreqos-bridge` | DPDK dataplane (shaping) | after lqosd |
 | `libreqos-scheduler` | integrations (including UISP) | after lqosd |
-| `libreqos-power` | power-profile helper | on demand |
+| `libreqos-power` | applies the configured CPU power profile | at boot |
 
 The `libreqos` package provides all of these except `libreqos-bridge`, which
 comes from `libreqos-dataplane`. The node API at `/api/v3` is part of `lqosd`.
 
 ```bash
-systemctl status libreqos-setup libreqos-lqosd libreqos-bridge libreqos-scheduler libreqos-power
+systemctl status libreqos-hugepages-numa libreqos-setup libreqos-lqosd libreqos-bridge libreqos-scheduler libreqos-power
 ```
 
 Stopping `lqosd` does not stop shaping: the bridge keeps the last applied
@@ -42,11 +43,17 @@ channels live. The same data is in `/run/libreqos/seam_state.json`.
 - **`/etc/libreqos/bridge.conf`**: typed JSON bridge config. An unknown key
   stops the bridge from starting.
 
-Do not edit the generated files under `/etc/libreqos/bridge.env.d/`.
+Do not edit the generated `50-*.conf` files under `/etc/libreqos/bridge.env.d/`
+(such as `50-ports.conf`). You may place custom operator drop-ins under
+`/etc/libreqos/bridge.env.d/60-*.conf`.
 
-Switching the queue mode between `shape` and `observe` (the **Queue Mode**
-toggle in the WebUI) does not need a bridge restart. LibreQoS re-syncs and
-applies the change; the bridge keeps running and traffic is not interrupted.
+Switching the bridge between `shape` and `observe` mode is controlled by
+`bridge.conf.queue_mode` or `LIBREQOS_DPDK_QUEUE_MODE` in `/etc/libreqos/bridge.env`
+and requires a manual `sudo systemctl restart libreqos-bridge` (the mode is
+latched at bridge launch, and the control-plane reload path never restarts the
+bridge). Plan for a brief dataplane interruption when switching modes, and
+remember that `observe` mode is single-FIFO pass-through with no shaping or
+AQM protection. See [Queue modes, SQM, and CakeCore](queue-modes-and-sqm.md).
 
 ## CPU autobalancing
 
@@ -69,7 +76,8 @@ again, remove the line (or set it to `0`) and restart the bridge.
 ## WebUI and API
 
 `lqosd` serves the dashboard on port 9123 and the local API. The dashboard frame
-can be shown in English or Spanish; see [Web UI language](node-manager-i18n.md).
+can be shown in English, Spanish, or Brazilian Portuguese; see
+[Web UI language](node-manager-i18n.md).
 If the dashboard is blank while traffic flows, see
 [Troubleshooting](troubleshooting.md).
 

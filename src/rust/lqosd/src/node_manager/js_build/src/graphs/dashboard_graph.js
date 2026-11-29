@@ -1,4 +1,4 @@
-import {isDarkMode} from "../helpers/dark_mode";
+import {getLqosEchartsThemeName, getLqosGraphPalette, isDarkMode} from "../helpers/dark_mode";
 
 function emitDashboardRenderHook(entry) {
     if (typeof window !== "undefined" && typeof window.__lqosDashboardRenderHook === "function") {
@@ -117,34 +117,9 @@ export class DashboardGraph {
             }
         }
 
-        if (isDarkMode()) {
-            window.graphPalette = [
-                '#4992ff',
-                '#7cffb2',
-                '#fddd60',
-                '#ff6e76',
-                '#58d9f9',
-                '#05c091',
-                '#ff8a45',
-                '#8d48e3',
-                '#dd79ff'
-            ];
-            this.chart = echarts.init(this.dom, 'dark');
-        } else {
-            window.graphPalette = [
-                '#d87c7c',
-                '#919e8b',
-                '#d7ab82',
-                '#6e7074',
-                '#61a0a8',
-                '#efa18d',
-                '#787464',
-                '#cc7e63',
-                '#724e58',
-                '#4b565b'
-            ];
-            this.chart = echarts.init(this.dom, 'vintage');
-        }
+        const dark = isDarkMode();
+        window.graphPalette = getLqosGraphPalette(dark);
+        this.chart = echarts.init(this.dom, getLqosEchartsThemeName(dark));
         this.#wrapChartMethod("setOption");
         this.#wrapChartMethod("resize");
         this.#wrapChartMethod("showLoading");

@@ -1167,20 +1167,27 @@
         .into_iter()
         .collect();
 
+        // lqos-74t.207.3: the resolver now returns a struct (it also carries the
+        // `vxlan+ip` slot); project the three original slots for these pins.
+        let resolve_triple = |index: &lqos_config::TopologyCircuitMatchIndex, id: &str| {
+            let resolved = resolve_circuit_match_identity(index, id);
+            assert!(resolved.tunnel_prefixes.is_none());
+            (resolved.tunnel, resolved.vlan, resolved.mpls)
+        };
         assert_eq!(
-            resolve_circuit_match_identity(&index, "vxlan-c"),
+            resolve_triple(&index, "vxlan-c"),
             (Some(TunnelIdentity { vni: 100, vlan: 64 }), None, None)
         );
         assert_eq!(
-            resolve_circuit_match_identity(&index, "vlan-c"),
+            resolve_triple(&index, "vlan-c"),
             (None, Some(200), None)
         );
         assert_eq!(
-            resolve_circuit_match_identity(&index, "mpls-c"),
+            resolve_triple(&index, "mpls-c"),
             (None, None, Some(9001))
         );
         assert_eq!(
-            resolve_circuit_match_identity(&index, "absent"),
+            resolve_triple(&index, "absent"),
             (None, None, None)
         );
     }

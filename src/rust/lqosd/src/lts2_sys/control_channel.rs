@@ -10,10 +10,12 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, info, warn};
 use tungstenite::Message;
 
+use crate::bridge_analytics::lts2_flow_export::{circuit_hash_for, median_us};
 use crate::lts2_sys::capabilities;
 use crate::lts2_sys::license_grant;
 use crate::lts2_sys::lts2_client::{LicenseStatus, set_license_status};
 use lqos_probe::ProbeClass;
+use lqos_utils::units::DownUpOrder;
 
 mod messages;
 use crate::throughput_tracker::{
@@ -1457,17 +1459,129 @@ struct StreamingCircuitPayload {
     flows: Vec<FlowSnapshot>,
 }
 
-fn streaming_circuit_flow_snapshots(
-    circuit_hash: i64,
+/// `insight-g11`: build the streaming-circuit flow list from the BRIDGE's active
+/// flow rows.
+///
+/// CLOCK: the age is `now_nanos - last_seen_millis * 1e6`, i.e. the caller's
+/// BOOT-CLOCK nanoseconds against the row's boot-millisecond stamp — ONE domain,
+/// the same one the kernel walk uses. The snapshot's `captured_at_millis` is a
+/// RAW-TSC stamp (`docs/insight_completion_feed_boot_tsc_card.md`) and is
+/// deliberately NOT used here: mixing the two clocks would distort every age. A
+/// flow is included when its age is within [`STREAMING_CIRCUIT_FLOW_WINDOW`],
+/// inclusive at the boundary, matching the kernel walk's `>= five_minutes_ago`.
+///
+/// ATTRIBUTION: a row belongs to the circuit of its SUBSCRIBER ip, resolved by
+/// the same [`circuit_hash_for`] the completed-flow exporter uses, so the
+/// on-demand stream and the export cannot disagree.
+///
+/// RATE: `flow_bytes_per_second_directional` is BYTES/s of the DELIVERED
+/// (shaped) series; the wire wants bits/s, so the value is multiplied by 8
+/// BEFORE the u32 clamp — the `flow_row_to_summary` convention (a clamp first
+/// would report 1/8 of a saturated rate on any u32-width cast).
+///
+/// BYTES: `bytes_sent` is the DELIVERED class (`row.shaped`), pairing with the
+/// DELIVERED rate and with `packets_sent` (sent) under the rev-866 naming parity;
+/// `row.actual` is the ENQUEUED/demand series and must not be reported as sent.
+///
+/// WIRE LIMITS: the per-flow rate map only carries flows whose first interval
+/// has completed, and `FlowSnapshot::rate_bps` has no Option — an absent entry
+/// reports `(0, 0)`. `rtt_ms` is the median of the direction's sample ring in
+/// milliseconds, and an empty ring reports `0.0` for the same reason (the wire
+/// type has no absent leg).
+///
+/// PURE: reads its arguments plus the shaped-devices catalog (attribution).
+fn bridge_flow_snapshots(
+    rows: &[analytics_ipc::FlowRow],
+    rates: &fxhash::FxHashMap<analytics_ipc::FlowId, DownUpOrder<u64>>,
     now_nanos: u64,
+    circuit_hash: i64,
 ) -> Vec<FlowSnapshot> {
+    let window_nanos = STREAMING_CIRCUIT_FLOW_WINDOW.as_nanos() as u64;
+    rows.iter()
+        .filter_map(|row| {
+            let age_nanos =
+                now_nanos.saturating_sub(row.last_seen_millis.saturating_mul(1_000_000));
+            if age_nanos > window_nanos {
+                return None;
+            }
+            if circuit_hash_for(row.id.subscriber_ip) != circuit_hash {
+                return None;
+            }
+            let rate = rates.get(&row.id).copied().unwrap_or_default();
+            Some(FlowSnapshot {
+                remote_ip: row.id.remote_ip,
+                local_ip: row.id.subscriber_ip,
+                src_port: row.id.subscriber_port,
+                dst_port: row.id.remote_port,
+                ip_protocol: row.id.protocol,
+                age_nanos_wire: age_nanos,
+                rate_bps: (
+                    clamp_u64_to_u32(rate.down.saturating_mul(8)),
+                    clamp_u64_to_u32(rate.up.saturating_mul(8)),
+                ),
+                bytes_sent: (row.shaped.download_bytes, row.shaped.upload_bytes),
+                packets_sent: (row.sent_pkts_down, row.sent_pkts_up),
+                tcp_retransmits: (
+                    clamp_u64_to_u16(row.tcp_retransmits_down),
+                    clamp_u64_to_u16(row.tcp_retransmits_up),
+                ),
+                rtt_ms: (
+                    median_us(&row.rtt_samples_down_us).map_or(0.0, |micros| micros / 1000.0),
+                    median_us(&row.rtt_samples_up_us).map_or(0.0, |micros| micros / 1000.0),
+                ),
+            })
+        })
+        .collect()
+}
+
+/// `insight-g11`: the bridge-side streaming-circuit flow list.
+///
+/// A STALE snapshot is LAST-GOOD and its rows were captured on an older poll, so
+/// it yields NO rows rather than freshness nobody can date. An absent/empty
+/// cache is the same empty answer (its snapshot has no rows). Otherwise the rows
+/// go through [`bridge_flow_snapshots`], aged against the caller's boot-clock
+/// `now_nanos` (never the snapshot's raw-TSC `captured_at_millis`).
+fn bridge_stream_snapshots(
+    snapshot: &crate::bridge_analytics::BridgeStatsSnapshot,
+    now_nanos: u64,
+    circuit_hash: i64,
+) -> Vec<FlowSnapshot> {
+    if snapshot.stale {
+        return Vec::new();
+    }
+    bridge_flow_snapshots(
+        &snapshot.active_flows,
+        &snapshot.flow_bytes_per_second_directional,
+        now_nanos,
+        circuit_hash,
+    )
+}
+
+/// Saturating `u64` -> `u32` for a wire field with no wider representation.
+fn clamp_u64_to_u32(value: u64) -> u32 {
+    u32::try_from(value).unwrap_or(u32::MAX)
+}
+
+/// Saturating `u64` -> `u16` for a wire field with no wider representation.
+fn clamp_u64_to_u16(value: u64) -> u16 {
+    u16::try_from(value).unwrap_or(u16::MAX)
+}
+
+fn streaming_circuit_flow_snapshots(circuit_hash: i64, now_nanos: u64) -> Vec<FlowSnapshot> {
+    // `insight-g11`: on a bridge box the kernel active-flow store is empty (the
+    // bridge owns the flows), so the stream reads the bridge snapshot through the
+    // tested bridge-side builder. The kernel walk below stays untouched for the
+    // kernel case.
+    if crate::bridge_analytics::is_active() {
+        let snapshot = crate::bridge_analytics::snapshot();
+        return bridge_stream_snapshots(&snapshot, now_nanos, circuit_hash);
+    }
+
     let five_minutes_ago =
         now_nanos.saturating_sub(STREAMING_CIRCUIT_FLOW_WINDOW.as_nanos() as u64);
     let mut flows_out = Vec::new();
 
-    // `.65` KERNEL-ONLY RESIDUE (flagged, not changed): the LTS2 streaming-
-    // circuit flow list stays on the kernel active-flow snapshot — no bridge
-    // dispatch (out of ASN scope; see `for_each_active_flow_for_circuit`).
+    // `.65` kernel path: the kernel active-flow snapshot (unchanged).
     for_each_active_flow_for_circuit(circuit_hash, five_minutes_ago, |flow| {
         let rtt_ms = (
             flow.rtt_nanos.down as f32 / 1_000_000.0,
@@ -1940,6 +2054,347 @@ mod tests {
         assert_eq!(
             streaming_circuit_flow_snapshots(circuit_hash, now_nanos).len(),
             3
+        );
+    }
+
+    /// `insight-g11`: a bridge row maps field-for-field into the streaming wire
+    /// shape — boot-clock age, DELIVERED bytes, bytes/s→bits/s (×8) with the
+    /// clamp applied after the multiply, µs→ms medians, and the documented `0.0`
+    /// for an empty RTT ring.
+    #[test]
+    fn bridge_flow_snapshots_map_a_row_to_the_streaming_wire_shape() {
+        let _ctx = ActiveFlowSnapshotTestContext::with_shaped_devices(
+            "g11-streaming-bridge-map",
+            vec![ShapedDevice {
+                circuit_id: "g11-circuit".to_string(),
+                circuit_name: "G11 Circuit".to_string(),
+                device_id: "g11-device".to_string(),
+                device_name: "G11 Device".to_string(),
+                parent_node: "Parent".to_string(),
+                ipv4: vec![(Ipv4Addr::new(192, 0, 2, 52), 32)],
+                ..Default::default()
+            }],
+        );
+        let circuit_hash = hash_to_i64("g11-circuit");
+        let row = analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                circuit_id: 7,
+                flow_hash: 9,
+                subscriber_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 52)),
+                remote_ip: std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 62)),
+                subscriber_port: 50_002,
+                remote_port: 443,
+                protocol: 6,
+            },
+            actual: analytics_ipc::DirectionalCounters {
+                download_bytes: 1_000,
+                upload_bytes: 2_000,
+            },
+            // rev 866 parity: `actual` is ENQUEUED/demand, `shaped` is
+            // DELIVERED/sent — the stream must report the shaped pair.
+            shaped: analytics_ipc::DirectionalCounters {
+                download_bytes: 700,
+                upload_bytes: 900,
+            },
+            sent_pkts_down: 10,
+            sent_pkts_up: 20,
+            tcp_retransmits_down: u64::from(u16::MAX) + 1,
+            tcp_retransmits_up: 2,
+            rtt_samples_down_us: vec![12_000, 34_000],
+            rtt_samples_up_us: Vec::new(),
+            last_seen_millis: 4_000,
+            ..Default::default()
+        };
+        let mut rates = fxhash::FxHashMap::default();
+        rates.insert(
+            row.id.clone(),
+            // BYTES/s: 1_250 -> 10_000 bits/s; the other direction is far beyond
+            // the wire's u32 bits/s width, so the multiply-then-clamp saturates.
+            DownUpOrder::new(1_250, u64::from(u32::MAX) + 5),
+        );
+
+        let flows = bridge_flow_snapshots(&[row], &rates, 10_000_000_000, circuit_hash);
+
+        assert_eq!(flows.len(), 1, "the one matching flow is reported");
+        let flow = &flows[0];
+        assert_eq!(
+            (flow.local_ip.to_string(), flow.remote_ip.to_string()),
+            ("192.0.2.52".to_string(), "198.51.100.62".to_string()),
+            "local = subscriber, remote = remote peer"
+        );
+        assert_eq!(
+            (flow.src_port, flow.dst_port, flow.ip_protocol),
+            (50_002, 443, 6),
+            "ports and protocol map straight across"
+        );
+        assert_eq!(
+            flow.age_nanos_wire,
+            6_000 * 1_000_000,
+            "age is now_nanos - last_seen_millis*1e6, both boot-clock nanoseconds"
+        );
+        assert_eq!(
+            flow.rate_bps,
+            (10_000, u32::MAX),
+            "bytes/s is multiplied by 8 BEFORE the u32 clamp (1_250 B/s -> 10_000 bps; an over-range rate saturates)"
+        );
+        assert_eq!(
+            flow.bytes_sent,
+            (700, 900),
+            "bytes_sent is the DELIVERED (shaped) class, never the enqueued demand"
+        );
+        assert_eq!(flow.packets_sent, (10, 20));
+        assert_eq!(
+            flow.tcp_retransmits,
+            (u16::MAX, 2),
+            "an over-range retransmit count clamps to u16"
+        );
+        assert_eq!(
+            flow.rtt_ms,
+            (34.0, 0.0),
+            "the direction's median sample in ms (upper median, as the exporter does); the empty up ring reports 0.0"
+        );
+    }
+
+    /// `insight-g11`: only rows of the requested CIRCUIT and only inside the
+    /// window are reported; a flow with no rate entry reports zeros (its first
+    /// interval has not completed), and a flow with no catalog owner is dropped.
+    #[test]
+    fn bridge_flow_snapshots_select_the_circuit_and_the_window() {
+        let _ctx = ActiveFlowSnapshotTestContext::with_shaped_devices(
+            "g11-streaming-bridge-select",
+            vec![
+                ShapedDevice {
+                    circuit_id: "g11-circuit".to_string(),
+                    circuit_name: "G11 Circuit".to_string(),
+                    device_id: "g11-device".to_string(),
+                    device_name: "G11 Device".to_string(),
+                    parent_node: "Parent".to_string(),
+                    ipv4: vec![(Ipv4Addr::new(192, 0, 2, 52), 32)],
+                    ..Default::default()
+                },
+                ShapedDevice {
+                    circuit_id: "g11-sibling".to_string(),
+                    circuit_name: "G11 Sibling".to_string(),
+                    device_id: "g11-sibling-device".to_string(),
+                    device_name: "G11 Sibling Device".to_string(),
+                    parent_node: "Parent".to_string(),
+                    ipv4: vec![(Ipv4Addr::new(192, 0, 2, 53), 32)],
+                    ..Default::default()
+                },
+            ],
+        );
+        let circuit_hash = hash_to_i64("g11-circuit");
+        let row = |octets: [u8; 4], last_seen_millis: u64, flow_hash: u64| analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                circuit_id: 1,
+                flow_hash,
+                subscriber_ip: std::net::IpAddr::V4(Ipv4Addr::from(octets)),
+                remote_ip: std::net::IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+                subscriber_port: 50_000,
+                remote_port: 443,
+                protocol: 6,
+            },
+            last_seen_millis,
+            ..Default::default()
+        };
+        // now = 400_000 boot-ms in nanoseconds; window 300 s ⇒ the boundary row
+        // (last seen exactly 300_000 ms ago) is INCLUSIVE.
+        let now_nanos = 400_000 * 1_000_000;
+        let rows = [
+            row([192, 0, 2, 52], 399_000, 1),  // target, fresh, no rate entry
+            row([192, 0, 2, 52], 100_000, 2),  // target, exactly at the boundary
+            row([192, 0, 2, 52], 99_999, 3),   // target, one ms too old
+            row([192, 0, 2, 53], 399_000, 4),  // sibling circuit
+            row([203, 0, 113, 7], 399_000, 5), // no catalog owner
+        ];
+
+        let flows = bridge_flow_snapshots(
+            &rows,
+            &fxhash::FxHashMap::default(),
+            now_nanos,
+            circuit_hash,
+        );
+
+        let mut ages_ms: Vec<u64> = flows
+            .iter()
+            .map(|flow| flow.age_nanos_wire / 1_000_000)
+            .collect();
+        ages_ms.sort_unstable();
+        assert_eq!(
+            ages_ms,
+            vec![1_000, 300_000],
+            "only the fresh target rows survive the window and the circuit filter"
+        );
+        assert!(
+            flows.iter().all(|flow| flow.rate_bps == (0, 0)),
+            "a flow with no rate entry reports zeros, never a fabricated rate"
+        );
+    }
+
+    /// `insight-g11`: a stale (last-good) snapshot and an absent one both yield
+    /// an empty list — never rows nobody can date.
+    #[test]
+    fn bridge_stream_snapshots_refuse_a_stale_or_empty_snapshot() {
+        let _ctx = ActiveFlowSnapshotTestContext::with_shaped_devices(
+            "g11-streaming-bridge-stale",
+            vec![ShapedDevice {
+                circuit_id: "g11-stale-circuit".to_string(),
+                circuit_name: "G11 Stale Circuit".to_string(),
+                device_id: "g11-stale-device".to_string(),
+                device_name: "G11 Stale Device".to_string(),
+                parent_node: "Parent".to_string(),
+                ipv4: vec![(Ipv4Addr::new(192, 0, 2, 52), 32)],
+                ..Default::default()
+            }],
+        );
+        let circuit_hash = hash_to_i64("g11-stale-circuit");
+        let now_nanos = 500_000 * 1_000_000;
+        let row = analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                subscriber_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 52)),
+                ..Default::default()
+            },
+            last_seen_millis: 499_000,
+            ..Default::default()
+        };
+        let row_id = row.id.clone();
+        let stale = crate::bridge_analytics::BridgeStatsSnapshot {
+            stale: true,
+            captured_at_millis: 500_000,
+            active_flows: vec![row.clone()],
+            ..Default::default()
+        };
+        assert!(
+            bridge_stream_snapshots(&stale, now_nanos, circuit_hash).is_empty(),
+            "a stale snapshot must not be reported as live flows"
+        );
+
+        // REV-T1: the rate must survive the GATE — feed it through the snapshot's
+        // directional BYTES/s map and assert the emitted bits/s on the resulting
+        // row (`bridge_flow_snapshots` alone is already covered separately).
+        let mut rates = fxhash::FxHashMap::default();
+        rates.insert(row_id, DownUpOrder::new(1_250, 2_000));
+        let fresh = crate::bridge_analytics::BridgeStatsSnapshot {
+            stale: false,
+            captured_at_millis: 500_000,
+            active_flows: vec![row],
+            flow_bytes_per_second_directional: rates,
+            ..Default::default()
+        };
+        let flows = bridge_stream_snapshots(&fresh, now_nanos, circuit_hash);
+        assert_eq!(
+            flows.len(),
+            1,
+            "the same row IS reported by a fresh snapshot (the stale gate is the only difference)"
+        );
+        assert_eq!(
+            flows[0].rate_bps,
+            (10_000, 16_000),
+            "the gated emit carries the ×8 bits/s rate from the snapshot's bytes/s map"
+        );
+
+        let absent = crate::bridge_analytics::BridgeStatsSnapshot::default();
+        assert!(
+            bridge_stream_snapshots(&absent, now_nanos, circuit_hash).is_empty(),
+            "an absent (pre-first-poll) cache yields no rows"
+        );
+    }
+
+    /// `insight-g11` REV-C2: the age and the window live in the BOOT clock. The
+    /// snapshot's `captured_at_millis` is a raw-TSC stamp; the fixture sets it to
+    /// an absurd value so any implementation that ages rows against it would
+    /// pick the wrong row here.
+    #[test]
+    fn bridge_stream_snapshots_age_rows_on_the_boot_clock_not_the_tsc_capture() {
+        let _ctx = ActiveFlowSnapshotTestContext::with_shaped_devices(
+            "g11-streaming-bridge-clock",
+            vec![ShapedDevice {
+                circuit_id: "g11-clock-circuit".to_string(),
+                circuit_name: "G11 Clock Circuit".to_string(),
+                device_id: "g11-clock-device".to_string(),
+                device_name: "G11 Clock Device".to_string(),
+                parent_node: "Parent".to_string(),
+                ipv4: vec![(Ipv4Addr::new(192, 0, 2, 52), 32)],
+                ..Default::default()
+            }],
+        );
+        let circuit_hash = hash_to_i64("g11-clock-circuit");
+        let row = |last_seen_millis: u64| analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                subscriber_ip: std::net::IpAddr::V4(Ipv4Addr::new(192, 0, 2, 52)),
+                ..Default::default()
+            },
+            last_seen_millis,
+            ..Default::default()
+        };
+        let snapshot = crate::bridge_analytics::BridgeStatsSnapshot {
+            stale: false,
+            // Raw-TSC noise, unrelated to the boot clock on purpose.
+            captured_at_millis: 7,
+            active_flows: vec![
+                row(299_999), // 2 ms old against the injected now
+                row(0),       // 300_001 ms old: one ms beyond the 300 s window
+            ],
+            ..Default::default()
+        };
+
+        let flows = bridge_stream_snapshots(&snapshot, 300_001 * 1_000_000, circuit_hash);
+
+        assert_eq!(
+            flows.len(),
+            1,
+            "the boot-clock window selects the fresh row even though captured_at_millis is 7"
+        );
+        assert_eq!(
+            flows[0].age_nanos_wire, 2_000_000,
+            "age is measured from the caller's boot-clock now, not the snapshot stamp"
+        );
+    }
+
+    /// `insight-g11` (the review pattern that bounced the last three units): the
+    /// production dispatch must CALL the tested bridge builder from inside the
+    /// bridge branch. The dispatch needs process-global bridge mode and a cached
+    /// snapshot, so a source-position/content guard is the only cheap pin (the
+    /// same call the g5/g10 guards make for their emit sites).
+    #[test]
+    fn streaming_dispatch_calls_the_tested_bridge_builder() {
+        /// The brace-matched body of the block starting at `start`.
+        fn block_body(source: &str, start: usize) -> &str {
+            let mut depth = 0usize;
+            for (offset, ch) in source[start..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &source[start..start + offset];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced braces around the bridge dispatch");
+        }
+
+        let source = include_str!("control_channel.rs");
+        let production = &source[..source.find("\nmod tests {").expect("test module present")];
+        let function = production
+            .find("fn streaming_circuit_flow_snapshots(")
+            .expect("the streaming flow builder is present");
+        let rest = &production[function..];
+        let end = rest.find("\nfn ").unwrap_or(rest.len());
+        let function = &rest[..end];
+        let dispatch = function
+            .find("if crate::bridge_analytics::is_active() {")
+            .expect("the bridge dispatch is present");
+        let body = block_body(function, dispatch);
+        assert!(
+            body.contains("return bridge_stream_snapshots(&snapshot, now_nanos, circuit_hash)"),
+            "the bridge branch must RETURN the tested builder's result (never a mirrored expression)"
+        );
+        assert!(
+            !body.contains("for_each_active_flow_for_circuit"),
+            "the bridge branch must not fall back to the kernel's dead store"
         );
     }
 

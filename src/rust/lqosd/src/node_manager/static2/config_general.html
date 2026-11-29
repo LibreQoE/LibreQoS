@@ -89,6 +89,48 @@
         <section class="lqos-config-panel">
             <div class="lqos-config-panel-header">
                 <div>
+                    <h5 class="lqos-config-panel-title" data-i18n="config.general.host.title">Host</h5>
+                    <div class="lqos-config-panel-subtitle" data-i18n="config.general.host.subtitle">CPU power behavior of this server and the default language of the web UI.</div>
+                </div>
+            </div>
+
+            <div class="row g-3">
+                <div class="col-12 col-xl-6">
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.general.power.title">CPU Power Profile</h6>
+                        <div class="mb-3">
+                            <label for="powerProfile" class="form-label" data-i18n="config.general.power.profile">Profile</label>
+                            <select class="form-select" id="powerProfile">
+                                <option value="balanced" data-i18n="config.general.power.balanced">Balanced: turbo off, nothing else changed (default)</option>
+                                <option value="performance" data-i18n="config.general.power.performance">Performance: steady clock speed for the lowest jitter</option>
+                                <option value="eco" data-i18n="config.general.power.eco">Eco: capped clock speed to save power</option>
+                            </select>
+                        </div>
+                        <div class="mb-3 d-none" id="powerEcoCapGroup">
+                            <label for="powerEcoCap" class="form-label" data-i18n="config.general.power.eco_cap">Eco speed cap (% of maximum)</label>
+                            <input type="number" class="form-control" id="powerEcoCap" min="10" max="100" step="1">
+                            <div class="form-text" data-i18n="config.general.power.eco_warning">Eco can raise latency under heavy load.</div>
+                        </div>
+                        <div class="form-text" data-i18n="config.general.power.apply_note">Applies at the next boot. To apply it now, run: sudo systemctl restart libreqos-power</div>
+                    </div>
+                </div>
+
+                <div class="col-12 col-xl-6">
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.general.language.title">Default Language</h6>
+                        <div class="mb-0">
+                            <label for="uiLanguage" class="form-label" data-i18n="config.general.language.label">Web UI language</label>
+                            <select class="form-select" id="uiLanguage"></select>
+                            <div class="form-text" data-i18n="config.general.language.help">Used when a browser has not picked its own language from the sidebar.</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <section class="lqos-config-panel">
+            <div class="lqos-config-panel-header">
+                <div>
                     <h5 class="lqos-config-panel-title" data-i18n="config.general.qoo.title">QoO Profiles</h5>
                     <div class="lqos-config-panel-subtitle" data-i18n="config.general.qoo.subtitle">Choose the default Quality of Outcome profile and review the profile catalog currently available on disk.</div>
                 </div>
@@ -111,23 +153,21 @@
                 </div>
 
                 <div class="col-12 col-xl-8">
-                    <div class="card h-100">
-                        <div class="card-header" data-i18n="config.general.qoo.available">Available QoO Profiles</div>
-                        <div class="card-body">
-                            <div id="qooProfilesLoadAlert"></div>
-                            <div class="table-responsive lqos-table-wrap">
-                                <table class="lqos-table lqos-table-compact align-middle mb-0">
-                                    <thead>
-                                    <tr>
-                                        <th data-i18n="config.general.qoo.table.name">Name</th>
-                                        <th data-i18n="config.general.qoo.table.id">ID</th>
-                                        <th data-i18n="config.general.qoo.table.description">Description</th>
-                                        <th data-i18n="config.general.qoo.table.flags">Flags</th>
-                                    </tr>
-                                    </thead>
-                                    <tbody id="qooProfilesTableBody"></tbody>
-                                </table>
-                            </div>
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.general.qoo.available">Available QoO Profiles</h6>
+                        <div id="qooProfilesLoadAlert"></div>
+                        <div class="table-responsive lqos-table-wrap">
+                            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                                <thead>
+                                <tr>
+                                    <th data-i18n="config.general.qoo.table.name">Name</th>
+                                    <th data-i18n="config.general.qoo.table.id">ID</th>
+                                    <th data-i18n="config.general.qoo.table.description">Description</th>
+                                    <th data-i18n="config.general.qoo.table.flags">Flags</th>
+                                </tr>
+                                </thead>
+                                <tbody id="qooProfilesTableBody"></tbody>
+                            </table>
                         </div>
                     </div>
                 </div>
@@ -174,7 +214,7 @@
         </section>
 
         <div class="lqos-config-actions">
-            <button type="button" id="saveButton" class="btn btn-outline-primary" data-i18n="config.general.save">Save Changes</button>
+            <button type="button" id="saveButton" class="btn btn-primary" data-i18n="config.general.save">Save Changes</button>
         </div>
     </form>
 </div>

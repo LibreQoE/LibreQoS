@@ -76,21 +76,22 @@ test("fleet max/mean/p95 over the available rows (nearest-rank p95)", () => {
     });
 });
 
-test("the phase stack groups to 6 segments and normalizes over the included phases", () => {
+test("the phase stack groups to 7 segments (select included) and normalizes over the included phases", () => {
     // rx, dissect, select, charge, leaf, tx, begin_cycle, drop_overdue, handoff, empty_rx
     const cycles = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
     const stack = normalizePhaseStack(cycles);
-    assert.deepEqual(stack.map((s) => s.name), ["RX", "enqueue", "release", "dequeue", "TX", "handoff"]);
+    assert.deepEqual(stack.map((s) => s.name), ["RX", "enqueue", "select", "release", "dequeue", "TX", "handoff"]);
     assert.deepEqual(stack.map((s) => s.label), [
         "RX (incl. dissect/classify)",
         "enqueue (CAKE/FIFO) + AQM",
+        "select (HTB scheduler walk)",
         "release/charge",
         "dequeue",
         "TX",
         "handoff",
     ]);
-    assert.deepEqual(stack.map((s) => s.cycles), [10, 70, 40, 150, 60, 90]);
-    const total = 420; // empty_rx (100) EXCLUDED — the poll-excluded label.
+    assert.deepEqual(stack.map((s) => s.cycles), [10, 70, 30, 40, 150, 60, 90]);
+    const total = 450; // empty_rx (100) EXCLUDED — the poll-excluded label.
     assert.ok(Math.abs(stack.reduce((sum, s) => sum + s.fraction, 0) - 1) < 1e-12);
     for (const segment of stack) {
         assert.ok(Math.abs(segment.fraction - segment.cycles / total) < 1e-12);
@@ -107,6 +108,7 @@ test("the phase labels are the group codes' catalog keys, in both locales", () =
     assert.deepEqual(keys, [
         "cpu_workers.phase.rx",
         "cpu_workers.phase.enqueue",
+        "cpu_workers.phase.select",
         "cpu_workers.phase.release",
         "cpu_workers.phase.dequeue",
         "cpu_workers.phase.tx",
@@ -121,10 +123,11 @@ test("the phase labels are the group codes' catalog keys, in both locales", () =
 test("the phase labels follow the served locale, and the group codes do not", () => {
     installCatalogs(ES);
     const stack = normalizePhaseStack([1, 1, 0, 1, 1, 1, 1, 1, 1, 1]);
-    assert.deepEqual(stack.map((group) => group.name), ["RX", "enqueue", "release", "dequeue", "TX", "handoff"]);
+    assert.deepEqual(stack.map((group) => group.name), ["RX", "enqueue", "select", "release", "dequeue", "TX", "handoff"]);
     assert.deepEqual(stack.map((group) => group.label), [
         ES.messages["cpu_workers.phase.rx"],
         ES.messages["cpu_workers.phase.enqueue"],
+        ES.messages["cpu_workers.phase.select"],
         ES.messages["cpu_workers.phase.release"],
         ES.messages["cpu_workers.phase.dequeue"],
         ES.messages["cpu_workers.phase.tx"],
@@ -139,7 +142,7 @@ test("a pre-change frame decodes to empty rows, never fabricated values", () => 
     assert.equal(rows.length, 1);
     assert.equal(rows[0].busyPpm, 0);
     assert.equal(rows[0].busyPct, 0);
-    assert.equal(rows[0].phases.length, 6);
+    assert.equal(rows[0].phases.length, 7);
     assert.ok(rows[0].phases.every((phase) => phase.fraction === 0));
 });
 
@@ -163,6 +166,7 @@ test("the palette map: classify is purple (the 85% warning unchanged)", () => {
     assert.equal(PHASE_COLORS.release, "secondary");
     assert.equal(PHASE_COLORS.dequeue, "danger");
     assert.equal(PHASE_COLORS.TX, "primary");
+    assert.equal(PHASE_COLORS.select, "warning");
     assert.equal(PHASE_COLORS.handoff, "info");
     assert.equal(occupancyColor(850_000), "warning");
 });
@@ -215,4 +219,28 @@ test("the LIVE row value is the recent window; cumulative is reference only", ()
     ]);
     assert.equal(fleet.max_pct, 78);
     assert.equal(fleet.mean_pct, 65);
+});
+
+// Hot-core triage rank 1: per-second rates from two reads; never a fake zero.
+test("workerRates derives per-second rates and refuses a backwards counter", async () => {
+    const {workerRates, normalizeWorkerRows} = await import("./worker_occupancy_model.mjs");
+    const raw = (rx, hin, hout, q30) => [{
+        queue_id: 0, busy_ppm: 0, rx_pkts: [rx, 0], handoff_dequeued_pkts: hin, handoff_enqueued_pkts: hout,
+        backlog_max: 7, active_classes: 3,
+        rx_queues: [{queue_id: 0, download_pkts: rx, upload_pkts: 0}, {queue_id: 30, download_pkts: q30, upload_pkts: 0}],
+    }];
+    const first = {atMs: 1000, rows: normalizeWorkerRows(raw(100, 10, 20, 50))};
+    const second = {atMs: 3000, rows: normalizeWorkerRows(raw(300, 30, 20, 250))};
+    assert.equal(first.rows[0].activeClasses, 3);
+    assert.equal(first.rows[0].backlogMax, 7);
+    const rates = workerRates(first, second).get(0);
+    assert.equal(rates.rxPps, 100);
+    assert.equal(rates.handoffInPps, 10);
+    assert.equal(rates.handoffOutPps, 0);
+    assert.deepEqual(rates.queues.map((queue) => [queue.queueId, queue.downloadPps]), [[0, 100], [30, 100]]);
+    assert.equal(workerRates(null, second), null);
+    assert.equal(workerRates(second, {atMs: 3000, rows: second.rows}), null);
+    assert.equal(workerRates(second, {atMs: 4000, rows: first.rows}).get(0).rxPps, null);
+    // An older bridge (no rank-1 fields): active classes unknown, not zero.
+    assert.equal(normalizeWorkerRows([{queue_id: 1}])[0].activeClasses, null);
 });

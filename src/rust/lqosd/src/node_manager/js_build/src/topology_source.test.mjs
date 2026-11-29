@@ -11,6 +11,7 @@ globalThis.window = { configView: {}, LQOS_I18N_EN: EN };
 const {
     TOPOLOGY_SOURCES,
     buildTopologyConfigUpdate,
+    topologyEditorsLockLinks,
     topologyEditorsLockMessage,
     topologyEditorsLocked,
 } = await import("./config/topology_source.js");
@@ -70,4 +71,16 @@ test("the save payload contains exactly the selector and mode, not the flags", (
     assert.equal(config.uisp_integration.enable_uisp, true);
     assert.equal(config.visp_integration.enable_visp, true);
     assert.equal(config.uisp_integration.token, "keep");
+});
+
+test("a locked editor links to the editor that owns the topology, then the source picker", () => {
+    const lqn = topologyEditorsLockLinks({ topology: { source: "libreqos_network" } });
+    assert.deepEqual(lqn.map((link) => link.href), ["config_libreqos_network.html", "config_integration.html"]);
+    for (const entry of integrationSources) {
+        const links = topologyEditorsLockLinks({ topology: { source: entry.value } });
+        assert.deepEqual(links.map((link) => link.href), [`config_${entry.value}.html`, "config_integration.html"], entry.value);
+        assert.match(links[0].text, new RegExp(entry.label));
+    }
+    const none = topologyEditorsLockLinks({});
+    assert.deepEqual(none.map((link) => link.href), ["config_integration.html"]);
 });

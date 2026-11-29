@@ -80,13 +80,13 @@ function outcomeLabel(name) {
 function stateBadge(state) {
     switch (state) {
     case "healthy":
-        return "bg-success";
+        return "lqos-chip-ok";
     case "converging":
-        return "bg-warning text-dark";
+        return "lqos-chip-warn";
     case "held":
-        return "bg-danger";
+        return "lqos-chip-danger";
     default:
-        return "bg-secondary";
+        return "lqos-chip-neutral";
     }
 }
 
@@ -109,7 +109,7 @@ function verdictBadge(verdict) {
 function setBadge(id, label, cls) {
     const el = document.getElementById(id);
     if (!el) return;
-    el.className = `badge ${cls}`;
+    el.className = `lqos-chip ${cls}`;
     el.textContent = label;
 }
 
@@ -123,9 +123,13 @@ function renderConvergence(snapshot) {
     setBadge("bridgePageState", bridgeLabel(state), stateBadge(state));
     setText("bridgePageConvergenceState", bridgeLabel(state));
     setText("bridgePageHeldCount", String((snapshot?.held || []).length));
-    setText("bridgePageApplied", snapshot?.applied_generation
-        ? String(snapshot.applied_generation).slice(0, 12)
-        : "—");
+    const appliedEl = document.getElementById("bridgePageApplied");
+    if (appliedEl) {
+        const fullGen = snapshot?.applied_generation ? String(snapshot.applied_generation) : "";
+        appliedEl.textContent = fullGen ? fullGen.slice(0, 12) : "—";
+        appliedEl.classList.add("lqos-mono");
+        if (fullGen) appliedEl.title = fullGen;
+    }
     setText("bridgePageAppliedNote", snapshot?.last_applied_unix
         ? t("bridge.page.last_applied", {time: formatUnix(snapshot.last_applied_unix)})
         : t("bridge.page.applied_note"));
@@ -203,6 +207,60 @@ function renderOutcomes(records) {
     }).join("");
 }
 
+function counterText(counts) {
+    const entries = Object.entries(counts || {});
+    if (entries.length === 0) return "0";
+    return entries.map(([reason, count]) => `${reason}: ${count}`).join(", ");
+}
+
+/**
+ * Four-fix item 4: the bridge's last attempted move + cumulative counters.
+ * Source is the bridge move status (`/local-api/autobalance-moves`), never the
+ * broker outcome ring. Counters are since bridge start and clear on restart.
+ */
+function renderMoves(moves) {
+    const tbody = document.getElementById("bridgePageMoves");
+    const counters = document.getElementById("bridgePageMoveCounters");
+    if (!tbody) return;
+    if (!moves || moves.available !== true) {
+        const reason = moves?.reason || "bridge_move_status_unavailable";
+        tbody.innerHTML = `<tr><td colspan="3" class="text-muted">${t("bridge.page.moves_unavailable", {reason})}</td></tr>`;
+        if (counters) counters.textContent = t("bridge.page.moves_since_boot");
+        return;
+    }
+    if (moves.enabled === false) {
+        tbody.innerHTML = `<tr><td colspan="3" class="text-muted">${t("bridge.page.moves_disabled")}</td></tr>`;
+        if (counters) counters.textContent = t("bridge.page.moves_since_boot");
+        return;
+    }
+    if (!moves.last) {
+        tbody.innerHTML = `<tr><td colspan="3" class="text-muted">${t("bridge.page.no_moves")}</td></tr>`;
+    } else {
+        tbody.innerHTML = `<tr><td>${formatUnix(moves.last.at_unix)}</td><td>${moves.last.reason || "—"}</td><td>${moves.last.circuits ?? 0}</td></tr>`;
+    }
+    if (counters) {
+        const c = moves.counters || {};
+        counters.textContent = t("bridge.page.moves_since_boot_detail", {
+            attempted: c.attempted ?? 0,
+            completed: c.completed ?? 0,
+            aborted: counterText(c.aborted),
+            gated: counterText(c.gated),
+        });
+    }
+}
+
+async function refreshMoves() {
+    try {
+        const response = await fetch("/local-api/autobalance-moves", {
+            credentials: "same-origin",
+        });
+        if (!response.ok) throw new Error(String(response.status));
+        renderMoves(await response.json());
+    } catch (e) {
+        renderMoves(null);
+    }
+}
+
 async function refresh() {
     try {
         const health = await sendWsRequest("BridgeHealthStatus", {BridgeHealthStatus: {}});
@@ -222,6 +280,7 @@ async function refresh() {
     } catch (e) {
         // leave the placeholder row
     }
+    await refreshMoves();
     setText("bridgePageUpdated", t("bridge.page.updated_at", {time: formatTime(Date.now(), {timeStyle: "medium"})}));
 }
 

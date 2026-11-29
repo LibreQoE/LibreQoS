@@ -1,118 +1,127 @@
-<div class="row g-3">
-    <div class="col-12">
-        <div class="card">
-            <div class="card-body">
-                <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
-                    <div>
-                        <h5 class="card-title mb-0" data-i18n="help.tickets.title">
-                            <i class="fa fa-life-ring"></i> Support Tickets
-                        </h5>
-                        <div class="text-body-secondary small" data-i18n="help.tickets.subtitle">
-                            Priority support is available to entitled license tiers.
-                        </div>
-                    </div>
-                    <div class="d-flex gap-2">
-                        <button class="btn btn-outline-secondary" type="button" id="btnRefreshTickets" data-i18n="common.action.refresh">
-                            <i class="fa fa-rotate"></i> Refresh
-                        </button>
-                        <button class="btn btn-primary" type="button" id="btnNewTicket" data-i18n="help.tickets.new">
-                            <i class="fa fa-plus"></i> New Ticket
-                        </button>
-                    </div>
-                </div>
+<div class="lqos-page">
+<header class="lqos-page-header">
+    <div class="lqos-page-heading">
+        <h1 data-i18n="help.title"><i class="fa fa-question-circle"></i> Help &amp; Support</h1>
+        <p class="lqos-page-subtitle" data-i18n="help.subtitle">Support tickets, documentation, chat and community resources.</p>
+    </div>
+</header>
 
-                <div id="ticketGateNoInsight" class="alert alert-info mt-3 mb-0 d-none">
-                    <i class="fa fa-info-circle"></i>
-                    <span data-i18n="help.tickets.license_required">To submit a support ticket you need an entitled license.</span>
-                    <a class="alert-link" href="config_lts.html" data-i18n="help.tickets.open_license">Open License &amp; Services</a>.
-                    <a class="alert-link ms-2" href="lts_trial.html" data-i18n="common.nav.buy_license">Buy License</a>.
-                </div>
-
-                <div id="ticketGateInsight" class="mt-3 d-none">
-                    <div class="list-group" id="ticketList"></div>
-                </div>
-            </div>
+<section class="lqos-panel">
+    <div class="lqos-panel-header">
+        <div>
+            <h2 class="lqos-panel-title" data-i18n="help.tickets.title">
+                <i class="fa fa-life-ring"></i> Support Tickets
+            </h2>
+            <p class="lqos-panel-subtitle" data-i18n="help.tickets.subtitle">
+                Priority support is available to entitled license tiers.
+            </p>
+        </div>
+        <div class="d-flex gap-2">
+            <button class="btn btn-sm btn-outline-secondary" type="button" id="btnRefreshTickets" data-i18n="common.action.refresh">
+                <i class="fa fa-rotate"></i> Refresh
+            </button>
+            <button class="btn btn-sm btn-primary" type="button" id="btnNewTicket" data-i18n="help.tickets.new">
+                <i class="fa fa-plus"></i> New Ticket
+            </button>
         </div>
     </div>
+    <div class="lqos-panel-body">
+        <div id="ticketGateNoInsight" class="lqos-config-note d-none">
+            <i class="fa fa-info-circle me-1"></i>
+            <span data-i18n="help.tickets.license_required">To submit a support ticket you need an entitled license.</span>
+            <a class="fw-semibold ms-1" href="config_lts.html" data-i18n="help.tickets.open_license">Open License &amp; Services</a>
+            <a class="fw-semibold ms-2" href="lts_trial.html" data-i18n="common.nav.buy_license">Buy License</a>
+        </div>
 
-    <div class="col-12 col-md-6 col-lg-4">
-        <div class="card h-100">
-            <div class="card-body">
-                <h5 class="card-title" data-i18n="help.about.title"><i class="fa fa-circle-info"></i> About LibreQoS</h5>
+        <div id="ticketGateInsight" class="d-none">
+            <div class="list-group list-group-flush" id="ticketList"></div>
+        </div>
+    </div>
+</section>
 
-                <p class="text-body-secondary" data-i18n="help.about.body">
-                    Learn more about the project and the people who helped shape it.
-                </p>
-
-                <div class="d-flex flex-wrap gap-2">
-                    <a href="https://libreqos.io/" class="btn btn-primary d-inline-flex align-items-center gap-2">
-                        <i class="fa fa-globe"></i> <span data-i18n="help.about.visit">Visit LibreQoS.io</span>
-                    </a>
-                    <a
-                        href="https://libreqos.io/2025/04/01/in-loving-memory-of-dave/"
-                        class="btn btn-lqos-memorial d-inline-flex align-items-center gap-2"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                    >
-                        <i class="fa fa-heart"></i>
-                        <span data-i18n="help.about.memorial">In Loving Memory of Dave Täht</span>
-                    </a>
+<section class="lqos-panel lqos-panel-flush">
+    <div class="lqos-resource-list">
+        <div class="lqos-resource-row">
+            <div class="lqos-resource-main">
+                <span class="lqos-resource-icon"><i class="fa fa-book"></i></span>
+                <div>
+                    <h3 class="lqos-resource-title" data-i18n="help.docs.title">Documentation</h3>
+                    <p class="lqos-resource-desc" data-i18n="help.docs.body">The documentation is a great place to start!</p>
                 </div>
             </div>
+            <div class="lqos-resource-actions">
+                <a href="https://libreqos.readthedocs.io/en/latest/" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-primary" data-i18n="help.docs.action"><i class="fa fa-book"></i> Read The LibreQoS Documentation</a>
+            </div>
         </div>
-    </div>
 
-    <div class="col-12 col-md-6 col-lg-4">
-        <div class="card h-100">
-            <div class="card-body">
-                <h5 class="card-title" data-i18n="help.docs.title"><i class="fa fa-book"></i> Documentation</h5>
-                <p data-i18n="help.docs.body">The documentation is a great place to start!</p>
-                <a href="https://libreqos.readthedocs.io/en/latest/" class="btn btn-primary" data-i18n="help.docs.action"><i class="fa fa-book"></i> Read The LibreQoS Documentation</a>
+        <div class="lqos-resource-row">
+            <div class="lqos-resource-main">
+                <span class="lqos-resource-icon"><i class="fa fa-comments"></i></span>
+                <div>
+                    <h3 class="lqos-resource-title" data-i18n="help.chat.title">Chat</h3>
+                    <p class="lqos-resource-desc" data-i18n="help.chat.body">Connect with other LibreQoS users, and the LibreQoS team on our Zulip Chat System.</p>
+                </div>
+            </div>
+            <div class="lqos-resource-actions">
+                <a class="btn btn-sm btn-outline-primary" href="https://chat.libreqos.io/" target="_blank" rel="noopener noreferrer" data-i18n="help.chat.link"><i class="fa fa-comments"></i> Zulip chat system</a>
+            </div>
+        </div>
+
+        <div class="lqos-resource-row">
+            <div class="lqos-resource-main">
+                <span class="lqos-resource-icon"><i class="fab fa-youtube"></i></span>
+                <div>
+                    <h3 class="lqos-resource-title" data-i18n="help.learn.title">Learn</h3>
+                    <p class="lqos-resource-desc" data-i18n="help.learn.body">Learn about LibreQoS, bufferbloat and our battle against Internet latency at our</p>
+                </div>
+            </div>
+            <div class="lqos-resource-actions">
+                <a href="https://www.youtube.com/@LibreQoS" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary" data-i18n="help.learn.channel"><i class="fab fa-youtube"></i> YouTube channel</a>
+            </div>
+        </div>
+
+        <div class="lqos-resource-row">
+            <div class="lqos-resource-main">
+                <span class="lqos-resource-icon"><i class="fa fa-circle-info"></i></span>
+                <div>
+                    <h3 class="lqos-resource-title" data-i18n="help.about.title">About LibreQoS</h3>
+                    <p class="lqos-resource-desc" data-i18n="help.about.body">Learn more about the project and the people who helped shape it.</p>
+                </div>
+            </div>
+            <div class="lqos-resource-actions">
+                <a href="https://libreqos.io/" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary d-inline-flex align-items-center gap-1">
+                    <i class="fa fa-globe"></i> <span data-i18n="help.about.visit">Visit LibreQoS.io</span>
+                </a>
+                <a
+                    href="https://libreqos.io/2025/04/01/in-loving-memory-of-dave/"
+                    class="btn btn-sm btn-lqos-memorial d-inline-flex align-items-center gap-1"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                >
+                    <i class="fa fa-heart"></i>
+                    <span data-i18n="help.about.memorial">In Loving Memory of Dave Täht</span>
+                </a>
+            </div>
+        </div>
+
+        <div class="lqos-resource-row">
+            <div class="lqos-resource-main">
+                <span class="lqos-resource-icon"><i class="fab fa-connectdevelop"></i></span>
+                <div>
+                    <h3 class="lqos-resource-title" data-i18n="help.social.title">Connect</h3>
+                    <p class="lqos-resource-desc" data-i18n="help.social.body">We're on social media! Connect with us at:</p>
+                </div>
+            </div>
+            <!-- translatable: false — "Twitter" "Facebook" are brand names the operator already knows by their English names -->
+            <div class="lqos-resource-actions">
+                <a href="https://www.linkedin.com/company/libreqos/" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary"><i class="fab fa-linkedin"></i> LinkedIn</a>
+                <a href="https://twitter.com/libreqos" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary"><i class="fab fa-twitter"></i> Twitter</a>
+                <a href="https://www.facebook.com/libreqos" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary"><i class="fab fa-facebook"></i> Facebook</a>
+                <a href="https://fosstodon.org/@LibreQoS/" target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-secondary" data-i18n="help.social.fosstodon"><i class="fa fa-link"></i> Fosstodon (Free Open Source Mastodon)</a>
             </div>
         </div>
     </div>
-
-    <div class="col-12 col-md-6 col-lg-4">
-        <div class="card h-100">
-            <div class="card-body">
-                <h5 class="card-title" data-i18n="help.chat.title"><i class="fa fa-user-circle"></i> Chat</h5>
-                <p>
-                    <span data-i18n="help.chat.body">Connect with other LibreQoS users, and the LibreQoS team on our Zulip Chat System.</span> <br />
-                    <a class="btn btn-primary" href="https://chat.libreqos.io/" data-i18n="help.chat.link"><i class="fa fa-user-circle"></i> Zulip chat system</a>.
-                </p>
-            </div>
-        </div>
-    </div>
-
-    <div class="col-12 col-md-6 col-lg-4">
-        <div class="card h-100">
-            <div class="card-body">
-                <h5 class="card-title" data-i18n="help.learn.title"><i class="fab fa-youtube"></i> Learn</h5>
-                <p>
-                    <span data-i18n="help.learn.body">Learn about LibreQoS, bufferbloat and our battle against Internet latency at our</span>
-                    <a href="https://www.youtube.com/@LibreQoS" data-i18n="help.learn.channel">YouTube channel</a>.
-                </p>
-            </div>
-        </div>
-    </div>
-
-    <div class="col-12 col-md-6 col-lg-4">
-        <div class="card h-100">
-            <div class="card-body">
-                <h5 class="card-title" data-i18n="help.social.title"><i class="fab fa-connectdevelop"></i> Connect</h5>
-                <p class="mb-2" data-i18n="help.social.body">
-                    We're on social media! Connect with us at:
-                </p>
-                <!-- translatable: false — "Twitter" "Facebook" are brand names the operator already knows by their English names -->
-                <ul class="mb-0">
-                    <li><a href="https://www.linkedin.com/company/libreqos/"><i class="fab fa-linkedin"></i> LinkedIn</a></li>
-                    <li><a href="https://twitter.com/libreqos"><i class="fab fa-twitter"></i> Twitter</a></li>
-                    <li><a href="https://www.facebook.com/libreqos"><i class="fab fa-facebook"></i> Facebook</a></li>
-                    <li><a href="https://fosstodon.org/@LibreQoS/" data-i18n="help.social.fosstodon"><i class="fa fa-link"></i> Fosstodon (Free Open Source Mastodon)</a></li>
-                </ul>
-            </div>
-        </div>
-    </div>
+</section>
 </div>
 
 <!-- Ticket View Modal -->

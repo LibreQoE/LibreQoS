@@ -495,6 +495,32 @@ export function formatQueueIds(value) {
     return value.length === 0 ? t("cpu_workers.value.none") : value.join(", ");
 }
 
+/**
+ * One-line RX-queue summary for the CPU & Workers detail pane.
+ *
+ * Non-zero queues only, highest pps first, capped; zero rows are collapsed.
+ * Returns the total queue count and total pps for the summary line.
+ */
+export function queueRateSummary(queues, cap = 10) {
+    const rows = Array.isArray(queues) ? queues : [];
+    const totals = rows.map((queue) => ({
+        queueId: queue?.queueId ?? 0,
+        pps: (queue?.downloadPps ?? 0) + (queue?.uploadPps ?? 0),
+    }));
+    const totalPps = totals.reduce((sum, row) => sum + row.pps, 0);
+    const nonZero = totals
+        .filter((row) => row.pps > 0)
+        .sort((a, b) => b.pps - a.pps || a.queueId - b.queueId);
+    const shown = nonZero.slice(0, Math.max(0, cap));
+    return {
+        count: rows.length,
+        totalPps,
+        allIdle: totalPps === 0,
+        rows: shown,
+        more: nonZero.length - shown.length,
+    };
+}
+
 export function formatBool(value) {
     if (value === true) return t("cpu_workers.value.yes");
     if (value === false) return t("cpu_workers.value.no");
@@ -558,6 +584,28 @@ export function shardedSummary(ownership) {
         return reasonText(ownership?.reason || "owner_map_unavailable");
     }
     return String(countShardedSites(ownership.nodes));
+}
+
+/// CPU & Workers compact list card, change 2: the "Busiest first" order.
+/// `busyFor(row)` returns the row's current occupancy percent (poll-excluded
+/// busy for a worker, OS CPU % otherwise) or null when it has no sample.
+/// Off: the given (CPU-id) order, untouched. On: descending; rows without a
+/// sample last; ties by CPU id. Pure: never mutates `rows`.
+export function sortCpuRows(rows, busyFor, busiestFirst) {
+    const list = Array.isArray(rows) ? rows.slice() : [];
+    if (!busiestFirst) return list;
+    const key = (row) => {
+        const value = busyFor(row);
+        return Number.isFinite(value) ? value : null;
+    };
+    return list.sort((a, b) => {
+        const ka = key(a);
+        const kb = key(b);
+        if (ka === null && kb === null) return (a.cpuId ?? 0) - (b.cpuId ?? 0);
+        if (ka === null) return 1;
+        if (kb === null) return -1;
+        return kb - ka || (a.cpuId ?? 0) - (b.cpuId ?? 0);
+    });
 }
 
 export function stateLabel(state) {

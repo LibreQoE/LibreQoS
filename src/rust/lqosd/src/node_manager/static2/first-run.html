@@ -38,61 +38,56 @@
     <select class="form-select form-select-sm w-auto" id="languageSelect"></select>
 </div>
 
-<div id="container" class="pad4 flex-fill d-flex align-items-start">
-    <div class="row w-100">
-        <div class="col-sm-4"></div>
-        <div class="col-sm-4">
-            <div class="card shadow-sm border-0">
-                <div class="card-body">
-                    <h5 class="card-title" data-i18n="first_run.heading">First Login</h5>
-                    <p data-i18n="first_run.intro">
-                        No lqusers.toml file was found. This is probably the first time you've run
-                        the LibreQoS web system. If it isn't, then please check permissions on that file and
-                        use the "bin/lqusers" command to verify that your system is working.
-                    </p>
-                    <p class="alert alert-warning" role="alert" data-i18n="first_run.cookie_warning">
-                        This site will use a cookie to store your identification. If that's not ok,
-                        please don't use the site.
-                    </p>
-                    <p data-i18n="first_run.create_admin">Let's create a new admin user:</p>
-                    <table class="table">
-                        <tr>
-                            <td data-i18n="first_run.username">
-                                Your Username
-                            </td>
-                            <td>
-                                <input type="text" id="username" />
-                            </td>
-                        </tr>
-                        <tr>
-                            <td data-i18n="first_run.password">Your password</td>
-                            <td><input type="password" id="password" /></td>
-                        </tr>
-                        <tr>
-                            <td data-i18n="first_run.setup_code_label">Setup code</td>
-                            <td><input type="text" id="setupCode" autocomplete="off" spellcheck="false" /></td>
-                        </tr>
-                    </table>
-                    <p class="small text-body-secondary" data-i18n="first_run.setup_code_help">
+<div id="container" class="flex-fill d-flex flex-column align-items-center justify-content-center px-3 py-4">
+    <div class="w-100" style="max-width: 480px;">
+        <div class="text-center mb-3">
+            <img class="lqos_logo" src="tinylogo.svg" height="44" alt="">
+        </div>
+        <section class="lqos-panel">
+            <div class="lqos-panel-header">
+                <h1 class="lqos-panel-title" data-i18n="first_run.heading">First Login</h1>
+            </div>
+            <div class="lqos-panel-body">
+                <p class="small text-body-secondary mb-3" data-i18n="first_run.intro">
+                    No lqusers.toml file was found. This is probably the first time you've run
+                    the LibreQoS web system. If it isn't, then please check permissions on that file and
+                    use the "bin/lqusers" command to verify that your system is working.
+                </p>
+                <div class="alert alert-warning small py-2 mb-3" role="alert" data-i18n="first_run.cookie_warning">
+                    This site will use a cookie to store your identification. If that's not ok,
+                    please don't use the site.
+                </div>
+                <p class="small fw-semibold mb-2" data-i18n="first_run.create_admin">Let's create a new admin user:</p>
+                <div class="mb-3">
+                    <label class="form-label small" for="username" data-i18n="first_run.username">Your Username</label>
+                    <input type="text" class="form-control" id="username" autocomplete="username" />
+                </div>
+                <div class="mb-3">
+                    <label class="form-label small" for="password" data-i18n="first_run.password">Your password</label>
+                    <input type="password" class="form-control" id="password" autocomplete="new-password" />
+                </div>
+                <div class="mb-3">
+                    <label class="form-label small" for="setupCode" data-i18n="first_run.setup_code_label">Setup code</label>
+                    <input type="text" class="form-control" id="setupCode" autocomplete="off" spellcheck="false" />
+                    <div class="form-text" data-i18n="first_run.setup_code_help">
                         The one-time setup code is stored root-only on the server and printed (as a
                         path) in the lqosd startup log. Read it with
                         sudo cat /run/lqos/first_run/setup-code and paste it above. It is consumed
                         when the first admin is created.
-                    </p>
-                    <a class="btn btn-primary" id="btnCreateUser" data-i18n="first_run.action">Create User Account</a>
+                    </div>
                 </div>
+                <a class="btn btn-primary w-100" id="btnCreateUser" data-i18n="first_run.action">Create User Account</a>
             </div>
+        </section>
+
+        <div id="firstRunError" class="alert alert-danger d-none mt-3 mb-0">
+            <i class="fas fa-exclamation-triangle me-2"></i>
+            <span id="firstRunErrorText" data-i18n="first_run.error_default">Unable to initialize web authentication.</span>
         </div>
-        <div class="col-sm-4"></div>
     </div>
 </div>
 
-<div id="firstRunError" class="alert alert-danger d-none mt-3 mx-auto" style="max-width: 720px;">
-    <i class="fas fa-exclamation-triangle me-2"></i>
-    <span id="firstRunErrorText" data-i18n="first_run.error_default">Unable to initialize web authentication.</span>
-</div>
-
-<footer class="justify-content-center text-body-tertiary text-center py-3">
+<footer class="justify-content-center text-body-tertiary text-center py-3 small">
     <span data-i18n="common.footer.copyright">&copy; Copyright 2022-</span><span id="year"></span><span data-i18n="common.footer.rights">, LibreQoE LLC. All Rights Reserved.</span>
 </footer>
 

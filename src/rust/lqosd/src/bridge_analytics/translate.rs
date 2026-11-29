@@ -57,6 +57,13 @@ pub struct HostDelta {
     /// K2 slice 2 §7: differenced per-direction SENT (dequeued) packets per
     /// second (post-shaper; the pps companion to `shaped_bytes_per_second`).
     pub sent_packets_per_second: DownUpOrder<u64>,
+    /// `insight-g24`: differenced per-direction UDP/ICMP SENT packets per second
+    /// — the per-protocol split of `sent_packets_per_second`, from the wire's
+    /// per-host `udp_sent_packets_*`/`icmp_sent_packets_*`. Same base, same
+    /// first-poll/reset semantics: an older bridge that never fills them
+    /// differences to zero rather than fabricating a rate.
+    pub udp_packets_per_second: DownUpOrder<u64>,
+    pub icmp_packets_per_second: DownUpOrder<u64>,
     /// Differenced TCP packets in the interval.
     pub tcp_packets: u64,
     /// Differenced TCP retransmits in the interval.
@@ -70,6 +77,10 @@ pub struct HostSeed {
     shaped: DirectionalCounters,
     enqueued_packets: DirectionalPackets,
     sent_packets: DirectionalPackets,
+    /// `insight-g24`: cumulative per-direction UDP/ICMP SENT packet seeds (the
+    /// differencing base for `udp_packets_per_second`/`icmp_packets_per_second`).
+    udp_sent_packets: DownUpOrder<u64>,
+    icmp_sent_packets: DownUpOrder<u64>,
     tcp_sent_packets: u64,
     tcp_retransmits: u64,
 }
@@ -99,6 +110,14 @@ pub fn difference(
             shaped: row.shaped.clone(),
             enqueued_packets: row.enqueued_packets,
             sent_packets: row.sent_packets,
+            udp_sent_packets: DownUpOrder::new(
+                row.udp_sent_packets_down,
+                row.udp_sent_packets_up,
+            ),
+            icmp_sent_packets: DownUpOrder::new(
+                row.icmp_sent_packets_down,
+                row.icmp_sent_packets_up,
+            ),
             tcp_sent_packets: row.tcp_sent_packets,
             tcp_retransmits: row.tcp_retransmits,
         };
@@ -131,6 +150,21 @@ pub fn difference(
             .sent_packets
             .upload_packets
             .checked_sub(prev.sent_packets.upload_packets);
+        // `insight-g24`: the per-protocol split differences with the SAME seed
+        // pattern — a reset in any series suppresses the whole row's rate for
+        // this interval (the conservative convention above).
+        let udp_down = row
+            .udp_sent_packets_down
+            .checked_sub(prev.udp_sent_packets.down);
+        let udp_up = row
+            .udp_sent_packets_up
+            .checked_sub(prev.udp_sent_packets.up);
+        let icmp_down = row
+            .icmp_sent_packets_down
+            .checked_sub(prev.icmp_sent_packets.down);
+        let icmp_up = row
+            .icmp_sent_packets_up
+            .checked_sub(prev.icmp_sent_packets.up);
         let packets = row
             .tcp_sent_packets
             .checked_sub(prev.tcp_sent_packets);
@@ -146,6 +180,10 @@ pub fn difference(
             Some(enqueued_up),
             Some(sent_down),
             Some(sent_up),
+            Some(udp_down),
+            Some(udp_up),
+            Some(icmp_down),
+            Some(icmp_up),
             Some(packets),
             Some(retransmits),
         ) = (
@@ -157,6 +195,10 @@ pub fn difference(
             enqueued_up,
             sent_down,
             sent_up,
+            udp_down,
+            udp_up,
+            icmp_down,
+            icmp_up,
             packets,
             retransmits,
         ) {
@@ -178,6 +220,14 @@ pub fn difference(
                     sent_packets_per_second: DownUpOrder {
                         down: per_second(sent_down, elapsed_ms),
                         up: per_second(sent_up, elapsed_ms),
+                    },
+                    udp_packets_per_second: DownUpOrder {
+                        down: per_second(udp_down, elapsed_ms),
+                        up: per_second(udp_up, elapsed_ms),
+                    },
+                    icmp_packets_per_second: DownUpOrder {
+                        down: per_second(icmp_down, elapsed_ms),
+                        up: per_second(icmp_up, elapsed_ms),
                     },
                     tcp_packets: packets,
                     tcp_retransmits: retransmits,
@@ -202,6 +252,18 @@ pub struct CircuitLiveRow {
     /// Differenced shaped (sent) bytes per second (T2: the circuit
     /// summary's headline rate).
     pub shaped_bytes_per_second: DownUpOrder<u64>,
+    /// `insight-g13`: differenced per-direction SENT (post-shaper) packets per
+    /// second, summed over the circuit's host rows. The pps companion to
+    /// `shaped_bytes_per_second` — the same SENT window, so the LTS
+    /// per-circuit packet and byte columns describe one measurement.
+    pub sent_packets_per_second: DownUpOrder<u64>,
+    /// `insight-g24`: the per-protocol split of `sent_packets_per_second`,
+    /// summed over the circuit's host rows. PER-DIRECTION (unlike
+    /// `tcp_retransmit_sample`, whose combined denominator is duplicated into
+    /// both cells): the wire carries the split per direction, so these are real
+    /// directional rates on the same SENT base as `sent_packets_per_second`.
+    pub udp_packets_per_second: DownUpOrder<u64>,
+    pub icmp_packets_per_second: DownUpOrder<u64>,
     pub rtt_current_p50_nanos: DownUpOrder<Option<u64>>,
     /// K2 slice 2 729b: the circuit's pooled RTT histogram, bucketed from the
     /// SAME host samples with the bridge wire's `latency_bucket` (a
@@ -219,6 +281,10 @@ pub struct CircuitLiveRow {
 struct CircuitAccumulator {
     bytes_per_second: DownUpOrder<u64>,
     shaped_bytes_per_second: DownUpOrder<u64>,
+    sent_packets_per_second: DownUpOrder<u64>,
+    /// `insight-g24`: the per-protocol split of `sent_packets_per_second`.
+    udp_packets_per_second: DownUpOrder<u64>,
+    icmp_packets_per_second: DownUpOrder<u64>,
     tcp_packets: u64,
     tcp_retransmits: u64,
     last_seen_nanos: Option<u64>,
@@ -271,6 +337,12 @@ pub fn join_by_circuit<'a>(
             entry.bytes_per_second.up += delta.bytes_per_second.up;
             entry.shaped_bytes_per_second.down += delta.shaped_bytes_per_second.down;
             entry.shaped_bytes_per_second.up += delta.shaped_bytes_per_second.up;
+            entry.sent_packets_per_second.down += delta.sent_packets_per_second.down;
+            entry.sent_packets_per_second.up += delta.sent_packets_per_second.up;
+            entry.udp_packets_per_second.down += delta.udp_packets_per_second.down;
+            entry.udp_packets_per_second.up += delta.udp_packets_per_second.up;
+            entry.icmp_packets_per_second.down += delta.icmp_packets_per_second.down;
+            entry.icmp_packets_per_second.up += delta.icmp_packets_per_second.up;
             entry.tcp_packets += delta.tcp_packets;
             entry.tcp_retransmits += delta.tcp_retransmits;
         }
@@ -303,6 +375,9 @@ pub fn join_by_circuit<'a>(
                 CircuitLiveRow {
                     bytes_per_second: value.bytes_per_second,
                     shaped_bytes_per_second: value.shaped_bytes_per_second,
+                    sent_packets_per_second: value.sent_packets_per_second,
+                    udp_packets_per_second: value.udp_packets_per_second,
+                    icmp_packets_per_second: value.icmp_packets_per_second,
                     rtt_current_p50_nanos: DownUpOrder {
                         down: p50_down,
                         up: p50_up,
@@ -542,6 +617,8 @@ mod tests {
                 shaped_bytes_per_second: DownUpOrder { down: 890, up: 89 },
                 enqueued_packets_per_second: DownUpOrder { down: 90, up: 9 },
                 sent_packets_per_second: DownUpOrder { down: 89, up: 8 },
+                udp_packets_per_second: DownUpOrder::zeroed(),
+                icmp_packets_per_second: DownUpOrder::zeroed(),
                 tcp_packets: 90,
                 tcp_retransmits: 1,
             },
@@ -561,6 +638,51 @@ mod tests {
             a.tcp_retransmit_sample.down.packets.get(),
             90,
             "no first-sight sample"
+        );
+    }
+
+    #[test]
+    fn join_sums_the_hosts_sent_packet_rates_into_the_circuit() {
+        // `insight-g13`: the circuit packet rate is the SUM of its hosts' SENT
+        // (post-shaper) pps, exactly as the byte rates are summed — so the
+        // per-circuit LTS packet and byte columns share one SENT window.
+        let snap = snapshot(
+            10_000,
+            vec![
+                row(1, "192.0.2.10", 1_000, 100, 0, 100),
+                row(1, "192.0.2.11", 2_000, 200, 0, 100),
+                row(2, "198.51.100.5", 500, 50, 0, 50),
+            ],
+        );
+        let mut deltas = FxHashMap::default();
+        deltas.insert(
+            (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
+            HostDelta {
+                sent_packets_per_second: DownUpOrder { down: 700, up: 40 },
+                ..HostDelta::default()
+            },
+        );
+        deltas.insert(
+            (1, "192.0.2.11".parse::<IpAddr>().expect("test invariant")),
+            HostDelta {
+                sent_packets_per_second: DownUpOrder { down: 250, up: 60 },
+                ..HostDelta::default()
+            },
+        );
+        let joined = join_by_circuit(&snap, &deltas, resolve_known);
+        assert_eq!(
+            joined.len(),
+            1,
+            "only the circuit with a measured interval joins"
+        );
+        assert_eq!(
+            joined["circuit-a"].sent_packets_per_second,
+            DownUpOrder { down: 950, up: 100 },
+            "the circuit rate is the sum of its hosts' SENT pps"
+        );
+        assert!(
+            !joined.contains_key("circuit-b"),
+            "a first-sight circuit stays absent, never a fabricated zero"
         );
     }
 
@@ -708,5 +830,81 @@ mod tests {
         assert_eq!(delta.enqueued_packets_per_second.up, 400);
         assert_eq!(delta.sent_packets_per_second.down, 900);
         assert_eq!(delta.sent_packets_per_second.up, 450);
+    }
+
+    /// `insight-g24`: the per-protocol UDP/ICMP SENT counters difference into
+    /// per-direction rates over the same window, and `join_by_circuit` SUMS them
+    /// across a circuit's host rows — each circuit keeping only its own hosts.
+    /// The fixture leaves `sent_packets` at zero, so a split derived from the
+    /// all-protocol total (instead of its own wire counters) would read 0.
+    #[test]
+    fn protocol_splits_difference_and_sum_across_a_circuits_hosts() {
+        let mut host_a = row(1, "192.0.2.10", 1_000, 500, 0, 0);
+        host_a.udp_sent_packets_down = 100;
+        host_a.udp_sent_packets_up = 40;
+        host_a.icmp_sent_packets_down = 10;
+        host_a.icmp_sent_packets_up = 4;
+        let mut host_b = row(1, "192.0.2.11", 1_000, 500, 0, 0);
+        host_b.udp_sent_packets_down = 50;
+        host_b.udp_sent_packets_up = 20;
+        host_b.icmp_sent_packets_down = 5;
+        host_b.icmp_sent_packets_up = 2;
+        let mut other_circuit = row(2, "198.51.100.5", 1_000, 500, 0, 0);
+        other_circuit.udp_sent_packets_down = 999;
+        let snap1 = snapshot(1_000, vec![host_a, host_b, other_circuit]);
+        let (first_poll, seeds) = difference(&FxHashMap::default(), 0, &snap1);
+        assert!(first_poll.is_empty(), "no split rate on first sight");
+
+        let mut host_a = row(1, "192.0.2.10", 2_000, 1_000, 0, 0);
+        host_a.udp_sent_packets_down = 300;
+        host_a.udp_sent_packets_up = 90;
+        host_a.icmp_sent_packets_down = 30;
+        host_a.icmp_sent_packets_up = 14;
+        let mut host_b = row(1, "192.0.2.11", 2_000, 1_000, 0, 0);
+        host_b.udp_sent_packets_down = 150;
+        host_b.udp_sent_packets_up = 40;
+        host_b.icmp_sent_packets_down = 15;
+        host_b.icmp_sent_packets_up = 6;
+        let mut other_circuit = row(2, "198.51.100.5", 2_000, 1_000, 0, 0);
+        other_circuit.udp_sent_packets_down = 1_999;
+        let snap2 = snapshot(2_000, vec![host_a, host_b, other_circuit]);
+        let (deltas, _) = difference(&seeds, snap1.captured_at_millis, &snap2);
+
+        let a = deltas
+            .get(&(1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")))
+            .expect("host a rate after seed");
+        assert_eq!(
+            a.udp_packets_per_second,
+            DownUpOrder { down: 200, up: 50 },
+            "host a: the UDP wire counters difference into pps"
+        );
+        assert_eq!(
+            a.icmp_packets_per_second,
+            DownUpOrder { down: 20, up: 10 },
+            "host a: the ICMP wire counters difference into pps"
+        );
+        assert_eq!(
+            a.sent_packets_per_second,
+            DownUpOrder::zeroed(),
+            "the fixture's all-protocol total is zero: the split is not derived from it"
+        );
+
+        let joined = join_by_circuit(&snap2, &deltas, resolve_known);
+        let circuit_a = &joined["circuit-a"];
+        assert_eq!(
+            circuit_a.udp_packets_per_second,
+            DownUpOrder { down: 300, up: 70 },
+            "circuit-a sums BOTH its hosts' UDP rates"
+        );
+        assert_eq!(
+            circuit_a.icmp_packets_per_second,
+            DownUpOrder { down: 30, up: 14 },
+            "circuit-a sums BOTH its hosts' ICMP rates"
+        );
+        assert_eq!(
+            joined["circuit-b"].udp_packets_per_second,
+            DownUpOrder { down: 1_000, up: 0 },
+            "circuit-b carries only its own host (no leak across circuits)"
+        );
     }
 }

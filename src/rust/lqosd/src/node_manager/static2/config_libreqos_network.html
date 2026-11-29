@@ -1,0 +1,77 @@
+<div class="lqos-config-page lqos-config-page-wide">
+    <div id="configMenuContainer"></div>
+
+    <div class="lqos-config-grid">
+        <section class="lqos-config-panel">
+            <div class="lqos-config-panel-header d-flex justify-content-between align-items-start gap-2">
+                <div>
+                    <h5 class="lqos-config-panel-title" data-i18n="config.libreqos_network.title">LibreQoS network</h5>
+                    <div class="lqos-config-panel-subtitle" data-i18n="config.libreqos_network.subtitle">Sites and subscriber circuits in libreqos_network.json. Saving validates the whole file and applies it.</div>
+                </div>
+                <div class="d-flex gap-2">
+                    <button type="button" class="btn btn-sm btn-outline-secondary" id="lqnReload" data-i18n="config.libreqos_network.reload">Reload</button>
+                    <button type="button" class="btn btn-sm btn-primary" id="lqnSave" data-i18n="config.libreqos_network.save">Save</button>
+                </div>
+            </div>
+            <div class="lqos-config-section">
+                <div id="lqnBanner"></div>
+                <div class="row g-2 align-items-center mb-2">
+                    <div class="col-auto"><label class="form-label mb-0" for="lqnMode" data-i18n="config.libreqos_network.mode">Match mode</label></div>
+                    <div class="col-auto"><select class="form-select form-select-sm" id="lqnMode"></select></div>
+                    <div class="col-auto"><input type="search" class="form-control form-control-sm" id="lqnSearch" data-i18n-placeholder="config.libreqos_network.search" placeholder="Search circuits"></div>
+                </div>
+                <ul class="nav nav-tabs" role="tablist">
+                    <li class="nav-item"><button class="nav-link active" data-bs-toggle="tab" data-bs-target="#lqnCircuitsTab" type="button" data-i18n="config.libreqos_network.tab_circuits">Circuits</button></li>
+                    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#lqnSitesTab" type="button" data-i18n="config.libreqos_network.tab_sites">Sites</button></li>
+                    <li class="nav-item"><button class="nav-link" data-bs-toggle="tab" data-bs-target="#lqnRawTab" type="button" data-i18n="config.libreqos_network.tab_raw">Raw JSON</button></li>
+                </ul>
+                <div class="tab-content pt-2">
+                    <div class="tab-pane fade show active" id="lqnCircuitsTab">
+                        <button type="button" class="btn btn-sm btn-outline-primary mb-2" id="lqnAddCircuit" data-i18n="config.libreqos_network.add_circuit">Add circuit</button>
+                        <div id="lqnCircuitForm" class="lqos-config-note mb-2 d-none"></div>
+                        <div class="table-responsive lqos-table-wrap">
+                            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                                <thead>
+                                    <tr>
+                                        <th data-i18n="config.libreqos_network.col_id">ID</th>
+                                        <th data-i18n="config.libreqos_network.col_name">Name</th>
+                                        <th data-i18n="config.libreqos_network.col_site">Site</th>
+                                        <th data-i18n="config.libreqos_network.col_plan">Plan (Mbps)</th>
+                                        <th data-i18n="config.libreqos_network.col_match">Match</th>
+                                        <th></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="lqnCircuits"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <div class="tab-pane fade" id="lqnSitesTab">
+                        <div class="row g-2 mb-2">
+                            <div class="col-auto"><input type="text" class="form-control form-control-sm" id="lqnSiteId" data-i18n-placeholder="config.libreqos_network.site_id" placeholder="Site ID"></div>
+                            <div class="col-auto"><input type="text" class="form-control form-control-sm" id="lqnSiteName" data-i18n-placeholder="config.libreqos_network.site_name" placeholder="Site name"></div>
+                            <div class="col-auto"><button type="button" class="btn btn-sm btn-outline-primary" id="lqnAddSite" data-i18n="config.libreqos_network.add_site">Add site</button></div>
+                        </div>
+                        <div class="table-responsive lqos-table-wrap">
+                            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                                <thead>
+                                    <tr>
+                                        <th data-i18n="config.libreqos_network.col_id">ID</th>
+                                        <th data-i18n="config.libreqos_network.col_name">Name</th>
+                                        <th data-i18n="config.libreqos_network.col_circuits">Circuits</th>
+                                        <th></th>
+                                    </tr>
+                                </thead>
+                                <tbody id="lqnSites"></tbody>
+                            </table>
+                        </div>
+                    </div>
+                    <div class="tab-pane fade" id="lqnRawTab">
+                        <textarea class="form-control font-monospace" id="lqnRaw" rows="24" spellcheck="false"></textarea>
+                        <button type="button" class="btn btn-sm btn-outline-primary mt-2" id="lqnApplyRaw" data-i18n="config.libreqos_network.apply_raw">Use this JSON</button>
+                    </div>
+                </div>
+            </div>
+        </section>
+    </div>
+</div>
+<script src="config_libreqos_network.js%CACHEBUSTERS%"></script>

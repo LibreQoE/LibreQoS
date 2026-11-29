@@ -385,6 +385,15 @@ impl Default for HostId {
     }
 }
 
+/// One DNS resolution latency sample, attributed to the first-hop resolver
+/// (the DNS server) that answered it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsSample {
+    /// Resolution latency in microseconds.
+    pub latency_us: u32,
+    pub resolver_ip: IpAddr,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Ord, PartialOrd, Serialize, Deserialize)]
 pub struct FlowId {
     pub circuit_id: u64,
@@ -427,7 +436,8 @@ pub struct HostRow {
     /// The merged RTT sample view (the union across directions; every
     /// pre-directional consumer reads this unchanged).
     pub rtt_samples_us: Vec<u32>,
-    pub dns_samples_us: Vec<u32>,
+    /// Per-sample DNS latencies, each tagged with its answering resolver.
+    pub dns_samples_us: Vec<DnsSample>,
     pub tcp_sent_packets: u64,
     pub tcp_retransmits: u64,
     pub last_seen_millis: u64,
@@ -468,6 +478,21 @@ pub struct HostRow {
     pub sent_pkts_down: u64,
     #[serde(default)]
     pub sent_pkts_up: u64,
+    /// Per-direction UDP sent packets — the per-protocol SENT split's source,
+    /// the same base as `sent_pkts_down/up` (post-shaper, cumulative). Mirrors
+    /// the `tcp_sent_packets_*` precedent so the downstream `per_second`
+    /// differencing is the same code path. ADDITIVE (`serde(default)`): a frame
+    /// from a bridge that predates the split decodes to zero, never fabricated.
+    #[serde(default)]
+    pub udp_sent_packets_down: u64,
+    #[serde(default)]
+    pub udp_sent_packets_up: u64,
+    /// Per-direction ICMP sent packets — the companion of
+    /// `udp_sent_packets_down/up` on the same SENT base. ADDITIVE.
+    #[serde(default)]
+    pub icmp_sent_packets_down: u64,
+    #[serde(default)]
+    pub icmp_sent_packets_up: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -537,6 +562,13 @@ pub struct AnalyticsSnapshot {
     #[serde(default)]
     pub best_effort_hosts: Vec<HostRow>,
     pub active_flows: Vec<FlowRow>,
+    /// `insight-g10`: the number of TRACKED active flows at capture — the count
+    /// BEFORE the export row cap; the exported [`Self::active_flows`] vector may
+    /// be shorter. ADDITIVE (`serde(default)`): an older bridge sends no field
+    /// and a new reader decodes `0`; the emitter then falls back to its IP count
+    /// rather than publishing a false zero.
+    #[serde(default)]
+    pub active_flow_count: u64,
     pub recent_flows: Vec<FlowRow>,
     pub diagnostics: Diagnostics,
     /// K2 slice 2 §7: whole-bridge qdisc totals (additive field).
@@ -584,6 +616,37 @@ pub struct WorkerUtilRow {
     /// Cumulative per-phase TSC cycles (the stable order documented above).
     #[serde(default)]
     pub phase_cycles: Vec<u64>,
+    /// Hot-core triage rank 1 (all additive, cumulative since start; the page
+    /// derives rates from successive reads). Packets received / transmitted
+    /// per direction `[download, upload]`.
+    #[serde(default)]
+    pub rx_pkts: [u64; 2],
+    #[serde(default)]
+    pub tx_pkts: [u64; 2],
+    /// Handoff packets pushed to / consumed from other workers.
+    #[serde(default)]
+    pub handoff_enqueued_pkts: u64,
+    #[serde(default)]
+    pub handoff_dequeued_pkts: u64,
+    /// Peak sampled backlog (packets).
+    #[serde(default)]
+    pub backlog_max: u64,
+    /// HTB classes currently backlogged on this worker (its circuits whose
+    /// last sampled HTB state had pending packets, both directions): the H2
+    /// denominator. Not the DRR ring flag `htb_active` (always false post-pop).
+    #[serde(default)]
+    pub active_classes: u64,
+    /// Packets per RX queue this worker polls (every queue id, none dropped).
+    #[serde(default)]
+    pub rx_queues: Vec<RxQueuePkts>,
+}
+
+/// One RX queue's cumulative packets on one worker (hot-core triage rank 2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RxQueuePkts {
+    pub queue_id: u32,
+    pub download_pkts: u64,
+    pub upload_pkts: u64,
 }
 
 impl AnalyticsSnapshot {
@@ -661,6 +724,12 @@ pub struct QdiscDirectionRow {
     pub drop_pkts: u64,
     pub drop_pkts_queue_full: u64,
     pub aqm_marks: u64,
+    /// lqos-74t.204: cumulative packets/bytes refused at scheduler admission
+    /// (parked by a move, or unowned). Additive; older peers read zero.
+    #[serde(default)]
+    pub refused_pkts: u64,
+    #[serde(default)]
+    pub refused_bytes: u64,
 }
 
 /// K2 slice 2 §7: one requested slot's qdisc detail. `rtt_histogram` is the
@@ -966,9 +1035,29 @@ pub struct HealthReport {
     /// boots), `TopologyTier::as_str()` -> count. ADDITIVE (serde default).
     #[serde(default)]
     pub tier_counts: std::collections::BTreeMap<String, u64>,
+    /// lqos-74t.207.2 (C2): one row per physical dataplane port — PCI name,
+    /// link state and the port's own MAC. Read on the cold health path.
+    /// ADDITIVE (serde default): older readers ignore it.
+    #[serde(default)]
+    pub ports: Vec<PortHealth>,
 }
 
 /// Per-worker L3/L4 view (from the 1s utilization rollup stream).
+/// lqos-74t.207.2 (C2): a physical dataplane port as the bridge sees it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortHealth {
+    /// DPDK port id.
+    pub port_id: u16,
+    /// The ethdev name; the PCI address (BDF) for a PCI port.
+    pub name: String,
+    /// Link carrier up.
+    pub link_up: bool,
+    /// DPDK's link text, e.g. "Link up at 10000 Mbps FDX Autoneg".
+    pub link_text: String,
+    /// The port's own MAC address (`aa:bb:cc:dd:ee:ff`), when readable.
+    pub mac: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerHealth {
     pub queue_id: u16,
@@ -1052,16 +1141,28 @@ mod tests {
 
     /// Directional wire §4 headroom re-check: the worst-case snapshot
     /// (every row at `DEFAULT_MAX_ROWS`, every sample vec at the 8-cap,
-    /// every counter at `u64::MAX`) still fits the reply envelope.
+    /// every counter at `u64::MAX`) still fits the reply envelope. DNS samples
+    /// carry a resolver address, and serde_cbor encodes `IpAddr` as an enum
+    /// variant wrapping the raw octets, so the `IpAddr::V6` variant (16 address
+    /// octets vs 4 for V4) is the widest sample; the fixture pins it at
+    /// `u32::MAX` latency and the assertion measures the actual encoded size.
     #[test]
     fn worst_case_snapshot_fits_the_reply_envelope() {
         let samples: Vec<u32> = (0..8).map(|index| u32::MAX - index).collect();
+        let dns_samples: Vec<DnsSample> = (0..8)
+            .map(|index| DnsSample {
+                latency_us: u32::MAX - index,
+                resolver_ip: IpAddr::V6(std::net::Ipv6Addr::new(
+                    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+                )),
+            })
+            .collect();
         // The flow merged RTT vec is the concatenation of two capped rings.
         let merged_samples: Vec<u32> = (0..16).map(|index| u32::MAX - index).collect();
         let max = u64::MAX;
         let host = HostRow {
             rtt_samples_us: samples.clone(),
-            dns_samples_us: samples.clone(),
+            dns_samples_us: dns_samples.clone(),
             rtt_samples_down_us: samples.clone(),
             rtt_samples_up_us: samples.clone(),
             tcp_sent_packets: max,
@@ -1072,6 +1173,10 @@ mod tests {
             tcp_retransmits_up: max,
             sent_pkts_down: max,
             sent_pkts_up: max,
+            udp_sent_packets_down: max,
+            udp_sent_packets_up: max,
+            icmp_sent_packets_down: max,
+            icmp_sent_packets_up: max,
             last_seen_millis: max,
             ..HostRow::default()
         };
@@ -1109,6 +1214,15 @@ mod tests {
             encoded.len(),
             crate::ipc::MAX_SNAPSHOT_BYTES
         );
+
+        // The same worst-case frame must decode: `DnsSample` is the new
+        // nested wire type, lqosd never reads it, and no other test crosses
+        // its serializer/deserializer pair.
+        let decoded: AnalyticsSnapshot = serde_cbor::from_slice(&encoded).unwrap();
+        assert_eq!(
+            decoded.hosts[0].dns_samples_us, dns_samples,
+            "DNS samples keep their latency and resolver identity across CBOR"
+        );
     }
 
     /// Directional wire: the per-direction fields are additive — a frame
@@ -1125,6 +1239,10 @@ mod tests {
             "tcp_sent_packets_up",
             "sent_pkts_down",
             "sent_pkts_up",
+            "udp_sent_packets_down",
+            "udp_sent_packets_up",
+            "icmp_sent_packets_down",
+            "icmp_sent_packets_up",
         ];
         let strip = |value: serde_cbor::Value| {
             let mut value = value;
@@ -1144,6 +1262,19 @@ mod tests {
         assert_eq!(host.tcp_retransmits_down, 0);
         assert_eq!(host.tcp_sent_packets_up, 0);
         assert_eq!(host.sent_pkts_down, 0);
+        // `insight-g24`: the per-protocol SENT split is additive too — an old
+        // bridge frame leaves every split cell at zero (an emitter must fall
+        // back to zeros, never to a fabricated rate).
+        assert_eq!(
+            (
+                host.udp_sent_packets_down,
+                host.udp_sent_packets_up,
+                host.icmp_sent_packets_down,
+                host.icmp_sent_packets_up,
+            ),
+            (0, 0, 0, 0),
+            "pre-split frames decode to an honest-empty protocol split"
+        );
 
         let flow_bytes = strip(serde_cbor::value::to_value(FlowRow::default()).unwrap());
         let flow: FlowRow = serde_cbor::from_slice(&flow_bytes).unwrap();
@@ -1171,6 +1302,33 @@ mod tests {
         let snapshot: AnalyticsSnapshot = serde_cbor::from_slice(&bytes).unwrap();
         assert_eq!(snapshot.mapped, None);
         assert_eq!(snapshot.unmapped, None);
+    }
+
+    /// `insight-g10`: the tracked active-flow count is ADDITIVE — a frame from a
+    /// pre-g10 bridge decodes with 0 (the emitter must then fall back to its IP
+    /// count, never publish a false zero). NON-VACUOUS: the fixture CARRIES 41
+    /// before the field is stripped, so a typo'd key fails instead of passing on
+    /// the default.
+    #[test]
+    fn pre_g10_frames_default_the_active_flow_count() {
+        let snapshot = AnalyticsSnapshot {
+            active_flow_count: 41,
+            ..Default::default()
+        };
+        let mut value = serde_cbor::value::to_value(snapshot).unwrap();
+        if let serde_cbor::Value::Map(map) = &mut value {
+            assert!(
+                map.remove(&serde_cbor::Value::Text("active_flow_count".to_string()))
+                    .is_some(),
+                "the fixture must actually carry the field it strips"
+            );
+        }
+        let bytes = serde_cbor::to_vec(&value).unwrap();
+        let decoded: AnalyticsSnapshot = serde_cbor::from_slice(&bytes).unwrap();
+        assert_eq!(
+            decoded.active_flow_count, 0,
+            "an older bridge's frame has no count and defaults to 0"
+        );
     }
 
     /// `.66.1`: the class totals round-trip through the wire.
@@ -1248,6 +1406,8 @@ mod queue_stats_metadata_tests {
             drop_pkts: u64::MAX,
             drop_pkts_queue_full: u64::MAX,
             aqm_marks: u64::MAX,
+            refused_pkts: 0,
+            refused_bytes: 0,
         };
         let rows = (0..64)
             .map(|slot| QdiscDetailRow {
@@ -1349,10 +1509,34 @@ mod worker_util_exposure_tests {
             backlog_mean: 12,
             cycles_per_busy_lap: 1_000,
             phase_cycles: vec![1, 2, 3],
+            rx_pkts: [10, 20],
+            tx_pkts: [9, 19],
+            handoff_enqueued_pkts: 5,
+            handoff_dequeued_pkts: 4,
+            backlog_max: 77,
+            active_classes: 3,
+            rx_queues: vec![RxQueuePkts { queue_id: 30, download_pkts: 8, upload_pkts: 1 }],
         };
         let bytes = serde_cbor::to_vec(&row).unwrap();
         let decoded: WorkerUtilRow = serde_cbor::from_slice(&bytes).unwrap();
         assert_eq!(decoded, row);
+    }
+
+    /// Hot-core rank 1/2 fields are additive: a row from an OLDER bridge
+    /// (without them) still decodes, with them defaulted.
+    #[test]
+    fn worker_util_row_decodes_an_older_producer() {
+        #[derive(Serialize)]
+        struct OldRow {
+            queue_id: u16,
+            busy_ppm: u64,
+            phase_cycles: Vec<u64>,
+        }
+        let bytes = serde_cbor::to_vec(&OldRow { queue_id: 2, busy_ppm: 5, phase_cycles: vec![1] }).unwrap();
+        let decoded: WorkerUtilRow = serde_cbor::from_slice(&bytes).unwrap();
+        assert_eq!((decoded.queue_id, decoded.busy_ppm), (2, 5));
+        assert_eq!(decoded.active_classes, 0);
+        assert!(decoded.rx_queues.is_empty());
     }
 }
 

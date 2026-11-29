@@ -867,11 +867,15 @@ export class Dashboard {
         // Cadence Picker
         let cadenceDiv = document.createElement("div");
         cadenceDiv.id = this.divName + "_cadence";
+        cadenceDiv.className = "d-inline-flex align-items-center gap-1";
         let cadenceLabel = document.createElement("label");
         cadenceLabel.htmlFor = "cadencePicker";
+        cadenceLabel.className = "small text-body-secondary mb-0";
         cadenceLabel.innerText = t("dashboard.refresh_rate");
         let cadencePicker = document.createElement("input");
         cadencePicker.id = "cadencePicker";
+        cadencePicker.className = "form-control form-control-sm lqos-num";
+        cadencePicker.style.width = "64px";
         cadencePicker.type = "number";
         cadencePicker.min = "1";
         cadencePicker.max = "60";

@@ -38,39 +38,38 @@
     <select class="form-select form-select-sm w-auto" id="languageSelect"></select>
 </div>
 
-<div id="container" class="pad4 flex-fill d-flex align-items-start">
-    <div class="row w-100">
-        <div class="col-sm-4"></div>
-        <div class="col-sm-4">
-            <div class="card shadow-sm border-0">
-                <div class="card-body">
-                    <h5 class="card-title" data-i18n="login.action">Login</h5>
-                    <p data-i18n="login.intro">Please enter a username and password to access LibreQoS.</p>
-                    <p data-i18n="login.users_hint">You can control access locally with bin/lqusers from the console.</p>
-                    <table class="table">
-                        <tr>
-                            <td data-i18n="login.username">Username</td>
-                            <td><input type="text" id="username" /></td>
-                        </tr>
-                        <tr>
-                            <td data-i18n="login.password">Password</td>
-                            <td><input type="password" id="password" /></td>
-                        </tr>
-                    </table>
-                    <a class="btn btn-primary" id="btnLogin" data-i18n="login.action">Login</a>
-                </div>
-            </div>
+<div id="container" class="flex-fill d-flex flex-column align-items-center justify-content-center px-3 py-4">
+    <div class="w-100" style="max-width: 420px;">
+        <div class="text-center mb-3">
+            <img class="lqos_logo" src="tinylogo.svg" height="44" alt="">
         </div>
-        <div class="col-sm-4"></div>
+        <section class="lqos-panel">
+            <div class="lqos-panel-header">
+                <h1 class="lqos-panel-title" data-i18n="login.action">Login</h1>
+            </div>
+            <div class="lqos-panel-body">
+                <p class="small text-body-secondary mb-2" data-i18n="login.intro">Please enter a username and password to access LibreQoS.</p>
+                <p class="small text-body-secondary mb-3" data-i18n="login.users_hint">You can control access locally with bin/lqusers from the console.</p>
+                <div class="mb-3">
+                    <label class="form-label small" for="username" data-i18n="login.username">Username</label>
+                    <input type="text" class="form-control" id="username" autocomplete="username" />
+                </div>
+                <div class="mb-3">
+                    <label class="form-label small" for="password" data-i18n="login.password">Password</label>
+                    <input type="password" class="form-control" id="password" autocomplete="current-password" />
+                </div>
+                <a class="btn btn-primary w-100" id="btnLogin" data-i18n="login.action">Login</a>
+            </div>
+        </section>
+
+        <div id="loginError" class="alert alert-danger d-none mt-3 mb-0">
+            <i class="fas fa-exclamation-triangle me-2"></i>
+            <span id="loginErrorText" data-i18n="login.error_default">Login failed. You can manage users via the lqusers CLI tool on the LibreQoS server.</span>
+        </div>
     </div>
 </div>
 
-<div id="loginError" class="alert alert-danger d-none mt-3 mx-auto" style="max-width: 720px;">
-    <i class="fas fa-exclamation-triangle me-2"></i>
-    <span id="loginErrorText" data-i18n="login.error_default">Login failed. You can manage users via the lqusers CLI tool on the LibreQoS server.</span>
-</div>
-
-<footer class="justify-content-center text-body-tertiary text-center py-3">
+<footer class="justify-content-center text-body-tertiary text-center py-3 small">
     <span data-i18n="common.footer.copyright">&copy; Copyright 2022-</span><span id="year"></span><span data-i18n="common.footer.rights">, LibreQoE LLC. All Rights Reserved.</span>
 </footer>
 

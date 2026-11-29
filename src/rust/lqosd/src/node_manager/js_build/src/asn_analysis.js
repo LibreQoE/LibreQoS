@@ -387,6 +387,7 @@ function renderLeaderboard() {
         if (row.asn === state.selectedAsn) {
             tr.classList.add("is-selected");
             tr.setAttribute("aria-current", "true");
+            tr.setAttribute("aria-selected", String(true));
         }
         tr.addEventListener("click", () => setSelectedAsn(row.asn));
         tr.addEventListener("keydown", (event) => {

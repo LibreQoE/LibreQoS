@@ -6,6 +6,8 @@ import {
     renderConfigMenu,
     saveNetworkAndDevices,
     saveNetworkJsonOnly,
+    fillTopologyLockBanner,
+    topologyEditorsLockLinks,
     topologyEditorsLockMessage,
     topologyEditorsLocked,
 } from "./config/config_helper";
@@ -31,7 +33,8 @@ function applyEditorLockState() {
 
     const banner = $("#networkEditorLock");
     if (topology_editor_locked && topology_editor_lock_message) {
-        banner.removeClass("d-none").text(topology_editor_lock_message);
+        banner.removeClass("d-none");
+        fillTopologyLockBanner(banner[0], topology_editor_lock_message, topologyEditorsLockLinks(window.config || {}));
     } else {
         banner.addClass("d-none").text("");
     }

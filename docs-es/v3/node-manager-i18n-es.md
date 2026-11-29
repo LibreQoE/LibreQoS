@@ -1,8 +1,9 @@
 # Idioma de la interfaz web
 
-El marco del dashboard de `lqosd` se puede mostrar en inglés o en español. Esta
-página cubre dónde se elige, cómo se recuerda, el valor predeterminado del nodo,
-qué alcanza realmente la traducción y cómo agregar otro idioma.
+El marco del dashboard de `lqosd` se puede mostrar en inglés (`en`), español
+(`es`) o portugués de Brasil (`pt-BR`). Esta página cubre dónde se elige, cómo
+se recuerda, el valor predeterminado del nodo, qué alcanza realmente la
+traducción y cómo agregar otro idioma.
 
 Aplica al dashboard local en `http://ip_del_shaper:9123`. El resto del flujo de
 operación se documenta en el conjunto de documentación de LibreQoS v3 (en inglés).
@@ -11,7 +12,8 @@ operación se documenta en el conjunto de documentación de LibreQoS v3 (en ingl
 
 - Elija el idioma en el selector de idioma de la barra lateral, en su propio
   elemento justo encima de `Display` (`Apariencia`). Cada opción aparece en su
-  propio idioma (`English`, `Español`) y la activa queda preseleccionada. Antes
+  propio idioma (`English`, `Español`, `Português (Brasil)`) y la activa queda
+  preseleccionada. Antes
   de iniciar sesión, el mismo selector aparece en la esquina superior derecha de
   las pantallas de inicio de sesión y de primera ejecución, así que una
   instalación nueva puede cambiarse a español en la primera página que muestra.

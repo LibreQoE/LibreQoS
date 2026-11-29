@@ -117,6 +117,11 @@ pub struct BridgeStatsSnapshot {
     /// Subscriber IPs with at least one ACTIVE flow this poll (T2a:
     /// per-circuit active-flow counts without a flow-row export).
     pub active_flow_ips: FxHashSet<IpAddr>,
+    /// `insight-g10`: the bridge's tracked active-flow count — the count BEFORE
+    /// the export row cap; the exported flow rows may be shorter. `0` from an
+    /// older bridge — consumers fall back to the IP count rather than publish a
+    /// false zero.
+    pub active_flow_count: u64,
     /// K2 slice 1: the whole-bridge top-level interval rates (actual +
     /// shaped), differenced per poll. The bridge's own totals are not
     /// truncated by the host-row limit — the sparkline reads these two
@@ -201,6 +206,16 @@ pub struct IpLiveRow {
 #[derive(Clone, Debug, Default)]
 pub struct TreeLiveView {
     pub current_throughput: FxHashMap<usize, DownUpOrder<u64>>,
+    /// `insight-g13`: per-node SENT (post-shaper) packets per second, rolled up
+    /// over the SAME self-inclusive `parents` chains as `current_throughput` —
+    /// the pps companion to that delivered byte series (the LTS per-site
+    /// packet column).
+    pub current_packets: FxHashMap<usize, DownUpOrder<u64>>,
+    /// `insight-g24`: per-node UDP/ICMP SENT pps, rolled up over the SAME
+    /// self-inclusive `parents` chains as `current_packets` — the per-protocol
+    /// split of that series (the LTS per-site protocol columns).
+    pub current_udp_packets: FxHashMap<usize, DownUpOrder<u64>>,
+    pub current_icmp_packets: FxHashMap<usize, DownUpOrder<u64>>,
     /// K2 slice 1: per-node RTT p50 (ms) rolled up from the circuits' p50s.
     pub rtts: FxHashMap<usize, Vec<f32>>,
     /// K2 slice 2 729b: per-node pooled RTT histogram, bucketed locally from
@@ -407,8 +422,13 @@ pub(crate) fn total_sent_packets_per_second(
     })
 }
 
-/// 3b: the all-protocol ENQUEUED packets/second summed across the per-IP rows
-/// (the batch payload's packet series). PURE.
+/// 3b: the all-protocol ENQUEUED packets/second summed across the per-IP rows.
+/// This is NOT the LTS batch payload's packet series — that is the SENT fold,
+/// `total_sent_packets_per_second`, since `insight-g6`. The only consumer here
+/// is the live streaming-shaper responder, and the parity is KERNEL-PATH only:
+/// there both read the tracker's enqueued pps, while on a bridge box the
+/// dashboard/ticker reads the SENT fold — so the streaming responder's enqueued
+/// packets intentionally differ. PURE.
 pub(crate) fn total_enqueued_packets_per_second(
     by_ip: &FxHashMap<IpAddr, IpLiveRow>,
 ) -> DownUpOrder<u64> {
@@ -421,8 +441,11 @@ pub(crate) fn total_enqueued_packets_per_second(
 
 /// 3b (rev 857): the live streaming-shaper rates from the bridge snapshot —
 /// the fourth K3-orphan's bridge source. The headline is the DELIVERED (shaped)
-/// bits/s (display semantics); packets are the enqueued fold (the batch's
-/// companion). PURE.
+/// bits/s (display semantics); packets are the enqueued fold — NOT the LTS batch
+/// payload's packet series, which is the SENT fold (`insight-g6`). The parity
+/// with the dashboard/ticker is KERNEL-PATH only: there both read the tracker's
+/// enqueued pps, while on a bridge box the ticker reads the SENT fold, so these
+/// enqueued packets intentionally differ. PURE.
 pub(crate) fn live_shaper_rates(
     snapshot: &BridgeStatsSnapshot,
 ) -> (DownUpOrder<u64>, DownUpOrder<u64>, DownUpOrder<u64>) {
@@ -1376,6 +1399,64 @@ pub fn raw_queue_snapshot(circuit_id: &str) -> Option<QueueStoreTransit> {
 /// Returns `None` when the actor is inactive, the circuit is unknown, the
 /// socket was never pinned, or the request fails — the caller renders
 /// "unavailable" rather than fabricating a row.
+/// `lqos-74t.204`: queue evidence for one blackhole candidate: whether its own
+/// queue holds packets, and its cumulative count of packets the bridge REFUSED
+/// at admission (parked by a move, or unowned), both directions summed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueueEvidence {
+    pub queue_nonempty: bool,
+    pub refused_pkts: u64,
+}
+
+impl QueueEvidence {
+    fn from_row(row: &QdiscDetailRow) -> Self {
+        Self {
+            queue_nonempty: row.download.queue_depth_pkts != 0
+                || row.upload.queue_depth_pkts != 0,
+            refused_pkts: row
+                .download
+                .refused_pkts
+                .saturating_add(row.upload.refused_pkts),
+        }
+    }
+}
+
+/// `lqos-74t.204`: [`QueueEvidence`] for a set of blackhole candidates in ONE
+/// chunked request per `QUEUE_STATS_CHUNK` slots (not one connection per
+/// candidate: each fetch costs the collector cross-worker merges). A circuit
+/// whose slot is unknown, or whose chunk failed, is absent from the map
+/// (= QueueStats unavailable for it).
+pub fn queue_evidence_for_circuits(circuit_ids: &[String]) -> std::collections::HashMap<String, QueueEvidence> {
+    let mut out = std::collections::HashMap::new();
+    if circuit_ids.is_empty() || !is_active() {
+        return out;
+    }
+    let Some(socket) = ANALYTICS_SOCKET.get() else {
+        return out;
+    };
+    let snap = snapshot();
+    let mut slot_to_circuit: std::collections::HashMap<u64, &str> = std::collections::HashMap::new();
+    let mut slots: Vec<u64> = Vec::with_capacity(circuit_ids.len());
+    for id in circuit_ids {
+        if let Some(row) = snap.by_circuit_id.get(id) {
+            if slot_to_circuit.insert(row.bridge_circuit_id, id.as_str()).is_none() {
+                slots.push(row.bridge_circuit_id);
+            }
+        }
+    }
+    for chunk in slots.chunks(QUEUE_STATS_CHUNK) {
+        let Ok(reply) = connect_queue_stats(socket, chunk) else {
+            continue;
+        };
+        for row in &reply.rows {
+            if let Some(id) = slot_to_circuit.get(&row.slot_id) {
+                out.insert((*id).to_string(), QueueEvidence::from_row(row));
+            }
+        }
+    }
+    out
+}
+
 pub fn queue_stats_for_circuit(circuit_id: &str) -> Option<QdiscDetailRow> {
     if !is_active() {
         return None;
@@ -2022,6 +2103,7 @@ fn poll_and_store_with(
                 by_ip,
                 best_effort_by_ip,
                 active_flow_ips,
+                active_flow_count: next.active_flow_count,
                 bridge_actual_bytes_per_second,
                 bridge_shaped_bytes_per_second,
                 bridge_mapped_bytes_per_second,
@@ -2617,6 +2699,9 @@ fn now_unix_estimate() -> u64 {
     lqos_utils::unix_time::unix_now().unwrap_or(0)
 }
 
+/// Pure tree rollup: folds the joined circuit rows through the published
+/// `network.json` `parents` chains into a [`TreeLiveView`] (self-inclusive
+/// below root).
 fn build_tree_live_view(
     joined: &FxHashMap<String, CircuitLiveRow>,
     parent_by_circuit: &FxHashMap<String, String>,
@@ -2668,6 +2753,29 @@ fn build_tree_live_view(
                     .or_insert_with(DownUpOrder::zeroed);
                 entry.down += row.shaped_bytes_per_second.down;
                 entry.up += row.shaped_bytes_per_second.up;
+                // `insight-g13`: the circuit's SENT pps rides the same chain,
+                // so every node's packet rollup describes the bytes above.
+                let sent_packets = view
+                    .current_packets
+                    .entry(idx)
+                    .or_insert_with(DownUpOrder::zeroed);
+                sent_packets.down += row.sent_packets_per_second.down;
+                sent_packets.up += row.sent_packets_per_second.up;
+                // `insight-g24`: the circuit's UDP/ICMP split rides the same
+                // chain as the all-protocol fold above, so each node's protocol
+                // columns partition its own packet rollup on one window.
+                let udp_packets = view
+                    .current_udp_packets
+                    .entry(idx)
+                    .or_insert_with(DownUpOrder::zeroed);
+                udp_packets.down += row.udp_packets_per_second.down;
+                udp_packets.up += row.udp_packets_per_second.up;
+                let icmp_packets = view
+                    .current_icmp_packets
+                    .entry(idx)
+                    .or_insert_with(DownUpOrder::zeroed);
+                icmp_packets.down += row.icmp_packets_per_second.down;
+                icmp_packets.up += row.icmp_packets_per_second.up;
                 // K2 slice 1: RTT p50 (ms) + circuits-with-samples counts.
                 // F3-B A1: the per-node RTT list is the CIRCUIT VIEW's source
                 // (the tracker `median_latency()`), NOT the bridge per-IP p50
@@ -2705,6 +2813,26 @@ fn build_tree_live_view(
     }
     view.unmatched_circuits = unmatched.total();
     (view, unmatched)
+}
+
+/// Test-only view of [`build_tree_live_view`] for the stats-submission payload
+/// tests: the rollup's unmatched diagnostics stay internal, while the payload
+/// wiring is exercised against the REAL builder (a hand-built [`TreeLiveView`]
+/// would pass with the rollup deleted).
+#[cfg(test)]
+pub(crate) fn build_tree_live_view_for_tests(
+    joined: &FxHashMap<String, CircuitLiveRow>,
+    parent_by_circuit: &FxHashMap<String, String>,
+) -> TreeLiveView {
+    build_tree_live_view(
+        joined,
+        parent_by_circuit,
+        &lqos_utils::DynamicOriginRows::default(),
+        0,
+        false,
+        &FxHashMap::default(),
+    )
+    .0
 }
 
 fn mark_tree_live_view_stale() {
@@ -3875,13 +4003,51 @@ mod tests {
 
 }
 
+/// Test-only `network.json` store fixtures shared by the bridge-analytics and
+/// stats-submission tests.
+///
+/// The tree store is PROCESS-GLOBAL, and writing it is only serialized, never
+/// undone: a fixture that leaves its nodes behind becomes another module's
+/// unexpected input. Every writer therefore returns [`TreeStoreRestore`], which
+/// puts the previous node set back when the test ends.
 #[cfg(test)]
-mod tree_live_tests {
-    use super::*;
+pub(crate) mod tree_fixtures {
     use lqos_config::NetworkJsonNode;
     use lqos_utils::units::DownUpOrder;
 
-    fn store_node(name: &str, parents: Vec<usize>, immediate: Option<usize>) -> NetworkJsonNode {
+    /// Restores the process-global `network.json` node set on drop.
+    pub(crate) struct TreeStoreRestore {
+        nodes: Vec<NetworkJsonNode>,
+    }
+
+    impl Drop for TreeStoreRestore {
+        fn drop(&mut self) {
+            let nodes = std::mem::take(&mut self.nodes);
+            lqos_network_devices::with_network_json_write(|net_json| {
+                net_json.nodes = nodes;
+            });
+        }
+    }
+
+    /// Replaces the whole tree store with `nodes`, returning the guard that
+    /// restores the previous nodes. Callers hold [`hold_network_json_lock`] (and
+    /// bind the guard) for the test's lifetime.
+    pub(crate) fn write_store_nodes(nodes: Vec<NetworkJsonNode>) -> TreeStoreRestore {
+        let previous =
+            lqos_network_devices::with_network_json_read(|net_json| net_json.nodes.clone());
+        lqos_network_devices::with_network_json_write(|net_json| {
+            net_json.nodes = nodes;
+        });
+        TreeStoreRestore { nodes: previous }
+    }
+
+    /// One store node whose `parents` chain is given explicitly (self-inclusive
+    /// below root, as `network.json` publishes it).
+    pub(crate) fn store_node(
+        name: &str,
+        parents: Vec<usize>,
+        immediate: Option<usize>,
+    ) -> NetworkJsonNode {
         NetworkJsonNode {
             name: name.to_string(),
             id: Some(name.to_string()),
@@ -3907,6 +4073,25 @@ mod tree_live_tests {
         }
     }
 
+    /// Holds the crate-wide `network.json` lock for a test's tree lifetime, on top
+    /// of the module `TEST_LOCK` these tests also take: the tree is process-global
+    /// and `node_manager::local_api` publishes trees in its own tests, so the
+    /// module lock alone leaves a cross-module mutation window.
+    pub(crate) fn hold_network_json_lock() -> std::sync::MutexGuard<'static, ()> {
+        crate::test_support::network_json_test_lock()
+            .lock()
+            .expect("network.json test lock should not be poisoned")
+    }
+}
+
+#[cfg(test)]
+mod tree_live_tests {
+    use super::tree_fixtures::{
+        TreeStoreRestore, hold_network_json_lock, store_node, write_store_nodes,
+    };
+    use super::*;
+    use lqos_utils::units::DownUpOrder;
+
     fn row(shaped_down: u64, shaped_up: u64) -> translate::CircuitLiveRow {
         translate::CircuitLiveRow {
             bytes_per_second: DownUpOrder::zeroed(),
@@ -3914,6 +4099,9 @@ mod tree_live_tests {
                 down: shaped_down,
                 up: shaped_up,
             },
+            sent_packets_per_second: DownUpOrder::zeroed(),
+            udp_packets_per_second: DownUpOrder::zeroed(),
+            icmp_packets_per_second: DownUpOrder::zeroed(),
             rtt_current_p50_nanos: DownUpOrder {
                 down: None,
                 up: None,
@@ -3927,26 +4115,29 @@ mod tree_live_tests {
 
     /// root -> site -> ap (ap's chain [0,1,2]). The CIRCUIT is a catalog row
     /// (`c1`) whose `parent_node` is `ap` — it is not a tree node.
-    /// Callers hold [`hold_network_json_lock`] for the test's lifetime.
-    fn write_store() {
-        lqos_network_devices::with_network_json_write(|net_json| {
-            net_json.nodes.clear();
-            net_json.nodes.push(store_node("Root", vec![], None));
-            net_json.nodes.push(store_node("site", vec![0, 1], Some(0)));
-            net_json
-                .nodes
-                .push(store_node("ap", vec![0, 1, 2], Some(1)));
-        });
+    /// Returns the store-restore guard: bind it AFTER [`hold_network_json_lock`]
+    /// so the tree is put back while the lock is still held.
+    fn write_store() -> TreeStoreRestore {
+        write_store_nodes(vec![
+            store_node("Root", vec![], None),
+            store_node("site", vec![0, 1], Some(0)),
+            store_node("ap", vec![0, 1, 2], Some(1)),
+        ])
     }
 
-    /// Holds the crate-wide `network.json` lock for a test's tree lifetime, on top
-    /// of the module `TEST_LOCK` these tests also take: the tree is process-global
-    /// and `node_manager::local_api` publishes trees in its own tests, so the
-    /// module lock alone leaves a cross-module mutation window.
-    fn hold_network_json_lock() -> std::sync::MutexGuard<'static, ()> {
-        crate::test_support::network_json_test_lock()
-            .lock()
-            .expect("network.json test lock should not be poisoned")
+    /// `insight-g13` fixture: a three-level published chain
+    /// root -> region -> ap -> leaf-site, plus a SIBLING site branch under
+    /// root. A circuit whose `parent_node` is `leaf-site` must roll up
+    /// leaf-site, ap, region and root — never the sibling.
+    /// Returns the store-restore guard (bind it after the lock).
+    fn write_branching_store() -> TreeStoreRestore {
+        write_store_nodes(vec![
+            store_node("Root", vec![], None),
+            store_node("region", vec![0, 1], Some(0)),
+            store_node("ap", vec![0, 1, 2], Some(1)),
+            store_node("leaf-site", vec![0, 1, 2, 3], Some(2)),
+            store_node("sibling", vec![0, 4], Some(0)),
+        ])
     }
 
     /// 3b DEFECT 1 oracle (rig-shaped): a catalog circuit `c1` with
@@ -3955,7 +4146,7 @@ mod tree_live_tests {
     fn circuit_rows_attribute_through_their_parent_node() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
         let _network = hold_network_json_lock();
-        write_store();
+        let _store = write_store();
         let mut parents: FxHashMap<String, String> = FxHashMap::default();
         parents.insert("c1".to_string(), "ap".to_string());
         let mut joined = FxHashMap::default();
@@ -3982,6 +4173,90 @@ mod tree_live_tests {
         assert_eq!(view.captured_at_millis, 42);
     }
 
+    /// `insight-g13`/`insight-g24`: the per-node packet rollup follows the SAME
+    /// self-inclusive `parents` chain as the byte rollup — the circuit's parent
+    /// node and every ancestor carry its SENT pps AND its per-protocol split —
+    /// and a sibling branch carries only its own circuits (no leak across the
+    /// tree, at any level).
+    #[test]
+    fn current_packets_roll_up_the_parents_chain_and_never_leak_to_a_sibling() {
+        let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
+        let _network = hold_network_json_lock();
+        let _store = write_branching_store();
+        let mut parents: FxHashMap<String, String> = FxHashMap::default();
+        parents.insert("c1".to_string(), "leaf-site".to_string());
+        parents.insert("c2".to_string(), "sibling".to_string());
+        let mut joined = FxHashMap::default();
+        let mut leaf = row(100, 50);
+        leaf.sent_packets_per_second = DownUpOrder { down: 900, up: 120 };
+        leaf.udp_packets_per_second = DownUpOrder { down: 400, up: 30 };
+        leaf.icmp_packets_per_second = DownUpOrder { down: 20, up: 4 };
+        joined.insert("c1".to_string(), leaf);
+        let mut sibling = row(10, 5);
+        sibling.sent_packets_per_second = DownUpOrder { down: 7, up: 3 };
+        sibling.udp_packets_per_second = DownUpOrder { down: 5, up: 1 };
+        sibling.icmp_packets_per_second = DownUpOrder { down: 2, up: 1 };
+        joined.insert("c2".to_string(), sibling);
+
+        let (view, unmatched) = build_tree_live_view(
+            &joined,
+            &parents,
+            &lqos_utils::DynamicOriginRows::default(),
+            1,
+            false,
+            &FxHashMap::default(),
+        );
+        assert_eq!(unmatched.total(), 0, "both parents resolve");
+        // leaf-site's chain [0,1,2,3]: region, ap and the leaf all carry c1.
+        for idx in 1..=3 {
+            assert_eq!(
+                view.current_packets.get(&idx),
+                Some(&DownUpOrder { down: 900, up: 120 }),
+                "node {idx} must carry c1's SENT pps, self-inclusive"
+            );
+            assert_eq!(
+                view.current_udp_packets.get(&idx),
+                Some(&DownUpOrder { down: 400, up: 30 }),
+                "node {idx} carries c1's UDP split on the same chain"
+            );
+            assert_eq!(
+                view.current_icmp_packets.get(&idx),
+                Some(&DownUpOrder { down: 20, up: 4 }),
+                "node {idx} carries c1's ICMP split on the same chain"
+            );
+        }
+        assert_eq!(
+            view.current_packets.get(&0),
+            Some(&DownUpOrder { down: 907, up: 123 }),
+            "root carries both branches"
+        );
+        assert_eq!(
+            view.current_udp_packets.get(&0),
+            Some(&DownUpOrder { down: 405, up: 31 }),
+            "root's UDP split carries both branches"
+        );
+        assert_eq!(
+            view.current_icmp_packets.get(&0),
+            Some(&DownUpOrder { down: 22, up: 5 }),
+            "root's ICMP split carries both branches"
+        );
+        assert_eq!(
+            view.current_packets.get(&4),
+            Some(&DownUpOrder { down: 7, up: 3 }),
+            "the sibling branch carries only its own circuit"
+        );
+        assert_eq!(
+            view.current_udp_packets.get(&4),
+            Some(&DownUpOrder { down: 5, up: 1 }),
+            "the sibling's UDP split never picks up c1's counts"
+        );
+        assert_eq!(
+            view.current_icmp_packets.get(&4),
+            Some(&DownUpOrder { down: 2, up: 1 }),
+            "and neither does its ICMP split"
+        );
+    }
+
     /// F3-B A1 (`docs/executive_rtt_rollup_card.md` §4c): the per-node `rtts`
     /// list is the TRACKER `median_latency()` source, NOT the bridge per-IP p50
     /// (`rtt_current_p50_nanos`). A site whose circuits read <100 ms rolls up
@@ -3990,7 +4265,7 @@ mod tree_live_tests {
     fn current_circuit_without_parent_is_pruned_not_unmatched() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
         let _network = hold_network_json_lock();
-        write_store();
+        let _store = write_store();
         let mut joined = FxHashMap::default();
         joined.insert("c1".to_string(), row(1, 1));
         let (view, _unmatched) = build_tree_live_view(
@@ -4004,7 +4279,7 @@ mod tree_live_tests {
     fn tree_live_view_rtts_use_the_tracker_median_source() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
         let _network = hold_network_json_lock();
-        write_store();
+        let _store = write_store();
         let mut parents: FxHashMap<String, String> = FxHashMap::default();
         parents.insert("c1".to_string(), "ap".to_string());
         let mut joined = FxHashMap::default();
@@ -4035,7 +4310,7 @@ mod tree_live_tests {
     fn stale_circuit_without_a_parent_is_pruned() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
         let _network = hold_network_json_lock();
-        write_store();
+        let _store = write_store();
         let mut parents: FxHashMap<String, String> = FxHashMap::default();
         parents.insert("c1".to_string(), "ap".to_string());
         let mut joined = FxHashMap::default();
@@ -4073,7 +4348,7 @@ mod tree_live_tests {
     #[test]
     fn dynamic_origin_unmatched_rows_are_counted_but_never_warn() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
-        write_store();
+        let _store = write_store();
         let mut parents: FxHashMap<String, String> = FxHashMap::default();
         parents.insert("dynamic-range:Default".to_string(), "missing-node".to_string());
         let mut joined = FxHashMap::default();
@@ -4131,7 +4406,7 @@ mod tree_live_tests {
     #[test]
     fn publishing_an_unmatched_dynamic_origin_row_never_arms_the_warn() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
-        write_store();
+        let _store = write_store();
         // The warn state is process-global: start cold so "armed" is THIS test's.
         *super::UNMATCHED_WARN_STATE.lock() = super::UnmatchedWarnState::default();
 
@@ -4202,7 +4477,7 @@ mod tree_live_tests {
     fn sibling_circuit_rows_accumulate() {
         let _guard = super::tests::TEST_LOCK.lock().expect("test invariant");
         let _network = hold_network_json_lock();
-        write_store();
+        let _store = write_store();
         let mut parents: FxHashMap<String, String> = FxHashMap::default();
         parents.insert("c1".to_string(), "ap".to_string());
         parents.insert("c2".to_string(), "ap".to_string());
@@ -4348,6 +4623,8 @@ mod tree_live_tests {
                 shaped_bytes_per_second: DownUpOrder { down: 9, up: 18 },
                 enqueued_packets_per_second: DownUpOrder { down: 5, up: 7 },
                 sent_packets_per_second: DownUpOrder { down: 4, up: 6 },
+                udp_packets_per_second: DownUpOrder::zeroed(),
+                icmp_packets_per_second: DownUpOrder::zeroed(),
                 tcp_packets: 5,
                 tcp_retransmits: 1,
             },
@@ -4359,6 +4636,8 @@ mod tree_live_tests {
                 shaped_bytes_per_second: DownUpOrder { down: 1, up: 2 },
                 enqueued_packets_per_second: DownUpOrder { down: 3, up: 2 },
                 sent_packets_per_second: DownUpOrder { down: 2, up: 1 },
+                udp_packets_per_second: DownUpOrder::zeroed(),
+                icmp_packets_per_second: DownUpOrder::zeroed(),
                 tcp_packets: 3,
                 tcp_retransmits: 0,
             },
@@ -4370,6 +4649,8 @@ mod tree_live_tests {
                 shaped_bytes_per_second: DownUpOrder { down: 6, up: 7 },
                 enqueued_packets_per_second: DownUpOrder { down: 1, up: 1 },
                 sent_packets_per_second: DownUpOrder { down: 1, up: 1 },
+                udp_packets_per_second: DownUpOrder::zeroed(),
+                icmp_packets_per_second: DownUpOrder::zeroed(),
                 tcp_packets: 2,
                 tcp_retransmits: 0,
             },
@@ -4962,6 +5243,8 @@ mod tree_live_tests {
             tins: vec![QdiscTinRow::default()],
             drop_pkts,
             aqm_marks: marks,
+            refused_pkts: 0,
+            refused_bytes: 0,
             ..Default::default()
         };
         let fifo = QdiscDirectionRow::default(); // no tins == not CAKE
@@ -5123,6 +5406,9 @@ mod last_good_age_tests {
         CircuitLiveRow {
             bytes_per_second: DownUpOrder::zeroed(),
             shaped_bytes_per_second: DownUpOrder::zeroed(),
+            sent_packets_per_second: DownUpOrder::zeroed(),
+            udp_packets_per_second: DownUpOrder::zeroed(),
+            icmp_packets_per_second: DownUpOrder::zeroed(),
             rtt_current_p50_nanos: DownUpOrder::default(),
             rtt_histogram: Default::default(),
             tcp_retransmit_sample: DownUpOrder {
@@ -5329,6 +5615,8 @@ mod raw_queue_tests {
                 drop_pkts: 5,
                 drop_pkts_queue_full: 1,
                 aqm_marks: 6,
+                refused_pkts: 0,
+                refused_bytes: 0,
             },
             upload: QdiscDirectionRow::default(),
             rtt_histogram: Default::default(),

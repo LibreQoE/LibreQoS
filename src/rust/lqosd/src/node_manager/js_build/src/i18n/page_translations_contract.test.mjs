@@ -192,11 +192,10 @@ const PAGES = [
         bundles: [new URL("../config_interface.js", import.meta.url)],
         pinned: [
             "config.interface.title",
-            "config.interface.bridge.mtu_help",
-            "config.interface.actions.apply",
-            "config.interface.confirm.intro",
-            "config.interface.review.tabs_aria",
-            "config.interface.select.interface",
+            "config.interface.readonly.change_hint",
+            "config.interface.readonly.col_pci",
+            "config.interface.readonly.mode_bridge",
+            "config.interface.shaping.retry",
         ],
     },
     {
@@ -795,14 +794,14 @@ test("the dashlet menu carries catalog keys and keeps its key count", async () =
 
 // The config menu is rendered by `config_helper.renderConfigMenu`, which every
 // config page imports, so its labels are pinned here instead of on one page.
-// Sixteen sections carry catalog keys and the integration product names beside
+// Nineteen sections carry catalog keys and the integration product names beside
 // them stay literal; the count is the ratchet, so a new section adds a key to
 // this list, to both catalogs and to the menu.
 test("the config menu carries catalog keys and keeps its key count", async () => {
     const helper = await readFile(new URL("../config/config_helper.js", import.meta.url), "utf8");
-    const menu = helper.slice(helper.indexOf("export function renderConfigMenu"));
+    const menu = helper.slice(helper.indexOf("const INTEGRATION_PAGES"), helper.indexOf("function configMenuItemActive"));
     const labels = keysOf(menu, /\bt\("(config\.common\.menu\.[a-z_]+)"\)/g);
-    assert.equal(labels.size, 16, "the config menu's label key count is the ratchet");
+    assert.equal(labels.size, 19, "the config menu's label key count is the ratchet");
     for (const key of labels) {
         assert.ok(key in EN && key in ES, `config menu key "${key}" is not in both catalogs`);
     }

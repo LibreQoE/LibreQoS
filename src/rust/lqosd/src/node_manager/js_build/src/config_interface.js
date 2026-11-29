@@ -1,31 +1,10 @@
-import {loadConfig, renderConfigMenu} from "./config/config_helper";
-import {hydrateDraftMtu, MTU_MAX, MTU_MIN, parseOptionalMtu} from "./config/network_mode_mtu.mjs";
-import {
-    clearNetworkModeState,
-    DRAFT_KEY,
-    loadNetworkModeState,
-    PENDING_OPERATION_KEY,
-    saveNetworkModeState,
-} from "./config/network_mode_storage.mjs";
+import {loadConfig, renderConfigMenu, saveConfig} from "./config/config_helper";
 import {t, tHtml} from "./i18n/index.js";
 
-const NETPLAN_TRY_TIMEOUT_MS = 30_000;
-const RECONNECT_POLL_INTERVAL_MS = 2_000;
-let currentHelperStatus = null;
-let currentInspection = null;
-let currentPendingOperation = null;
-let reconnectPollTimer = null;
-let reconnectProbeInFlight = false;
-let recoveryCountdownTimer = null;
-let recoveryReachable = true;
-
-function selectedInterfaceValuesFromConfig(config) {
-    return {
-        toInternet: config?.bridge?.to_internet ?? "",
-        toNetwork: config?.bridge?.to_network ?? "",
-        singleInterface: config?.single_interface?.interface ?? "",
-    };
-}
+// LibreQoS v3: the dataplane ports and mode are set by setup (`lqos_setup tui`),
+// which binds the ports to the DPDK bridge. This page shows them read-only and
+// never touches netplan (driver ruling 2026-11-24; card
+// docs/setup_bound_ports_and_boot_gate_card.md, follow-ups #1/#2).
 
 function escapeHtml(value) {
     return String(value ?? "")
@@ -36,30 +15,7 @@ function escapeHtml(value) {
         .replace(/'/g, "&#039;");
 }
 
-function cloneConfig(config) {
-    return JSON.parse(JSON.stringify(config || {}));
-}
-
-function configModeKind(config) {
-    if (config?.bridge) return "bridge";
-    if (config?.single_interface) return "single";
-    return "unknown";
-}
-
-// translatable: false — "Accept" is an HTTP request header name, not UI text
-function getJson(url) {
-    return fetch(url, {
-        headers: { "Accept": "application/json" },
-        credentials: "same-origin",
-    }).then(async (response) => {
-        if (!response.ok) {
-            const body = await response.text();
-            throw new Error(body || t("config.interface.error.request_failed", {status: response.status}));
-        }
-        return response.json();
-    });
-}
-
+// translatable: false — "Accept" and "Content-Type" are HTTP request header names, not UI text
 function postJson(url, body) {
     return fetch(url, {
         method: "POST",
@@ -78,445 +34,158 @@ function postJson(url, body) {
     });
 }
 
-function setMtuFieldError(inputId, errorId, message) {
-    const input = document.getElementById(inputId);
-    const error = document.getElementById(errorId);
-    if (!input || !error) return;
-    input.setAttribute("aria-invalid", "true");
-    input.classList.add("is-invalid");
-    error.textContent = message;
+function setText(id, value) {
+    const el = document.getElementById(id);
+    if (el) el.textContent = value;
 }
 
-function clearMtuFieldError(inputId, errorId) {
-    const input = document.getElementById(inputId);
-    const error = document.getElementById(errorId);
-    if (!input || !error) return;
-    input.removeAttribute("aria-invalid");
-    input.classList.remove("is-invalid");
-    error.textContent = "";
+function renderSummary(config) {
+    const hint = document.getElementById("ifaceChangeHint");
+    if (hint) hint.innerHTML = tHtml("config.interface.readonly.change_hint");
+
+    const bridge = config?.bridge || null;
+    const single = config?.single_interface || null;
+    const vlansLabel = document.getElementById("ifaceVlansLabel");
+    const vlans = document.getElementById("ifaceVlans");
+    if (bridge) {
+        setText("ifaceMode", t("config.interface.readonly.mode_bridge"));
+        setText("ifaceMtu", bridge.mtu ? String(bridge.mtu) : t("config.interface.readonly.default"));
+        vlansLabel?.classList.add("d-none");
+        vlans?.classList.add("d-none");
+    } else if (single) {
+        setText("ifaceMode", t("config.interface.readonly.mode_single"));
+        setText("ifaceMtu", single.mtu ? String(single.mtu) : t("config.interface.readonly.default"));
+        setText("ifaceVlans", `${single.internet_vlan} / ${single.network_vlan}`);
+        vlansLabel?.classList.remove("d-none");
+        vlans?.classList.remove("d-none");
+    } else {
+        setText("ifaceMode", t("config.interface.readonly.mode_none"));
+        setText("ifaceMtu", "-");
+    }
 }
 
-function clearMtuErrors() {
-    clearMtuFieldError("bridgeMtu", "bridgeMtuError");
-    clearMtuFieldError("singleInterfaceMtu", "singleInterfaceMtuError");
+function interfaceNameFor(role, config) {
+    if (config?.single_interface) return config.single_interface.interface || "";
+    if (role === "WAN") return config?.bridge?.to_internet || "";
+    return config?.bridge?.to_network || "";
 }
 
-function applyMtuBounds() {
-    ["bridgeMtu", "singleInterfaceMtu"].forEach((id) => {
-        const input = document.getElementById(id);
-        if (!input) return;
-        input.min = String(MTU_MIN);
-        input.max = String(MTU_MAX);
+// lqos-74t.207.2: the operator's port name is the only editable field here.
+// It is stored in `lqos.conf` `[port_aliases]`, keyed by PCI address, and the
+// server validates it (unique, at most 32 characters).
+const PORT_ALIAS_MAX = 32;
+
+function isAdmin() {
+    return window.USER_ROLE === "admin";
+}
+
+function aliasCell(port) {
+    const value = escapeHtml(port.alias || "");
+    const bdf = escapeHtml(port.bdf);
+    if (!isAdmin()) {
+        return value ? `<strong>${value}</strong>` : "-";
+    }
+    return `<div class="input-group input-group-sm" style="min-width: 14rem;">
+        <input type="text" class="form-control port-alias-input" maxlength="${PORT_ALIAS_MAX}"
+            data-bdf="${bdf}" value="${value}"
+            placeholder="${escapeHtml(t("config.interface.alias.placeholder"))}"
+            aria-label="${escapeHtml(t("config.interface.alias.aria", {bdf: port.bdf}))}">
+        <button type="button" class="btn btn-outline-primary port-alias-save" data-bdf="${bdf}">
+            ${escapeHtml(t("config.interface.alias.save"))}
+        </button>
+    </div>`;
+}
+
+function nicCell(port) {
+    if (!port.vendor && !port.model) return "-";
+    const vendor = escapeHtml(port.vendor || "");
+    const model = escapeHtml(port.model || "");
+    return `<div>${model}</div><div class="small text-secondary">${vendor}</div>`;
+}
+
+function linkCell(port) {
+    if (port.link_up === null || port.link_up === undefined) {
+        return `<span class="text-secondary">${escapeHtml(t("config.interface.link.unknown"))}</span>`;
+    }
+    const badge = port.link_up
+        ? `<span class="badge text-bg-success">${escapeHtml(t("config.interface.link.up"))}</span>`
+        : `<span class="badge text-bg-danger">${escapeHtml(t("config.interface.link.down"))}</span>`;
+    const text = port.link_text ? `<div class="small text-secondary">${escapeHtml(port.link_text)}</div>` : "";
+    const mac = port.mac ? `<div class="small"><code>${escapeHtml(port.mac)}</code></div>` : "";
+    return `${badge}${text}${mac}`;
+}
+
+function saveAlias(bdf, rawValue, button) {
+    const alias = String(rawValue || "").trim();
+    const config = window.config || {};
+    const previous = {...(config.port_aliases || {})};
+    const next = {...previous};
+    Object.keys(next).forEach((key) => {
+        if (key.toLowerCase() === bdf.toLowerCase()) delete next[key];
+    });
+    if (alias) next[bdf] = alias;
+    config.port_aliases = next;
+    if (button) button.disabled = true;
+    saveConfig(() => {
+        if (button) button.disabled = false;
+        const port = (window.dataplanePorts || []).find((p) => p.bdf === bdf);
+        if (port) port.alias = alias || null;
+        renderPorts(window.dataplanePorts || [], window.config);
+    }, (detail) => {
+        config.port_aliases = previous;
+        if (button) button.disabled = false;
+        alert(t("config.interface.alias.save_failed", {detail: detail?.message || ""}));
     });
 }
 
-function validateMtuField(inputId, errorId, parser) {
-    const input = document.getElementById(inputId);
-    if (!input) return true;
-    const parsed = parser(input.value);
-    if (parsed.ok) {
-        clearMtuFieldError(inputId, errorId);
-        return true;
-    }
-    setMtuFieldError(inputId, errorId, parsed.error);
-    input.focus();
-    return false;
-}
-
-function currentBridgeMtuValue() {
-    const parsed = parseOptionalMtu(document.getElementById("bridgeMtu").value);
-    if (parsed.ok) return parsed.value;
-    return window.config?.bridge?.mtu ?? null;
-}
-
-function updateBridgeMtuState() {
-    const bridgeMtu = document.getElementById("bridgeMtu");
-    const bridgeMtuHelp = document.getElementById("bridgeMtuHelp");
-    if (!bridgeMtu || !bridgeMtuHelp) return;
-    const editingLocked = Boolean(currentInspection?.editing_locked);
-    bridgeMtu.disabled = editingLocked;
-    if (editingLocked) {
-        bridgeMtuHelp.textContent = t("config.interface.mtu.locked");
-    } else {
-        bridgeMtuHelp.textContent = t("config.interface.mtu.help_members");
-    }
-}
-
-function updateSingleInterfaceMtuState() {
-    const singleInterfaceMtu = document.getElementById("singleInterfaceMtu");
-    const singleInterfaceMtuHelp = document.getElementById("singleInterfaceMtuHelp");
-    if (!singleInterfaceMtu || !singleInterfaceMtuHelp) return;
-    if (currentInspection?.editing_locked) {
-        singleInterfaceMtuHelp.textContent = t("config.interface.mtu.locked");
-    } else {
-        singleInterfaceMtuHelp.textContent = t("config.interface.mtu.help_trunk");
-    }
-}
-
-function updateMtuState() {
-    updateBridgeMtuState();
-    updateSingleInterfaceMtuState();
-}
-
-function validateConfig() {
-    clearMtuErrors();
-    if (document.getElementById("bridgeMode").checked) {
-        const toInternet = document.getElementById("toInternet").value.trim();
-        const toNetwork = document.getElementById("toNetwork").value.trim();
-        if (!toInternet || !toNetwork) {
-            alert(t("config.interface.error.bridge_interfaces_required"));
-            return false;
-        }
-        if (toInternet === toNetwork) {
-            alert(t("config.interface.error.bridge_interfaces_distinct"));
-            return false;
-        }
-        if (!validateMtuField("bridgeMtu", "bridgeMtuError", parseOptionalMtu)) {
-            return false;
-        }
-    } else if (document.getElementById("singleInterfaceMode").checked) {
-        const interfaceName = document.getElementById("interface").value.trim();
-        const internetVlan = parseInt(document.getElementById("internetVlan").value, 10);
-        const networkVlan = parseInt(document.getElementById("networkVlan").value, 10);
-        if (!interfaceName) {
-            alert(t("config.interface.error.interface_required"));
-            return false;
-        }
-        if (isNaN(internetVlan) || internetVlan < 1 || internetVlan > 4094) {
-            alert(t("config.interface.error.internet_vlan_range"));
-            return false;
-        }
-        if (isNaN(networkVlan) || networkVlan < 1 || networkVlan > 4094) {
-            alert(t("config.interface.error.network_vlan_range"));
-            return false;
-        }
-        if (!validateMtuField("singleInterfaceMtu", "singleInterfaceMtuError", parseOptionalMtu)) {
-            return false;
-        }
-    } else {
-        alert(t("config.interface.error.mode_required"));
-        return false;
-    }
-    return true;
-}
-
-function buildCandidateConfig() {
-    const next = cloneConfig(window.config);
-    next.bridge = null;
-    next.single_interface = null;
-
-    if (document.getElementById("bridgeMode").checked) {
-        next.bridge = {
-            to_internet: document.getElementById("toInternet").value.trim(),
-            to_network: document.getElementById("toNetwork").value.trim(),
-            mtu: currentBridgeMtuValue(),
-        };
-    } else {
-        next.single_interface = {
-            interface: document.getElementById("interface").value.trim(),
-            internet_vlan: parseInt(document.getElementById("internetVlan").value, 10),
-            network_vlan: parseInt(document.getElementById("networkVlan").value, 10),
-            mtu: parseOptionalMtu(document.getElementById("singleInterfaceMtu").value).value,
-        };
-    }
-
-    return next;
-}
-
-function interfaceCandidates() {
-    return Array.isArray(currentInspection?.interface_candidates) ? currentInspection.interface_candidates : [];
-}
-
-function optionLabel(candidate, selectedValue) {
-    if (!candidate) return selectedValue;
-    if (candidate.bridge_eligible || candidate.single_interface_eligible) {
-        return candidate.name;
-    }
-    if (candidate.current_selection || candidate.name === selectedValue) {
-        return t("config.interface.option.current_unavailable", {name: candidate.name});
-    }
-    return t("config.interface.option.unavailable", {name: candidate.name});
-}
-
-function buildSelectOptions(selectElement, modeKey, selectedValue, excludedValue = null) {
-    if (!selectElement) return;
-    const eligibilityField = modeKey === "single" ? "single_interface_eligible" : "bridge_eligible";
-    const candidates = interfaceCandidates();
-    const options = [`<option value="">${t("config.interface.select.interface")}</option>`];
-    const seen = new Set();
-
-    candidates.forEach((candidate) => {
-        const selected = candidate.name === selectedValue;
-        const eligible = Boolean(candidate[eligibilityField]);
-        if (!eligible && !selected) return;
-        if (excludedValue && candidate.name === excludedValue && !selected) return;
-        options.push(
-            `<option value="${escapeHtml(candidate.name)}">${escapeHtml(optionLabel(candidate, selectedValue))}</option>`
-        );
-        seen.add(candidate.name);
-    });
-
-    if (selectedValue && !seen.has(selectedValue)) {
-        options.push(
-            `<option value="${escapeHtml(selectedValue)}">${escapeHtml(t("config.interface.option.current_unavailable", {name: selectedValue}))}</option>`
-        );
-    }
-
-    selectElement.innerHTML = options.join("");
-    selectElement.value = selectedValue || "";
-}
-
-function renderInterfaceHelp(helpElementId, modeKey, selectedValues = {}) {
-    const element = document.getElementById(helpElementId);
-    if (!element) return;
-
-    const eligibilityField = modeKey === "single" ? "single_interface_eligible" : "bridge_eligible";
-    const selectedSet = new Set(
-        Object.values(selectedValues)
-            .map((value) => String(value || "").trim())
-            .filter(Boolean)
-    );
-    const unavailable = interfaceCandidates().filter((candidate) => {
-        if (candidate[eligibilityField]) return false;
-        return !selectedSet.has(candidate.name);
-    });
-
-    if (unavailable.length === 0) {
-        element.innerHTML = "";
+function renderPorts(ports, config) {
+    window.dataplanePorts = ports;
+    const body = document.getElementById("ifacePorts");
+    if (!body) return;
+    if (!Array.isArray(ports) || ports.length === 0) {
+        body.innerHTML = `<tr><td colspan="7" class="text-secondary">${escapeHtml(t("config.interface.readonly.no_ports"))}</td></tr>`;
         return;
     }
-
-    element.innerHTML = `
-        <details class="lqos-config-disclosure mt-2">
-            <summary>${t("config.interface.interface.unavailable_why")}</summary>
-            <ul class="mb-0 mt-2">
-            ${unavailable.map((candidate) => {
-                const reason = Array.isArray(candidate.details) && candidate.details.length > 0
-                    ? candidate.details.join(" ")
-                    : t("config.interface.interface.unavailable_reason");
-                return `<li><code>${escapeHtml(candidate.name)}</code>: ${escapeHtml(reason)}</li>`;
-            }).join("")}
-            </ul>
-        </details>`;
-}
-
-function setReviewTab(tabName) {
-    document.querySelectorAll("[data-review-tab]").forEach((button) => {
-        const active = button.dataset.reviewTab === tabName;
-        button.classList.toggle("active", active);
-        button.setAttribute("aria-selected", active ? "true" : "false");
-    });
-    document.querySelectorAll("[data-review-pane]").forEach((pane) => {
-        pane.classList.toggle("d-none", pane.dataset.reviewPane !== tabName);
-    });
-}
-
-function wireReviewTabs() {
-    document.querySelectorAll("[data-review-tab]").forEach((button) => {
-        if (button.dataset.wired === "true") return;
-        button.dataset.wired = "true";
+    body.innerHTML = ports.map((port) => {
+        const role = port.role === "WAN"
+            ? t("config.interface.readonly.role_wan")
+            : t("config.interface.readonly.role_lan");
+        const name = interfaceNameFor(port.role, config) || "-";
+        const driver = port.driver || t("config.interface.readonly.no_driver");
+        const bound = port.bound_to_dpdk
+            ? ` <span class="badge text-bg-success">${escapeHtml(t("config.interface.readonly.bound"))}</span>`
+            : "";
+        return `<tr>
+            <td>${escapeHtml(role)}</td>
+            <td>${aliasCell(port)}</td>
+            <td><code>${escapeHtml(name)}</code></td>
+            <td><code>${escapeHtml(port.bdf)}</code></td>
+            <td>${nicCell(port)}</td>
+            <td>${linkCell(port)}</td>
+            <td>${escapeHtml(driver)}${bound}</td>
+        </tr>`;
+    }).join("");
+    const inputs = Array.from(body.querySelectorAll(".port-alias-input"));
+    const buttons = Array.from(body.querySelectorAll(".port-alias-save"));
+    const peer = (list, bdf) => list.find((el) => el.dataset.bdf === bdf);
+    buttons.forEach((button) => {
         button.addEventListener("click", () => {
-            setReviewTab(button.dataset.reviewTab || "files");
+            saveAlias(button.dataset.bdf, peer(inputs, button.dataset.bdf)?.value, button);
+        });
+    });
+    // translatable: false — "Enter" is a keyboard key name, not a label
+    const ENTER_KEY = "Enter";
+    inputs.forEach((input) => {
+        input.addEventListener("keydown", (event) => {
+            if (event.key !== ENTER_KEY) return;
+            event.preventDefault();
+            saveAlias(input.dataset.bdf, input.value, peer(buttons, input.dataset.bdf));
         });
     });
 }
 
-function renderInterfaceSelectors(config = null) {
-    const selected = selectedInterfaceValuesFromConfig(config || buildCandidateConfig());
-    buildSelectOptions(document.getElementById("toInternet"), "bridge", selected.toInternet, selected.toNetwork);
-    buildSelectOptions(document.getElementById("toNetwork"), "bridge", selected.toNetwork, selected.toInternet);
-    buildSelectOptions(document.getElementById("interface"), "single", selected.singleInterface);
-    renderInterfaceHelp("bridgeInterfaceHelp", "bridge", {
-        toInternet: selected.toInternet,
-        toNetwork: selected.toNetwork,
-    });
-    renderInterfaceHelp("singleInterfaceHelp", "single", {
-        interface: selected.singleInterface,
-    });
-}
-
-function populateFormFromConfig(config) {
-    renderInterfaceSelectors(config);
-    if (config?.bridge) {
-        document.getElementById("bridgeMode").checked = true;
-        document.getElementById("toInternet").value = config.bridge.to_internet ?? "";
-        document.getElementById("toNetwork").value = config.bridge.to_network ?? "";
-        document.getElementById("bridgeMtu").value = config.bridge.mtu ?? "";
-    } else if (config?.single_interface) {
-        document.getElementById("singleInterfaceMode").checked = true;
-        document.getElementById("interface").value = config.single_interface.interface ?? "";
-        document.getElementById("internetVlan").value = config.single_interface.internet_vlan ?? 2;
-        document.getElementById("networkVlan").value = config.single_interface.network_vlan ?? 3;
-        document.getElementById("singleInterfaceMtu").value = config.single_interface.mtu ?? "";
-    }
-
-    const event = new Event("change");
-    document.querySelector('input[name="networkMode"]:checked')?.dispatchEvent(event);
-    updateMtuState();
-}
-
-function loadDraft() {
-    return loadNetworkModeState(DRAFT_KEY);
-}
-
-function saveDraft() {
-    const draft = buildCandidateConfig();
-    saveNetworkModeState(DRAFT_KEY, draft);
-    return draft;
-}
-
-function loadPendingOperation() {
-    return loadNetworkModeState(PENDING_OPERATION_KEY);
-}
-
-function pendingDeadlineMs(operation) {
-    if (!operation) return null;
-    if (Number.isFinite(operation.created_unix)) {
-        return (operation.created_unix * 1000) + NETPLAN_TRY_TIMEOUT_MS;
-    }
-    if (Number.isFinite(operation.saved_at_ms)) {
-        return operation.saved_at_ms + NETPLAN_TRY_TIMEOUT_MS;
-    }
-    return null;
-}
-
-function formatCountdown(remainingMs) {
-    if (!Number.isFinite(remainingMs)) {
-        return t("config.interface.recovery.waiting_reconnect");
-    }
-    if (remainingMs <= 0) {
-        return t("config.interface.recovery.deadline_reached");
-    }
-    const totalSeconds = Math.ceil(remainingMs / 1000);
-    const seconds = totalSeconds % 60;
-    const minutes = Math.floor(totalSeconds / 60);
-    return t("config.interface.recovery.countdown", {minutes, seconds: String(seconds).padStart(2, "0")});
-}
-
-function setPendingOperation(operation, extra = {}) {
-    if (!operation?.operation_id) return;
-    currentPendingOperation = {
-        ...currentPendingOperation,
-        ...operation,
-        ...extra,
-        saved_at_ms: Date.now(),
-    };
-    saveNetworkModeState(PENDING_OPERATION_KEY, currentPendingOperation);
-    renderRecoveryPanel();
-    ensureRecoveryPolling();
-}
-
-function clearPendingOperation() {
-    currentPendingOperation = null;
-    clearNetworkModeState(PENDING_OPERATION_KEY);
-    if (reconnectPollTimer) {
-        clearInterval(reconnectPollTimer);
-        reconnectPollTimer = null;
-    }
-    if (recoveryCountdownTimer) {
-        clearInterval(recoveryCountdownTimer);
-        recoveryCountdownTimer = null;
-    }
-    renderRecoveryPanel();
-}
-
-function setRecoveryReachable(isReachable) {
-    recoveryReachable = Boolean(isReachable);
-    renderRecoveryPanel();
-}
-
-function activePendingOperationId() {
-    return currentHelperStatus?.pending_operation?.operation_id || currentPendingOperation?.operation_id || null;
-}
-
-function renderRecoveryPanel() {
-    const panel = document.getElementById("networkRecoveryPanel");
-    const summary = document.getElementById("networkRecoverySummary");
-    const detail = document.getElementById("networkRecoveryDetail");
-    const countdown = document.getElementById("networkRecoveryCountdown");
-    const confirmButton = document.getElementById("recoveryConfirmButton");
-    const revertButton = document.getElementById("recoveryRevertButton");
-    if (!panel || !summary || !detail || !countdown || !confirmButton || !revertButton) return;
-
-    const pending = currentPendingOperation;
-    if (!pending?.operation_id) {
-        panel.classList.add("d-none");
-        confirmButton.disabled = true;
-        revertButton.disabled = true;
-        return;
-    }
-
-    panel.classList.remove("d-none");
-    panel.classList.toggle("alert-warning", !recoveryReachable);
-    panel.classList.toggle("alert-success", recoveryReachable);
-
-    const deadline = pendingDeadlineMs(pending);
-    const remainingMs = deadline == null ? null : deadline - Date.now();
-    const summaryText = pending.summary || t("config.interface.recovery.staged");
-    const reconnectText = recoveryReachable
-        ? t("config.interface.recovery.reachable")
-        : t("config.interface.recovery.unreachable");
-
-    summary.textContent = summaryText;
-    detail.textContent = t("config.interface.recovery.pending_operation", {
-        reconnect: reconnectText,
-        id: pending.operation_id,
-    });
-    countdown.textContent = formatCountdown(remainingMs);
-
-    confirmButton.disabled = !recoveryReachable;
-    revertButton.disabled = !recoveryReachable;
-}
-
-function ensureRecoveryPolling() {
-    if (!currentPendingOperation?.operation_id) return;
-    if (!recoveryCountdownTimer) {
-        recoveryCountdownTimer = setInterval(() => {
-            renderRecoveryPanel();
-        }, 1000);
-    }
-    if (!reconnectPollTimer) {
-        reconnectPollTimer = setInterval(() => {
-            pollRecoveryStatus();
-        }, RECONNECT_POLL_INTERVAL_MS);
-    }
-}
-
-function probeHealth() {
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 1500);
-    return fetch("/health", {
-        method: "GET",
-        cache: "no-store",
-        credentials: "same-origin",
-        signal: controller.signal,
-    })
-        .then((response) => response.ok)
-        .catch(() => false)
-        .finally(() => {
-            clearTimeout(timeout);
-        });
-}
-
-function pollRecoveryStatus() {
-    if (!currentPendingOperation?.operation_id || reconnectProbeInFlight) return;
-    reconnectProbeInFlight = true;
-    probeHealth()
-        .then((reachable) => {
-            setRecoveryReachable(reachable);
-            if (!reachable) return null;
-            return refreshHelperStatus();
-        })
-        .catch(() => {
-            setRecoveryReachable(false);
-        })
-        .finally(() => {
-            reconnectProbeInFlight = false;
-        });
-}
-
-// translatable: false — "Active", "Starting", "Inactive", "Degraded", "Ready", "Missing" and "Conflict" are
-// the shaping and inspection state enums the server reports. The badges show the token verbatim.
+// translatable: false — "Active", "Starting", "Inactive" and "Degraded" are the shaping state enums the
+// server reports. The badge shows the token verbatim.
 function badgeClassForShapingState(state) {
     switch (state) {
         case "Active":
@@ -535,37 +204,6 @@ function badgeClassForShapingState(state) {
         default:
             return "text-bg-secondary";
     }
-}
-
-function badgeClassForInspectionState(state) {
-    switch (state) {
-        case "ManagedByLibreQoS":
-            return "text-bg-success";
-        case "ExternalCompatible":
-            return "text-bg-info";
-        case "Ready":
-            return "text-bg-primary";
-        case "PendingTry":
-            return "text-bg-warning";
-        case "Missing":
-        case "Conflict":
-        case "ComplexUnsupported":
-            return "text-bg-danger";
-        default:
-            return "text-bg-secondary";
-    }
-}
-
-function renderAlertList(containerId, tone, messages) {
-    const container = document.getElementById(containerId);
-    if (!container) return;
-    if (!Array.isArray(messages) || messages.length === 0) {
-        container.innerHTML = "";
-        return;
-    }
-    container.innerHTML = messages
-        .map((message) => `<div class="alert alert-${tone} py-2 mb-2">${escapeHtml(message)}</div>`)
-        .join("");
 }
 
 function renderShapingStatus(status) {
@@ -598,328 +236,15 @@ function renderShapingStatus(status) {
     retryButton.classList.toggle("d-none", !canRetry);
 }
 
-function renderDetectedFiles(files) {
-    const container = document.getElementById("netplanFiles");
-    if (!container) return;
-    if (!Array.isArray(files) || files.length === 0) {
-        container.innerHTML = `<div class="text-secondary">${t("config.interface.review.files_none")}</div>`;
-        return;
-    }
-
-    container.innerHTML = files.map((file) => {
-        const details = Array.isArray(file.details) && file.details.length > 0
-            ? `<ul class="mb-0 mt-2">${file.details.map((detail) => `<li>${escapeHtml(detail)}</li>`).join("")}</ul>`
-            : `<div class="text-secondary mt-2">${t("config.interface.review.file_no_details")}</div>`;
-        const interfaces = Array.isArray(file.relevant_interfaces) && file.relevant_interfaces.length > 0
-            ? file.relevant_interfaces.map((iface) => `<code>${escapeHtml(iface)}</code>`).join(", ")
-            : t("config.interface.review.no_interfaces");
-        const badgeClass = file.compatible ? "text-bg-success" : badgeClassForInspectionState(file.classification);
-        return `
-            <div class="border rounded p-3 mb-3">
-                <div class="d-flex justify-content-between flex-wrap gap-2 align-items-center">
-                    <div>
-                        <div class="fw-semibold">${escapeHtml(file.path)}</div>
-                        <div class="text-secondary">${t("config.interface.review.relevant_interfaces")} ${interfaces}</div>
-                    </div>
-                    <span class="badge ${badgeClass}">${escapeHtml(file.classification)}</span>
-                </div>
-                ${details}
-            </div>`;
-    }).join("");
-}
-
-function renderInspection(inspection) {
-    currentInspection = inspection || null;
-    renderInterfaceSelectors();
-    const badge = document.getElementById("netplanStateBadge");
-    const summary = document.getElementById("netplanSummary");
-    const preview = document.getElementById("managedPreview");
-    const previewMeta = document.getElementById("managedPreviewMeta");
-    const previewNote = document.getElementById("managedPreviewNote");
-    const diffPreview = document.getElementById("diffPreview");
-    const diffPreviewMeta = document.getElementById("diffPreviewMeta");
-    const applyButton = document.getElementById("applyButton");
-    const adoptButton = document.getElementById("adoptButton");
-    const takeoverButton = document.getElementById("takeoverButton");
-    if (!badge || !summary || !preview || !previewMeta || !previewNote || !diffPreview || !diffPreviewMeta || !applyButton || !adoptButton || !takeoverButton) return;
-
-    const state = inspection?.inspector_state || t("config.interface.state.unknown");
-    badge.className = `badge ${badgeClassForInspectionState(state)}`;
-    badge.textContent = state;
-    summary.textContent = inspection?.summary || t("config.interface.netplan.none");
-
-    const warnings = Array.isArray(inspection?.warnings) ? [...inspection.warnings] : [];
-    const dangerousChanges = Array.isArray(inspection?.dangerous_changes) ? inspection.dangerous_changes : [];
-    if (dangerousChanges.length > 0) {
-        warnings.unshift(...dangerousChanges);
-    }
-    renderAlertList("netplanWarnings", dangerousChanges.length > 0 ? "warning" : "warning", warnings);
-    renderAlertList("netplanConflicts", "danger", inspection?.conflicts || []);
-    renderDetectedFiles(inspection?.detected_files || []);
-
-    const modeLabel = inspection?.mode_label || t("config.interface.state.unknown");
-    previewMeta.innerHTML = `
-        <div>${tHtml("config.interface.review.mode", {mode: modeLabel})}</div>
-        <div>${tHtml("config.interface.review.managed_file", {path: inspection?.managed_file_path || "/etc/netplan/libreqos.yaml"})}</div>`;
-    previewNote.innerHTML = [
-        inspection?.strong_confirmation_text
-            ? `<div class="alert alert-danger py-2">${escapeHtml(inspection.strong_confirmation_text)}</div>`
-            : "",
-        inspection?.preview_note
-            ? `<div class="alert alert-info py-2">${escapeHtml(inspection.preview_note)}</div>`
-            : "",
-    ].join("");
-    preview.textContent = inspection?.managed_preview_yaml || "";
-    diffPreviewMeta.innerHTML = inspection?.diff_preview_label
-        ? `<div>${tHtml("config.interface.review.diff_label", {label: inspection.diff_preview_label})}</div>`
-        : `<div class="text-secondary">${t("config.interface.diff.none")}</div>`;
-    diffPreview.textContent = inspection?.diff_preview || t("config.interface.diff.none");
-
-    [
-        "bridgeMode",
-        "singleInterfaceMode",
-        "toInternet",
-        "toNetwork",
-        "bridgeMtu",
-        "interface",
-        "internetVlan",
-        "networkVlan",
-        "singleInterfaceMtu",
-        "saveButton",
-    ].forEach((id) => {
-        const element = document.getElementById(id);
-        if (element) {
-            element.disabled = Boolean(inspection?.editing_locked);
-        }
-    });
-    applyButton.disabled = !inspection?.can_apply;
-    adoptButton.disabled = !inspection?.can_adopt;
-    takeoverButton.disabled = !inspection?.can_take_over;
-    updateMtuState();
-}
-
-function renderHelperStatus(status) {
-    currentHelperStatus = status || null;
-    const pendingEl = document.getElementById("pendingChange");
-    const lastBackupEl = document.getElementById("lastBackup");
-    const confirmButton = document.getElementById("confirmPendingButton");
-    const revertButton = document.getElementById("revertPendingButton");
-    const restoreButton = document.getElementById("restoreLatestBackupButton");
-    if (!pendingEl || !lastBackupEl || !confirmButton || !revertButton || !restoreButton) return;
-
-    const pending = status?.pending_operation || null;
-    if (pending) {
-        setPendingOperation(pending);
-        pendingEl.innerHTML = `
-            <div><strong>${escapeHtml(pending.state)}</strong></div>
-            <div class="text-secondary mt-1">${escapeHtml(pending.summary)}</div>
-            <div class="small mt-2"><code>${escapeHtml(pending.operation_id)}</code></div>`;
-        confirmButton.disabled = false;
-        revertButton.disabled = false;
-    } else {
-        clearPendingOperation();
-        pendingEl.innerHTML = `<div class="text-secondary">${t("config.interface.pending.none")}</div>`;
-        confirmButton.disabled = true;
-        revertButton.disabled = true;
-    }
-
-    const recentBackups = Array.isArray(status?.recent_backups) ? status.recent_backups : [];
-    if (recentBackups.length > 0) {
-        const recent = recentBackups.map((backup) => {
-            const warnings = Array.isArray(backup.warnings_present) && backup.warnings_present.length > 0
-                ? `<div class="small text-warning mt-1">${backup.warnings_present.map(escapeHtml).join(" | ")}</div>`
-                : "";
-            return `
-                <div class="border rounded p-2 mt-2 lqos-backup-entry">
-                    <div><code class="lqos-break-anywhere">${escapeHtml(backup.backup_id)}</code></div>
-                    <div class="small text-secondary mt-1">${escapeHtml(backup.old_mode)} -> ${escapeHtml(backup.new_mode)}</div>
-                    ${warnings}
-                </div>`;
-        }).join("");
-        lastBackupEl.innerHTML = recent;
-        restoreButton.disabled = Boolean(pending);
-    } else {
-        lastBackupEl.innerHTML = `<div class="text-secondary">${t("config.interface.backup.none")}</div>`;
-        restoreButton.disabled = true;
-    }
-}
-
-function refreshHelperStatus() {
-    return getJson("/local-api/network-mode/status")
-        .then((data) => {
-            renderHelperStatus(data?.helper_status || {});
-            setRecoveryReachable(true);
-            return data?.helper_status || {};
-        })
-        .catch(() => {
-            if (!currentPendingOperation?.operation_id) {
-                renderHelperStatus(null);
-            }
-            setRecoveryReachable(false);
-            throw new Error(t("config.interface.error.refresh_failed"));
-        });
-}
-
-function inspectCandidate() {
-    if (!validateConfig()) return Promise.resolve();
-    const candidate = buildCandidateConfig();
-    const button = document.getElementById("inspectButton");
-    if (button) {
-        button.disabled = true;
-        button.textContent = t("config.interface.actions.inspecting");
-    }
-
-    return postJson("/local-api/network-mode/inspect", { config: candidate })
-        .then((inspection) => {
-            renderInspection(inspection);
-            return refreshHelperStatus();
-        })
-        .catch((err) => {
-            alert(err.message || t("config.interface.error.inspect_failed"));
-        })
-        .finally(() => {
-            if (button) {
-                button.disabled = false;
-                button.textContent = t("config.interface.actions.inspect");
-            }
-        });
-}
-
-function confirmDangerousChange(actionLabel, candidate) {
-    const warnings = Array.isArray(currentInspection?.dangerous_changes) ? currentInspection.dangerous_changes.slice() : [];
-    if (configModeKind(window.config) !== configModeKind(candidate)) {
-        warnings.push(t("config.interface.confirm.mode_switch"));
-    }
-    // The Apply action carries the label "Apply Network Changes", never the bare
-    // mode token, so this guard has never skipped the dialog. Kept verbatim: an
-    // i18n unit does not change a safety confirmation.
-    if (warnings.length === 0 && actionLabel === "Apply") {
-        return true;
-    }
-
-    const intro = currentInspection?.strong_confirmation_text
-        || t("config.interface.confirm.intro");
-    return window.confirm(t("config.interface.confirm.requires", {
-        action: actionLabel,
-        warnings: warnings.join("\n- "),
-        intro,
-    }));
-}
-
-// translatable: false — "Apply", "Adopt" and "TakeOver" are network-mode request tokens, not labels
-// The server routes on them and `applyNetworkChanges` defaults to one of them; the label
-// the operator reads comes from the catalog.
-function actionLabelFor(mode) {
-    switch (mode) {
-        case "Adopt":
-            return t("config.interface.actions.adopt");
-        case "TakeOver":
-            return t("config.interface.actions.take_over");
-        default:
-            return t("config.interface.actions.apply");
-    }
-}
-
-function applyNetworkChanges(mode = "Apply") {
-    if (!validateConfig()) return;
-    const candidate = buildCandidateConfig();
-    const actionLabel = actionLabelFor(mode);
-    if (!confirmDangerousChange(actionLabel, candidate)) {
-        return;
-    }
-    const button = document.getElementById("applyButton");
-    if (button) {
-        button.disabled = true;
-        button.textContent = t("config.interface.actions.applying");
-    }
-
-    postJson("/local-api/network-mode/apply", {
-        config: candidate,
-        mode,
-        confirm_dangerous_changes: true,
-    })
-        .then((response) => {
-            if (response?.operation) {
-                setPendingOperation(response.operation, {
-                    action_label: actionLabel,
-                });
-            }
-            clearNetworkModeState(DRAFT_KEY);
-            window.config = candidate;
-            renderRecoveryPanel();
-            window.scrollTo({ top: 0, behavior: "smooth" });
-            return Promise.allSettled([inspectCandidate(), refreshHelperStatus()]);
-        })
-        .catch((err) => {
-            alert(err.message || t("config.interface.error.apply_failed"));
-        })
-        .finally(() => {
-            if (button) {
-                button.disabled = false;
-                button.textContent = t("config.interface.actions.apply");
-            }
-        });
-}
-
-function actOnPending(endpoint) {
-    const operationId = activePendingOperationId();
-    if (!operationId) {
-        alert(t("config.interface.error.no_pending_operation"));
-        return;
-    }
-
-    postJson(endpoint, { operation_id: operationId })
-        .then((response) => {
-            clearPendingOperation();
-            clearNetworkModeState(DRAFT_KEY);
-            alert(response?.message || t("config.interface.pending.completed"));
-            return Promise.allSettled([refreshHelperStatus(), inspectCandidate()]);
-        })
-        .catch((err) => {
-            alert(err.message || t("config.interface.error.operation_failed"));
-        });
-}
-
-function rollbackLatestBackup() {
-    const pending = currentHelperStatus?.pending_operation;
-    if (pending?.operation_id) {
-        alert(t("config.interface.error.restore_pending"));
-        return;
-    }
-
-    const backupId = currentHelperStatus?.recent_backups?.[0]?.backup_id;
-    if (!backupId) {
-        alert(t("config.interface.error.no_backup"));
-        return;
-    }
-
-    const confirmed = window.confirm(t("config.interface.confirm.restore"));
-    if (!confirmed) {
-        return;
-    }
-
-    postJson("/local-api/network-mode/rollback", { backup_id: backupId })
-        .then((response) => {
-            clearNetworkModeState(DRAFT_KEY);
-            alert(response?.message || t("config.interface.backup.completed"));
-            return Promise.all([refreshHelperStatus(), inspectCandidate()]);
-        })
-        .catch((err) => {
-            alert(err.message || t("config.interface.error.restore_failed"));
-        });
-}
-
 function retryShaping() {
     const button = document.getElementById("retryShapingButton");
     if (button) {
         button.disabled = true;
         button.textContent = t("config.interface.actions.retrying");
     }
-
     postJson("/local-api/network-mode/retry-shaping", {})
         .then((response) => {
             alert(response?.message || t("config.interface.shaping.retry_requested"));
-            return Promise.all([refreshHelperStatus(), inspectCandidate()]);
         })
         .catch((err) => {
             alert(err.message || t("config.interface.error.retry_failed"));
@@ -932,75 +257,15 @@ function retryShaping() {
         });
 }
 
-function wireActions() {
-    applyMtuBounds();
-    wireReviewTabs();
-    [
-        "bridgeMode",
-        "singleInterfaceMode",
-        "toInternet",
-        "toNetwork",
-        "interface",
-    ].forEach((id) => {
-        document.getElementById(id).addEventListener("change", () => {
-            renderInterfaceSelectors();
-        });
-    });
-    [
-        "bridgeMtu",
-        "singleInterfaceMtu",
-    ].forEach((id) => {
-        document.getElementById(id).addEventListener("input", () => {
-            if (id === "bridgeMtu") {
-                const parsed = parseOptionalMtu(document.getElementById("bridgeMtu").value);
-                if (parsed.ok) clearMtuFieldError("bridgeMtu", "bridgeMtuError");
-            } else {
-                const parsed = parseOptionalMtu(document.getElementById("singleInterfaceMtu").value);
-                if (parsed.ok) clearMtuFieldError("singleInterfaceMtu", "singleInterfaceMtuError");
-            }
-        });
-    });
-    document.getElementById("saveButton").addEventListener("click", () => {
-        if (!validateConfig()) return;
-        saveDraft();
-        inspectCandidate();
-        alert(t("config.interface.draft.saved"));
-    });
-    document.getElementById("inspectButton").addEventListener("click", inspectCandidate);
-    document.getElementById("applyButton").addEventListener("click", () => applyNetworkChanges("Apply"));
-    document.getElementById("adoptButton").addEventListener("click", () => applyNetworkChanges("Adopt"));
-    document.getElementById("takeoverButton").addEventListener("click", () => applyNetworkChanges("TakeOver"));
-    document.getElementById("retryShapingButton").addEventListener("click", retryShaping);
-    document.getElementById("confirmPendingButton").addEventListener("click", () => {
-        actOnPending("/local-api/network-mode/confirm");
-    });
-    document.getElementById("revertPendingButton").addEventListener("click", () => {
-        actOnPending("/local-api/network-mode/revert");
-    });
-    document.getElementById("recoveryConfirmButton").addEventListener("click", () => {
-        actOnPending("/local-api/network-mode/confirm");
-    });
-    document.getElementById("recoveryRevertButton").addEventListener("click", () => {
-        actOnPending("/local-api/network-mode/revert");
-    });
-    document.getElementById("restoreLatestBackupButton").addEventListener("click", rollbackLatestBackup);
-}
-
 renderConfigMenu("interface");
 
 loadConfig((msg) => {
     const payload = msg?.data || {};
     window.config = payload.config || window.config || {};
-    currentPendingOperation = loadPendingOperation();
-
     renderShapingStatus(payload.shaping_status || {});
-    renderInspection(payload.network_mode_inspection || {});
-    const draft = hydrateDraftMtu(loadDraft(), window.config);
-    populateFormFromConfig(draft || window.config);
-    renderRecoveryPanel();
-    wireActions();
-    refreshHelperStatus().catch(() => {});
-    ensureRecoveryPolling();
+    renderSummary(window.config);
+    renderPorts(payload.dataplane_ports || [], window.config);
+    document.getElementById("retryShapingButton")?.addEventListener("click", retryShaping);
 }, () => {
     alert(t("config.interface.error.load_failed"));
 });

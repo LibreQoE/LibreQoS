@@ -53,32 +53,11 @@ fn normalize_mgmt_ip(value: Option<&str>) -> Option<String> {
     bare.parse::<IpAddr>().ok().map(|ip| ip.to_string())
 }
 
-fn is_ubiquiti(device: &Device) -> bool {
-    let identification = &device.identification;
-    [
-        identification.vendor.as_deref(),
-        identification.vendorName.as_deref(),
-        identification.model.as_deref(),
-        identification.modelName.as_deref(),
-        identification.r#type.as_deref(),
-        device.mode.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    .any(|value| {
-        let normalized = value.trim().to_ascii_lowercase();
-        normalized.contains("ubiquiti")
-            || normalized.contains("ubnt")
-            || normalized.contains("airmax")
-    })
-}
-
-/// Returns the DeviceRef for an infrastructure node, or None when UISP already
-/// models the gear (Ubiquiti). Non-Ubiquiti/blackbox APs are the only emitters.
+/// Returns the normalized DeviceRef for a UISP infrastructure node.
+/// All UISP APs (including Ubiquiti) emit their management IP and identity
+/// metadata so the Capacities page can display and search them; AP polling
+/// skips CRM-rated nodes automatically in `Auto` mode.
 pub fn device_ref_for_node(node_id: &str, device: &Device) -> Option<DeviceRef> {
-    if is_ubiquiti(device) {
-        return None;
-    }
     let identification = &device.identification;
     Some(DeviceRef {
         node_id: node_id.to_string(),
@@ -105,6 +84,10 @@ pub struct NetJsonParent<'a> {
     pub mapping: &'a GraphMapping,
     pub download: u64,
     pub upload: u64,
+    /// lqos-74t.209: the rate is the generated-PN default (no UISP capacity or
+    /// override), exported as `"rateSource": "integration_default"` so AP
+    /// polling may replace it. Shaping reads the rate unchanged.
+    pub rate_is_default: bool,
 }
 
 fn export_name_candidates(base_name: &str, mapping: &GraphMapping, node_id: &str) -> Vec<String> {
@@ -194,6 +177,12 @@ pub fn walk_parents(
     map.insert("id".into(), node_info.mapping.network_json_id().into());
     map.insert("downloadBandwidthMbps".into(), node_info.download.into());
     map.insert("uploadBandwidthMbps".into(), node_info.upload.into());
+    if node_info.rate_is_default {
+        map.insert(
+            "rateSource".into(),
+            lqos_config::RATE_SOURCE_INTEGRATION_DEFAULT.into(),
+        );
+    }
     match node_info.mapping {
         GraphMapping::Root {
             id,
@@ -324,6 +313,7 @@ mod tests {
                 mapping: &child_site_mapping,
                 download: 5000,
                 upload: 5000,
+                rate_is_default: false,
             },
         );
         parents.insert(
@@ -337,6 +327,7 @@ mod tests {
                 mapping: &child_ap_mapping,
                 download: 5000,
                 upload: 5000,
+                rate_is_default: true,
             },
         );
 
@@ -349,6 +340,7 @@ mod tests {
             mapping: &root_mapping,
             download: 5000,
             upload: 5000,
+            rate_is_default: false,
         };
         parents.insert(root_id.clone(), root_node);
 
@@ -397,6 +389,12 @@ mod tests {
                 .and_then(|value| value.as_str()),
             Some("10.0.0.5")
         );
+        // lqos-74t.209: only the defaulted node carries the marker.
+        assert_eq!(
+            ap.get("rateSource").and_then(|value| value.as_str()),
+            Some("integration_default")
+        );
+        assert!(site.get("rateSource").is_none());
     }
 
     #[test]
@@ -463,6 +461,7 @@ mod tests {
                 mapping: &root_mapping,
                 download: 5000,
                 upload: 5000,
+                rate_is_default: false,
             },
         );
         parents.insert(
@@ -476,6 +475,7 @@ mod tests {
                 mapping: &trailer_site_mapping,
                 download: 1200,
                 upload: 1200,
+                rate_is_default: false,
             },
         );
         parents.insert(
@@ -489,6 +489,7 @@ mod tests {
                 mapping: &trailer_ap_mapping,
                 download: 1200,
                 upload: 1200,
+                rate_is_default: false,
             },
         );
         parents.insert(
@@ -502,6 +503,7 @@ mod tests {
                 mapping: &child_ap_mapping,
                 download: 5000,
                 upload: 5000,
+                rate_is_default: false,
             },
         );
 
@@ -536,10 +538,13 @@ mod tests {
             },
             "ipAddress": "10.0.0.1/24"
         }));
-        assert!(device_ref_for_node("uisp:device:u1", &ubiquiti_vendor).is_none());
+        let u1_ref = device_ref_for_node("uisp:device:u1", &ubiquiti_vendor)
+            .expect("Ubiquiti AP should emit a normalized ref");
+        assert_eq!(u1_ref.mgmt_ip.as_deref(), Some("10.0.0.1"));
+        assert_eq!(u1_ref.vendor_hint.as_deref(), Some("Ubiquiti Networks"));
+        assert_eq!(u1_ref.model.as_deref(), Some("Rocket 5AC"));
+        assert_eq!(u1_ref.family_hint.as_deref(), Some("airMax"));
 
-        // Vendor absent: identification.type=airMax is the UISP AirMax marker
-        // (uisp_device.rs is_airmax_ap), so this is still Ubiquiti.
         let ubiquiti_by_type = device(serde_json::json!({
             "identification": {
                 "id": "u2",
@@ -548,7 +553,11 @@ mod tests {
                 "role": "ap"
             }
         }));
-        assert!(device_ref_for_node("uisp:device:u2", &ubiquiti_by_type).is_none());
+        let u2_ref = device_ref_for_node("uisp:device:u2", &ubiquiti_by_type)
+            .expect("Ubiquiti AP without vendor should still emit a ref");
+        assert_eq!(u2_ref.mgmt_ip, None);
+        assert_eq!(u2_ref.model.as_deref(), Some("RP-5AC-Gen2"));
+        assert_eq!(u2_ref.family_hint.as_deref(), Some("airMax"));
 
         let non_ubiquiti = device(serde_json::json!({
             "identification": {

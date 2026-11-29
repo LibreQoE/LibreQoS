@@ -1,377 +1,261 @@
-<style>
-.teaser-card {
-    transition: transform 0.2s, box-shadow 0.2s;
-}
-.teaser-card:hover {
-    transform: translateY(-5px);
-    box-shadow: 0 .5rem 1rem rgba(0,0,0,.15)!important;
-}
-.jumbotron {
-    background: 
-        url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23ffffff' fill-opacity='0.08'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E"),
-        linear-gradient(135deg, #0056b3 0%, #003d82 100%);
-}
-body.dark-mode .jumbotron {
-    background: 
-        url("data:image/svg+xml,%3Csvg width='60' height='60' viewBox='0 0 60 60' xmlns='http://www.w3.org/2000/svg'%3E%3Cg fill='none' fill-rule='evenodd'%3E%3Cg fill='%23ffffff' fill-opacity='0.05'%3E%3Cpath d='M36 34v-4h-2v4h-4v2h4v4h2v-4h4v-2h-4zm0-30V0h-2v4h-4v2h4v4h2V6h4V4h-4zM6 34v-4H4v4H0v2h4v4h2v-4h4v-2H6zM6 4V0H4v4H0v2h4v4h2V6h4V4H6z'/%3E%3C/g%3E%3C/g%3E%3C/svg%3E"),
-        linear-gradient(135deg, #003d82 0%, #002754 100%);
-}
-body.dark-mode .card {
-    background-color: var(--bs-dark);
-    color: var(--bs-light);
-}
-body.dark-mode .form-control,
-body.dark-mode .form-select {
-    background-color: var(--bs-dark);
-    color: var(--bs-light);
-    border-color: var(--bs-gray-700);
-}
-body.dark-mode .form-control:focus,
-body.dark-mode .form-select:focus {
-    background-color: var(--bs-dark);
-    color: var(--bs-light);
-    border-color: var(--bs-primary);
-}
-body.dark-mode .input-group-text {
-    background-color: var(--bs-gray-800);
-    color: var(--bs-light);
-    border-color: var(--bs-gray-700);
-}
-/* Carousel styling */
-#teaserCarousel {
-    padding: 0 50px; /* Space for arrows */
-}
-.carousel-control-prev,
-.carousel-control-next {
-    width: 40px;
-    background-color: rgba(0, 0, 0, 0.2);
-    border-radius: 50%;
-    height: 40px;
-    top: 50%;
-    transform: translateY(-50%);
-}
-.carousel-control-prev:hover,
-.carousel-control-next:hover {
-    background-color: rgba(0, 0, 0, 0.4);
-}
-.carousel-control-prev {
-    left: 0;
-}
-.carousel-control-next {
-    right: 0;
-}
-.carousel-indicators {
-    bottom: -40px;
-}
-.carousel-indicators [data-bs-target] {
-    background-color: #6c757d;
-}
-.carousel-inner {
-    padding-bottom: 50px; /* Space for indicators */
-}
-/* Dark mode carousel controls */
-body.dark-mode .carousel-control-prev,
-body.dark-mode .carousel-control-next {
-    background-color: rgba(255, 255, 255, 0.2);
-}
-body.dark-mode .carousel-control-prev:hover,
-body.dark-mode .carousel-control-next:hover {
-    background-color: rgba(255, 255, 255, 0.3);
-}
-body.dark-mode .carousel-control-prev-icon,
-body.dark-mode .carousel-control-next-icon {
-    filter: invert(0);
-}
-body.dark-mode .carousel-indicators [data-bs-target] {
-    background-color: #adb5bd;
-}
-/* Dark mode image background for letterboxing */
-body.dark-mode .teaser-card img {
-    background-color: #343a40 !important;
-}
-/* Dark mode modal headers */
-body.dark-mode .modal-content {
-    background-color: var(--bs-dark);
-    color: var(--bs-light);
-}
-body.dark-mode .modal-header,
-body.dark-mode .modal-footer {
-    border-color: var(--bs-gray-700);
-}
-body.dark-mode .card-header.bg-light {
-    background-color: var(--bs-gray-800) !important;
-    color: var(--bs-light) !important;
-}
-/* Mobile adjustments */
-@media (max-width: 768px) {
-    #teaserCarousel {
-        padding: 0 30px;
-    }
-    .carousel-control-prev,
-    .carousel-control-next {
-        width: 30px;
-        height: 30px;
-    }
-}
-</style>
+<div class="lqos-page">
+    <!-- Teaser Section -->
+    <div id="teaserSection" class="d-flex flex-column gap-3">
+        <header class="lqos-page-header">
+            <div class="lqos-page-heading">
+                <!-- translatable: false — "LibreQoS Insight" is the product name -->
+                <h1><i class="fas fa-chart-line"></i> LibreQoS Insight</h1>
+                <p class="lqos-page-subtitle" data-i18n="trial.hero.lead">Unlock the full potential of your network with advanced analytics, reporting, and monitoring.</p>
+            </div>
+            <div class="lqos-page-actions">
+                <button id="btnExistingCustomer" class="btn btn-outline-secondary btn-sm" data-i18n="trial.actions.have_key">
+                    <i class="fas fa-key"></i> I have a license key
+                </button>
+                <button id="btnNewCustomer" class="btn btn-primary btn-sm" data-i18n="trial.actions.start_trial">
+                    <i class="fas fa-rocket"></i> Start my free trial
+                </button>
+            </div>
+        </header>
 
-<!-- Teaser Section -->
-<div id="teaserSection" class="container-fluid p-0">
-    <div class="row">
-        <div class="col-12">
-            <div class="jumbotron bg-primary text-white p-5 rounded-3 mb-4">
-                <div class="container">
-                    <!-- translatable: false — "LibreQoS Insight" is the product name -->
-                    <h1 class="display-4 fw-bold"><i class="fas fa-chart-line"></i> LibreQoS Insight</h1>
-                    <p class="lead" data-i18n="trial.hero.lead">Unlock the full potential of your network with advanced analytics, reporting, and monitoring.</p>
-                    <div class="alert alert-light text-primary-emphasis border-0 shadow-sm mt-4 mb-0" role="alert" data-i18n="trial.trial_terms">
-                        Free 30-day trial. You will not be charged until the trial ends. Cancel any time.
+        <section class="lqos-panel">
+            <div class="lqos-panel-body d-flex flex-column gap-2">
+                <div class="alert alert-info mb-0" role="alert" data-i18n="trial.trial_terms">
+                    Free 30-day trial. You will not be charged until the trial ends. Cancel any time.
+                </div>
+                <p class="small text-body-secondary mb-0" data-cancel-cap-notice></p>
+                <div id="circuitCount" class="small fw-semibold" style="display: none;">
+                    <span data-i18n="trial.count.title">Your Network:</span> <span id="circuitNumber"></span> <span id="circuitState"></span>
+                </div>
+            </div>
+        </section>
+
+        <!-- Teaser Carousel -->
+        <section class="lqos-panel">
+            <div class="lqos-panel-body">
+                <div id="teaserCarousel" class="carousel slide" data-bs-ride="carousel">
+                    <div class="carousel-indicators" id="carouselIndicators">
+                        <!-- Indicators will be added dynamically -->
                     </div>
-                    <p class="small text-white-50 mt-2 mb-0" data-cancel-cap-notice></p>
-                    <div id="circuitCount" class="mt-3 mb-4" style="display: none;">
-                        <h3><span data-i18n="trial.count.title">Your Network:</span> <span id="circuitNumber"></span> <span id="circuitState"></span></h3>
+                    <div class="carousel-inner" id="carouselInner">
+                        <!-- Slides will be added dynamically -->
                     </div>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- Teaser Carousel -->
-    <div class="container mb-5">
-        <div id="teaserCarousel" class="carousel slide" data-bs-ride="carousel">
-            <div class="carousel-indicators" id="carouselIndicators">
-                <!-- Indicators will be added dynamically -->
-            </div>
-            <div class="carousel-inner" id="carouselInner">
-                <!-- Slides will be added dynamically -->
-            </div>
-            <button class="carousel-control-prev" type="button" data-bs-target="#teaserCarousel" data-bs-slide="prev">
-                <span class="carousel-control-prev-icon" aria-hidden="true"></span>
-                <span class="visually-hidden" data-i18n="trial.carousel.previous">Previous</span>
-            </button>
-            <button class="carousel-control-next" type="button" data-bs-target="#teaserCarousel" data-bs-slide="next">
-                <span class="carousel-control-next-icon" aria-hidden="true"></span>
-                <span class="visually-hidden" data-i18n="trial.carousel.next">Next</span>
-            </button>
-        </div>
-    </div>
-
-    <!-- Action Buttons -->
-    <div class="row justify-content-center mb-5">
-        <div class="col-md-8 text-center">
-            <button id="btnExistingCustomer" class="btn btn-lg btn-outline-success me-3 mb-3" data-i18n="trial.actions.have_key">
-                <i class="fas fa-key"></i> I have a license key
-            </button>
-            <button id="btnNewCustomer" class="btn btn-lg btn-outline-primary mb-3" data-i18n="trial.actions.start_trial">
-                <i class="fas fa-rocket"></i> Start my free trial
-            </button>
-            <div class="mt-2">
-                <a id="lnkLegacySignup" class="link-secondary" href="lts_trial.html?view=signup" data-i18n="trial.actions.direct_form_link">
-                    Need the direct signup form instead?
-                </a>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- License Key Form -->
-<div id="licenseKeySection" class="container" style="display: none;">
-    <div class="row justify-content-center">
-        <div class="col-md-6">
-            <div class="card shadow">
-                <div class="card-header bg-light">
-                    <h4 class="mb-0" data-i18n="trial.license.title"><i class="fas fa-key"></i> Enter Your License Key</h4>
-                </div>
-                <div class="card-body">
-                    <form id="licenseKeyForm">
-                        <div class="mb-3">
-                            <label for="licenseKey" class="form-label" data-i18n="config.lts.license_key">License Key</label>
-                            <input type="text" class="form-control" id="licenseKey" placeholder="XXXX-XXXX-XXXX-XXXX" required>
-                            <div class="invalid-feedback" data-i18n="trial.license.invalid">Please enter a valid license key.</div>
-                        </div>
-                        <div class="d-grid gap-2">
-                            <button type="submit" class="btn btn-outline-success" data-i18n="trial.license.validate">
-                                <i class="fas fa-check"></i> Validate License
-                            </button>
-                            <button type="button" id="btnForgotLicense" class="btn btn-outline-info" data-i18n="trial.license.forgot">
-                                <i class="fas fa-question-circle"></i> Forgot your license key?
-                            </button>
-                            <button type="button" id="btnBackFromLicense" class="btn btn-secondary" data-i18n="trial.actions.back">
-                                <i class="fas fa-arrow-left"></i> Back
-                            </button>
-                        </div>
-                    </form>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- License Recovery Form -->
-<div id="licenseRecoverySection" class="container" style="display: none;">
-    <div class="row justify-content-center">
-        <div class="col-md-6">
-            <div class="card shadow">
-                <div class="card-header bg-light">
-                    <h4 class="mb-0" data-i18n="trial.recovery.title"><i class="fas fa-envelope"></i> Recover License Key</h4>
-                </div>
-                <div class="card-body">
-                    <p class="text-muted" data-i18n="trial.recovery.intro">Enter your email address and we'll send your license key if one exists.</p>
-                    <form id="licenseRecoveryForm">
-                        <div class="mb-3">
-                            <label for="recoveryEmail" class="form-label" data-i18n="trial.recovery.email">Email Address</label>
-                            <input type="email" class="form-control" id="recoveryEmail" placeholder="your@email.com" data-i18n-placeholder="trial.recovery.email_placeholder" required>
-                            <div class="invalid-feedback" data-i18n="trial.form.invalid_email">Please enter a valid email address.</div>
-                        </div>
-                        <div class="d-grid gap-2">
-                            <button type="submit" class="btn btn-outline-info" data-i18n="trial.recovery.send">
-                                <i class="fas fa-paper-plane"></i> Send Recovery Email
-                            </button>
-                            <button type="button" id="btnBackFromRecovery" class="btn btn-secondary" data-i18n="trial.recovery.back">
-                                <i class="fas fa-arrow-left"></i> Back to License Entry
-                            </button>
-                        </div>
-                    </form>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- New Customer Signup Form -->
-<div id="signupSection" class="container" style="display: none;">
-    <div class="row justify-content-center">
-        <div class="col-md-8">
-            <div class="card shadow">
-                <div class="card-header bg-light">
-                    <h4 class="mb-0" data-i18n="trial.signup.title"><i class="fas fa-user-plus"></i> Start Your Free Trial</h4>
-                </div>
-                <div class="card-body">
-                    <form id="signupForm" class="needs-validation" novalidate>
-                        <div class="row g-3">
-                            <!-- Personal Information -->
-                            <div class="col-md-6">
-                                <label for="customerName" class="form-label" data-i18n="trial.signup.full_name">Full Name *</label>
-                                <input type="text" class="form-control" id="customerName" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.full_name_invalid">Please enter your full name.</div>
-                            </div>
-                            <div class="col-md-6">
-                                <label for="customerEmail" class="form-label" data-i18n="trial.signup.email">Email Address *</label>
-                                <input type="email" class="form-control" id="customerEmail" required>
-                                <div class="invalid-feedback" data-i18n="trial.form.invalid_email">Please enter a valid email address.</div>
-                            </div>
-
-                            <!-- Business Information -->
-                            <div class="col-md-6">
-                                <label for="businessName" class="form-label" data-i18n="trial.signup.business_name">Business Name *</label>
-                                <input type="text" class="form-control" id="businessName" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.business_name_invalid">Please enter your business name.</div>
-                            </div>
-                            <div class="col-md-6">
-                                <label for="website" class="form-label" data-i18n="trial.signup.website">Website</label>
-                                <input type="url" class="form-control" id="website" placeholder="https://">
-                            </div>
-
-                            <!-- Address Information -->
-                            <div class="col-12">
-                                <label for="address1" class="form-label" data-i18n="trial.signup.address1">Address Line 1 *</label>
-                                <input type="text" class="form-control" id="address1" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.address_invalid">Please enter your address.</div>
-                            </div>
-                            <div class="col-12">
-                                <label for="address2" class="form-label" data-i18n="trial.signup.address2">Address Line 2</label>
-                                <input type="text" class="form-control" id="address2">
-                            </div>
-
-                            <div class="col-md-6">
-                                <label for="city" class="form-label" data-i18n="trial.signup.city">City *</label>
-                                <input type="text" class="form-control" id="city" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.city_invalid">Please enter your city.</div>
-                            </div>
-                            <div class="col-md-3">
-                                <label for="state" class="form-label" data-i18n="trial.signup.state">State/Province *</label>
-                                <input type="text" class="form-control" id="state" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.state_invalid">Please enter your state.</div>
-                            </div>
-                            <div class="col-md-3">
-                                <label for="zip" class="form-label" data-i18n="trial.signup.zip">ZIP/Postal Code *</label>
-                                <input type="text" class="form-control" id="zip" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.zip_invalid">Please enter your ZIP code.</div>
-                            </div>
-
-                            <!-- Country Selector with Flags -->
-                            <div class="col-md-6">
-                                <label for="country" class="form-label" data-i18n="trial.signup.country">Country *</label>
-                                <div class="input-group">
-                                    <span class="input-group-text" id="countryFlag">
-                                        <img src="flags/unknown.svg" width="24" height="18" id="selectedFlag">
-                                    </span>
-                                    <select class="form-select" id="country" required>
-                                        <option value="" data-i18n="trial.signup.country_placeholder">Select your country...</option>
-                                        <!-- Countries will be populated by JavaScript -->
-                                    </select>
-                                    <div class="invalid-feedback" data-i18n="trial.signup.country_invalid">Please select your country.</div>
-                                </div>
-                            </div>
-                            <div class="col-md-6">
-                                <label for="phone" class="form-label" data-i18n="trial.signup.phone">Phone Number *</label>
-                                <input type="tel" class="form-control" id="phone" required>
-                                <div class="invalid-feedback" data-i18n="trial.signup.phone_invalid">Please enter your phone number.</div>
-                            </div>
-
-                            <!-- Terms and Submit -->
-                            <div class="col-12">
-                                <div class="form-check">
-                                    <input class="form-check-input" type="checkbox" id="agreeTerms" required>
-                                    <!-- translatable: false — "I agree to the terms of service and privacy policy *" is the acceptance statement the operator signs, kept in English for legal review -->
-                                    <label class="form-check-label" for="agreeTerms">
-                                        I agree to the terms of service and privacy policy *
-                                    </label>
-                                    <div class="invalid-feedback" data-i18n="trial.signup.terms_required">You must agree to the terms.</div>
-                                </div>
-                            </div>
-
-                            <div class="col-12 mt-4">
-                                <div class="d-grid gap-2">
-                                    <button type="submit" class="btn btn-outline-primary btn-lg" data-i18n="trial.signup.start">
-                                        <i class="fas fa-rocket"></i> Start Free Trial
-                                    </button>
-                                    <p class="small text-body-secondary mb-0 text-center" data-i18n="trial.trial_terms">
-                                        Free 30-day trial. You will not be charged until the trial ends. Cancel any time.
-                                    </p>
-                                    <p class="small text-body-tertiary mb-0 text-center" data-cancel-cap-notice></p>
-                                    <button type="button" id="btnBackFromSignup" class="btn btn-secondary" data-i18n="trial.actions.back">
-                                        <i class="fas fa-arrow-left"></i> Back
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </form>
-                </div>
-            </div>
-        </div>
-    </div>
-</div>
-
-<!-- Success Section -->
-<div id="successSection" class="container" style="display: none;">
-    <div class="row justify-content-center">
-        <div class="col-md-8 text-center">
-            <div class="card shadow border-success">
-                <div class="card-body p-5">
-                    <i class="fas fa-check-circle text-success" style="font-size: 5rem;"></i>
-                    <h2 class="mt-4 mb-3" data-i18n="trial.success.title">Insight Trial Created</h2>
-                    <p class="lead mb-4" data-i18n="trial.success.lead">Your trial is almost active.</p>
-                    <div id="successMessage" class="alert alert-success"></div>
-                    <p class="mb-4" data-i18n="trial.success.detail">LibreQoS is saving your Insight configuration now. Billing details are required at sign-up, so no further billing step is required.</p>
-                    <div class="spinner-border text-primary mb-4" role="status" id="configSpinner">
-                        <span class="visually-hidden" data-i18n="trial.success.configuring">Configuring...</span>
-                    </div>
-                    <p id="configStatus" class="text-muted"></p>
-                    <button class="btn btn-outline-primary btn-lg mt-3" id="btnDashboard" style="display: none;" data-i18n="trial.actions.dashboard">
-                        <i class="fas fa-tachometer-alt"></i> Go to Dashboard
+                    <button class="carousel-control-prev" type="button" data-bs-target="#teaserCarousel" data-bs-slide="prev">
+                        <span class="carousel-control-prev-icon" aria-hidden="true"></span>
+                        <span class="visually-hidden" data-i18n="trial.carousel.previous">Previous</span>
+                    </button>
+                    <button class="carousel-control-next" type="button" data-bs-target="#teaserCarousel" data-bs-slide="next">
+                        <span class="carousel-control-next-icon" aria-hidden="true"></span>
+                        <span class="visually-hidden" data-i18n="trial.carousel.next">Next</span>
                     </button>
                 </div>
+                <div class="text-center mt-2">
+                    <a id="lnkLegacySignup" class="link-secondary small" href="lts_trial.html?view=signup" data-i18n="trial.actions.direct_form_link">
+                        Need the direct signup form instead?
+                    </a>
+                </div>
+            </div>
+        </section>
+    </div>
+
+    <!-- License Key Form -->
+    <div id="licenseKeySection" style="display: none;">
+        <div class="row justify-content-center">
+            <div class="col-md-6">
+                <section class="lqos-panel">
+                    <div class="lqos-panel-header">
+                        <h2 class="lqos-panel-title" data-i18n="trial.license.title"><i class="fas fa-key"></i> Enter Your License Key</h2>
+                    </div>
+                    <div class="lqos-panel-body">
+                        <form id="licenseKeyForm">
+                            <div class="mb-3">
+                                <label for="licenseKey" class="form-label" data-i18n="config.lts.license_key">License Key</label>
+                                <input type="text" class="form-control" id="licenseKey" placeholder="XXXX-XXXX-XXXX-XXXX" required>
+                                <div class="invalid-feedback" data-i18n="trial.license.invalid">Please enter a valid license key.</div>
+                            </div>
+                            <div class="d-grid gap-2">
+                                <button type="submit" class="btn btn-primary" data-i18n="trial.license.validate">
+                                    <i class="fas fa-check"></i> Validate License
+                                </button>
+                                <button type="button" id="btnForgotLicense" class="btn btn-outline-secondary" data-i18n="trial.license.forgot">
+                                    <i class="fas fa-question-circle"></i> Forgot your license key?
+                                </button>
+                                <button type="button" id="btnBackFromLicense" class="btn btn-outline-secondary" data-i18n="trial.actions.back">
+                                    <i class="fas fa-arrow-left"></i> Back
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <!-- License Recovery Form -->
+    <div id="licenseRecoverySection" style="display: none;">
+        <div class="row justify-content-center">
+            <div class="col-md-6">
+                <section class="lqos-panel">
+                    <div class="lqos-panel-header">
+                        <h2 class="lqos-panel-title" data-i18n="trial.recovery.title"><i class="fas fa-envelope"></i> Recover License Key</h2>
+                    </div>
+                    <div class="lqos-panel-body">
+                        <p class="text-body-secondary small" data-i18n="trial.recovery.intro">Enter your email address and we'll send your license key if one exists.</p>
+                        <form id="licenseRecoveryForm">
+                            <div class="mb-3">
+                                <label for="recoveryEmail" class="form-label" data-i18n="trial.recovery.email">Email Address</label>
+                                <input type="email" class="form-control" id="recoveryEmail" placeholder="your@email.com" data-i18n-placeholder="trial.recovery.email_placeholder" required>
+                                <div class="invalid-feedback" data-i18n="trial.form.invalid_email">Please enter a valid email address.</div>
+                            </div>
+                            <div class="d-grid gap-2">
+                                <button type="submit" class="btn btn-primary" data-i18n="trial.recovery.send">
+                                    <i class="fas fa-paper-plane"></i> Send Recovery Email
+                                </button>
+                                <button type="button" id="btnBackFromRecovery" class="btn btn-outline-secondary" data-i18n="trial.recovery.back">
+                                    <i class="fas fa-arrow-left"></i> Back to License Entry
+                                </button>
+                            </div>
+                        </form>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <!-- New Customer Signup Form -->
+    <div id="signupSection" style="display: none;">
+        <div class="row justify-content-center">
+            <div class="col-md-8">
+                <section class="lqos-panel">
+                    <div class="lqos-panel-header">
+                        <h2 class="lqos-panel-title" data-i18n="trial.signup.title"><i class="fas fa-user-plus"></i> Start Your Free Trial</h2>
+                    </div>
+                    <div class="lqos-panel-body">
+                        <form id="signupForm" class="needs-validation" novalidate>
+                            <div class="row g-3">
+                                <!-- Personal Information -->
+                                <div class="col-md-6">
+                                    <label for="customerName" class="form-label" data-i18n="trial.signup.full_name">Full Name *</label>
+                                    <input type="text" class="form-control" id="customerName" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.full_name_invalid">Please enter your full name.</div>
+                                </div>
+                                <div class="col-md-6">
+                                    <label for="customerEmail" class="form-label" data-i18n="trial.signup.email">Email Address *</label>
+                                    <input type="email" class="form-control" id="customerEmail" required>
+                                    <div class="invalid-feedback" data-i18n="trial.form.invalid_email">Please enter a valid email address.</div>
+                                </div>
+
+                                <!-- Business Information -->
+                                <div class="col-md-6">
+                                    <label for="businessName" class="form-label" data-i18n="trial.signup.business_name">Business Name *</label>
+                                    <input type="text" class="form-control" id="businessName" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.business_name_invalid">Please enter your business name.</div>
+                                </div>
+                                <div class="col-md-6">
+                                    <label for="website" class="form-label" data-i18n="trial.signup.website">Website</label>
+                                    <input type="url" class="form-control" id="website" placeholder="https://">
+                                </div>
+
+                                <!-- Address Information -->
+                                <div class="col-12">
+                                    <label for="address1" class="form-label" data-i18n="trial.signup.address1">Address Line 1 *</label>
+                                    <input type="text" class="form-control" id="address1" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.address_invalid">Please enter your address.</div>
+                                </div>
+                                <div class="col-12">
+                                    <label for="address2" class="form-label" data-i18n="trial.signup.address2">Address Line 2</label>
+                                    <input type="text" class="form-control" id="address2">
+                                </div>
+
+                                <div class="col-md-6">
+                                    <label for="city" class="form-label" data-i18n="trial.signup.city">City *</label>
+                                    <input type="text" class="form-control" id="city" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.city_invalid">Please enter your city.</div>
+                                </div>
+                                <div class="col-md-3">
+                                    <label for="state" class="form-label" data-i18n="trial.signup.state">State/Province *</label>
+                                    <input type="text" class="form-control" id="state" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.state_invalid">Please enter your state.</div>
+                                </div>
+                                <div class="col-md-3">
+                                    <label for="zip" class="form-label" data-i18n="trial.signup.zip">ZIP/Postal Code *</label>
+                                    <input type="text" class="form-control" id="zip" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.zip_invalid">Please enter your ZIP code.</div>
+                                </div>
+
+                                <!-- Country Selector with Flags -->
+                                <div class="col-md-6">
+                                    <label for="country" class="form-label" data-i18n="trial.signup.country">Country *</label>
+                                    <div class="input-group">
+                                        <span class="input-group-text" id="countryFlag">
+                                            <img src="flags/unknown.svg" width="24" height="18" id="selectedFlag">
+                                        </span>
+                                        <select class="form-select" id="country" required>
+                                            <option value="" data-i18n="trial.signup.country_placeholder">Select your country...</option>
+                                            <!-- Countries will be populated by JavaScript -->
+                                        </select>
+                                        <div class="invalid-feedback" data-i18n="trial.signup.country_invalid">Please select your country.</div>
+                                    </div>
+                                </div>
+                                <div class="col-md-6">
+                                    <label for="phone" class="form-label" data-i18n="trial.signup.phone">Phone Number *</label>
+                                    <input type="tel" class="form-control" id="phone" required>
+                                    <div class="invalid-feedback" data-i18n="trial.signup.phone_invalid">Please enter your phone number.</div>
+                                </div>
+
+                                <!-- Terms and Submit -->
+                                <div class="col-12">
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" id="agreeTerms" required>
+                                        <!-- translatable: false — "I agree to the terms of service and privacy policy *" is the acceptance statement the operator signs, kept in English for legal review -->
+                                        <label class="form-check-label" for="agreeTerms">
+                                            I agree to the terms of service and privacy policy *
+                                        </label>
+                                        <div class="invalid-feedback" data-i18n="trial.signup.terms_required">You must agree to the terms.</div>
+                                    </div>
+                                </div>
+
+                                <div class="col-12 mt-3">
+                                    <div class="d-grid gap-2">
+                                        <button type="submit" class="btn btn-primary" data-i18n="trial.signup.start">
+                                            <i class="fas fa-rocket"></i> Start Free Trial
+                                        </button>
+                                        <p class="small text-body-secondary mb-0 text-center" data-i18n="trial.trial_terms">
+                                            Free 30-day trial. You will not be charged until the trial ends. Cancel any time.
+                                        </p>
+                                        <p class="small text-body-tertiary mb-0 text-center" data-cancel-cap-notice></p>
+                                        <button type="button" id="btnBackFromSignup" class="btn btn-outline-secondary" data-i18n="trial.actions.back">
+                                            <i class="fas fa-arrow-left"></i> Back
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </form>
+                    </div>
+                </section>
+            </div>
+        </div>
+    </div>
+
+    <!-- Success Section -->
+    <div id="successSection" style="display: none;">
+        <div class="row justify-content-center">
+            <div class="col-md-8 text-center">
+                <section class="lqos-panel">
+                    <div class="lqos-panel-body p-4">
+                        <i class="fas fa-check-circle text-success" style="font-size: 4rem;"></i>
+                        <h2 class="mt-3 mb-2" data-i18n="trial.success.title">Insight Trial Created</h2>
+                        <p class="text-body-secondary mb-3" data-i18n="trial.success.lead">Your trial is almost active.</p>
+                        <div id="successMessage" class="alert alert-success"></div>
+                        <p class="mb-3" data-i18n="trial.success.detail">LibreQoS is saving your Insight configuration now. Billing details are required at sign-up, so no further billing step is required.</p>
+                        <div class="spinner-border text-primary mb-3" role="status" id="configSpinner">
+                            <span class="visually-hidden" data-i18n="trial.success.configuring">Configuring...</span>
+                        </div>
+                        <p id="configStatus" class="text-body-secondary"></p>
+                        <button class="btn btn-primary mt-2" id="btnDashboard" style="display: none;" data-i18n="trial.actions.dashboard">
+                            <i class="fas fa-tachometer-alt"></i> Go to Dashboard
+                        </button>
+                    </div>
+                </section>
             </div>
         </div>
     </div>
@@ -382,8 +266,8 @@ body.dark-mode .card-header.bg-light {
 <div class="modal fade" id="errorModal" tabindex="-1">
     <div class="modal-dialog">
         <div class="modal-content">
-            <div class="modal-header bg-light border-danger">
-                <h5 class="modal-title" data-i18n="trial.error.title"><i class="fas fa-exclamation-triangle"></i> Error</h5>
+            <div class="modal-header border-danger">
+                <h5 class="modal-title" data-i18n="trial.error.title"><i class="fas fa-exclamation-triangle text-danger"></i> Error</h5>
                 <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
             </div>
             <div class="modal-body">

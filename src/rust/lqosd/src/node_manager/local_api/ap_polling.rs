@@ -15,14 +15,15 @@ use serde_json::{Value, json};
 use crate::ap_polling_state::{DeviceState, DeviceStatus, ServiceState, Snapshot};
 
 /// Aggregates over the latest sweep. `observing` counts devices that are
-/// tracked but have no completed poll yet, so the three states always sum to
-/// `devices_total` after a sweep. `stations_total` sums only devices whose
-/// latest poll succeeded: a failing device's retained station count is stale
-/// and must not look current.
+/// tracked but have no completed poll yet, `not_polled` counts deliberate
+/// skips, and the four states always sum to `devices_total` after a sweep.
+/// `stations_total` sums only devices whose latest poll succeeded: a failing
+/// device's retained station count is stale and must not look current.
 fn aggregate(devices: &[DeviceStatus]) -> Value {
     let mut ok = 0u64;
     let mut failing = 0u64;
     let mut observing = 0u64;
+    let mut not_polled = 0u64;
     let mut stations_total = 0u64;
     for device in devices {
         match device.state() {
@@ -34,6 +35,7 @@ fn aggregate(devices: &[DeviceStatus]) -> Value {
             }
             DeviceState::Failing => failing += 1,
             DeviceState::Observing => observing += 1,
+            DeviceState::NotPolled(_) => not_polled += 1,
         }
     }
     json!({
@@ -41,6 +43,7 @@ fn aggregate(devices: &[DeviceStatus]) -> Value {
         "ok": ok,
         "failing": failing,
         "observing": observing,
+        "not_polled": not_polled,
         "stations_total": stations_total,
     })
 }
@@ -59,7 +62,7 @@ fn device_row(device: &DeviceStatus) -> Value {
         "last_ok": device.last_ok,
         "consecutive_failures": device.consecutive_failures,
         "adapter_id": device.adapter_id,
-        "alerting": device.alerted,
+        "not_polled_reason": device.not_polled_reason.map(|reason| reason.as_str()),
         "state": device.state().as_str(),
     })
 }
@@ -152,12 +155,15 @@ mod tests {
             DeviceState::Ok => (Some(1_000), Some(1_000), 0, Some(3)),
             DeviceState::Failing => (Some(1_000), Some(900), 2, Some(3)),
             DeviceState::Observing => (None, None, 0, None),
+            DeviceState::NotPolled(_) => (None, None, 0, None),
         };
         DeviceStatus {
             node_id: node_id.to_string(),
             model: Some("ePMP 4500L".to_string()),
             mgmt_ip: Some("100.124.6.121".parse().expect("test IP")),
             capacity_mbps: Some(192.5),
+            download_capacity_mbps: Some(192.5),
+            upload_capacity_mbps: Some(192.5),
             capacity_source: Some("per_sm_rate".to_string()),
             station_count,
             crm_pinned_count: station_count.map(|count| count.saturating_sub(1)),
@@ -166,7 +172,10 @@ mod tests {
             last_ok,
             consecutive_failures,
             adapter_id: Some("cambium_epmp".to_string()),
-            alerted: false,
+            not_polled_reason: match state {
+                DeviceState::NotPolled(reason) => Some(reason),
+                _ => None,
+            },
         }
     }
 
@@ -234,7 +243,7 @@ mod tests {
             "last_ok",
             "consecutive_failures",
             "adapter_id",
-            "alerting",
+            "not_polled_reason",
             "state",
         ]
         .into_iter()
@@ -251,35 +260,60 @@ mod tests {
         assert_eq!(row["last_poll"].as_u64(), Some(1_000));
         assert_eq!(row["last_ok"].as_u64(), Some(1_000));
         assert_eq!(row["adapter_id"].as_str(), Some("cambium_epmp"));
+        assert_eq!(row["not_polled_reason"], Value::Null);
         assert_eq!(row["state"].as_str(), Some("ok"));
-        assert_eq!(row["alerting"], false);
     }
 
     #[test]
     fn aggregate_counts_the_latest_sweep() {
         let mut failing = device("node-bad", DeviceState::Failing);
         failing.consecutive_failures = 3;
-        failing.alerted = true;
+        let skipped = device(
+            "node-supplied",
+            DeviceState::NotPolled(crate::ap_polling_state::NotPolledReason::IntegrationCapacity),
+        );
         let assembly = assemble_ap_polling(Some(snapshot(
             ServiceState::Running,
             vec![
                 device("node-ok", DeviceState::Ok),
                 failing,
                 device("node-new", DeviceState::Observing),
+                skipped,
             ],
         )));
         let aggregate = &assembly["aggregate"];
-        assert_eq!(aggregate["devices_total"].as_u64(), Some(3));
+        assert_eq!(aggregate["devices_total"].as_u64(), Some(4));
         assert_eq!(aggregate["ok"].as_u64(), Some(1));
         assert_eq!(aggregate["failing"].as_u64(), Some(1));
         assert_eq!(aggregate["observing"].as_u64(), Some(1));
+        assert_eq!(aggregate["not_polled"].as_u64(), Some(1));
         assert_eq!(
             aggregate["stations_total"].as_u64(),
             Some(3),
             "only the healthy device's fresh station count is summed"
         );
         assert_eq!(assembly["devices"][1]["state"].as_str(), Some("failing"));
-        assert_eq!(assembly["devices"][1]["alerting"], true);
+        assert_eq!(assembly["devices"][3]["state"].as_str(), Some("not_polled"));
+        assert_eq!(
+            assembly["devices"][3]["not_polled_reason"].as_str(),
+            Some("integration_capacity")
+        );
+    }
+
+    #[test]
+    fn not_polled_alone_is_not_partial() {
+        let assembly = assemble_ap_polling(Some(snapshot(
+            ServiceState::Running,
+            vec![device(
+                "node-supplied",
+                DeviceState::NotPolled(
+                    crate::ap_polling_state::NotPolledReason::IntegrationCapacity,
+                ),
+            )],
+        )));
+        assert_eq!(assembly["state"].as_str(), Some("ok"));
+        assert!(assembly["unavailable_reasons"].as_array().unwrap().is_empty());
+        assert_eq!(assembly["aggregate"]["not_polled"].as_u64(), Some(1));
     }
 
     #[test]

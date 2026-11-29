@@ -71,7 +71,43 @@ function clamp01(x) {
     return x;
 }
 
-// Color by RTT ms using a 3-point ramp (green/yellow/red).
+function semanticStops() {
+    const isLight = typeof document !== "undefined"
+        && document.documentElement.getAttribute("data-bs-theme") === "light";
+    if (isLight) {
+        return {
+            green: [5, 150, 105],   // #059669
+            teal: [13, 148, 136],   // #0d9488
+            gold: [217, 119, 6],    // #d97706
+            amber: [234, 88, 12],   // #ea580c
+            red: [225, 29, 72],     // #e11d48
+        };
+    }
+    return {
+        green: [30, 242, 125],      // #1ef27d Cyberpunk Neon Green
+        teal: [20, 201, 104],       // #14c968 Neon Emerald
+        gold: [255, 214, 10],       // #ffd60a Cyberpunk Acid Gold
+        amber: [255, 123, 0],       // #ff7b00 Neon Orange
+        red: [255, 42, 109],        // #ff2a6d Hot Neon Magenta-Red
+    };
+}
+
+function lerpCyberRamp(frac0to1, stops) {
+    const f = clamp01(frac0to1);
+    if (f < 0.35) {
+        // Hold crisp luminous aqua across healthy range (avoids olive mud)
+        return lerpColor(stops.green, stops.teal, f / 0.35);
+    }
+    if (f < 0.55) {
+        return lerpColor(stops.teal, stops.gold, (f - 0.35) / 0.20);
+    }
+    if (f < 0.78) {
+        return lerpColor(stops.gold, stops.amber, (f - 0.55) / 0.23);
+    }
+    return lerpColor(stops.amber, stops.red, (f - 0.78) / 0.22);
+}
+
+// Color by RTT ms using a 3-point ramp (aqua/orange/pink-red).
 export function colorByRttMs(rttMs, scale = null) {
     const t = resolveRttThresholds(scale);
     const raw = Number(rttMs);
@@ -88,24 +124,23 @@ export function colorByRttMs(rttMs, scale = null) {
         return lerpViridis(frac);
     }
 
-    // Non-colorblind: piecewise interpolate green->yellow->red.
+    const stops = semanticStops();
+
     if (t.yellowMs <= t.greenMs) {
-        // Degenerate: no green->yellow region; go yellow->red.
         const w = clamp01((clamped - t.yellowMs) / Math.max(1, t.redMs - t.yellowMs));
-        return lerpColor([255, 255, 0], [255, 0, 0], w);
+        return lerpColor(stops.amber, stops.red, w);
     }
     if (t.redMs <= t.yellowMs) {
-        // Degenerate: no yellow->red region; go green->yellow.
         const w = clamp01((clamped - t.greenMs) / Math.max(1, t.yellowMs - t.greenMs));
-        return lerpColor([0, 255, 0], [255, 255, 0], w);
+        return lerpCyberRamp(w * 0.55, stops);
     }
 
     if (clamped <= t.yellowMs) {
         const w = clamp01((clamped - t.greenMs) / Math.max(1, t.yellowMs - t.greenMs));
-        return lerpColor([0, 255, 0], [255, 255, 0], w);
+        return lerpCyberRamp(w * 0.65, stops);
     }
     const w = clamp01((clamped - t.yellowMs) / Math.max(1, t.redMs - t.yellowMs));
-    return lerpColor([255, 255, 0], [255, 0, 0], w);
+    return lerpCyberRamp(0.65 + w * 0.35, stops);
 }
 
 // Color by QoQ score (0..100, higher is better).
@@ -121,7 +156,6 @@ export function colorByQoqScore(score0to100) {
     const s = Math.min(100, Math.max(0, raw));
     if (isColorBlindMode()) {
         return lerpViridis(s / 100.0);
-    } else {
-        return lerpColor([255, 0, 0], [0, 255, 0], s / 100.0);
     }
+    return lerpCyberRamp(1.0 - (s / 100.0), semanticStops());
 }

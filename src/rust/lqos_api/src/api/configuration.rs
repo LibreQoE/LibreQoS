@@ -110,7 +110,7 @@ pub async fn get_config_as_toml() -> Result<String, (StatusCode, String)> {
     ),
 )]
 pub async fn get_config_hash() -> Result<String, (StatusCode, String)> {
-    let cfg = tokio::fs::read_to_string("/etc/lqos.conf")
+    let cfg = tokio::fs::read_to_string(lqos_config::config_path())
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     use sha2::{Digest, Sha256};

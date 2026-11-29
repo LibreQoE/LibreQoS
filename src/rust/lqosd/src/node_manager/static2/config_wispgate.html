@@ -19,7 +19,11 @@
 
             <div class="mb-3">
                 <label for="wispgate_api_token" class="form-label" data-i18n="config.wispgate.api_key">API KEY</label>
-                <input type="text" class="form-control" id="wispgate_api_token">
+                <div class="input-group">
+                    <input type="password" class="form-control" id="wispgate_api_token" autocomplete="new-password">
+                    <button type="button" class="btn btn-outline-secondary" id="clearWispgateApiToken" data-i18n="common.action.clear">Clear</button>
+                </div>
+                <div class="form-text" id="wispgateApiTokenStatus"></div>
                 <div class="form-text" data-i18n="config.wispgate.api_key_help">WispGate API Token</div>
             </div>
 

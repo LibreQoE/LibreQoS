@@ -155,20 +155,28 @@ pub(crate) fn add_general(message: &mut IngestSession, queue: &mut Vec<IngestorC
                     });
                 }
             }
+            // `insight-g9`: the policy lists are re-emitted on every submission,
+            // so one batch can carry the same subnets many times. Keep the first
+            // occurrence only (order preserved) — a per-tick emit must not grow
+            // the session.
             IngestorCommand::AllowSubnet(subnet) => {
                 if message.allowed_ips.is_none() {
                     message.allowed_ips = Some(Vec::new());
                 }
-                if let Some(msg) = &mut message.allowed_ips {
-                    msg.push(subnet);
+                if let Some(allowed) = &mut message.allowed_ips
+                    && !allowed.contains(&subnet)
+                {
+                    allowed.push(subnet);
                 }
             }
             IngestorCommand::IgnoreSubnet(subnet) => {
                 if message.ignored_ips.is_none() {
                     message.ignored_ips = Some(Vec::new());
                 }
-                if let Some(msg) = &mut message.ignored_ips {
-                    msg.push(subnet);
+                if let Some(ignored) = &mut message.ignored_ips
+                    && !ignored.contains(&subnet)
+                {
+                    ignored.push(subnet);
                 }
             }
             IngestorCommand::FlowCount {

@@ -7,11 +7,13 @@ use once_cell::sync::Lazy;
 pub static CURRENT_CONFIG: Lazy<Mutex<ConfigBuilder>> =
     Lazy::new(|| Mutex::new(ConfigBuilder::new()));
 
+/// The v3 dataplane modes (card #224 follow-up #3). `Linux` is the two-port
+/// DPDK bridge; the name is kept for the existing call sites. The v2 "XDP
+/// bridge" mode is gone: nothing ever selected it in v3, and it wrote the same
+/// `[bridge]` config as `Linux`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(clippy::upper_case_acronyms)]
 pub enum BridgeMode {
     Linux,
-    XDP,
     Single,
 }
 

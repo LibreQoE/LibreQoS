@@ -11,29 +11,37 @@ export class RetransmitsGraph extends DashboardGraph {
         this.ringbuffer = new RingBuffer(RING_SIZE);
 
         this.option = new GraphOptionsBuilder()
-            .withLeftGridSize("15%")
             .withSequenceAxis(0, RING_SIZE)
             .withScaledAbsYAxisPercent(t("graph.axis.retransmits"), 40)
             .build();
 
+        this.option.grid = { left: 50, right: 10, top: 10, bottom: 26, containLabel: true };
+        this.option.tooltip = {
+            trigger: 'axis',
+            axisPointer: { type: 'line' },
+            formatter: (params) => {
+                if (!params || params.length === 0) return '';
+                return params.map((p) => {
+                    const val = Math.abs(Number(p.value) || 0).toFixed(2);
+                    return `<div>${p.marker}${p.seriesName}: <b>${val}%</b></div>`;
+                }).join('');
+            },
+        };
         this.option.legend = {
             orient: "horizontal",
             right: 10,
-            top: "bottom",
+            bottom: 0,
             selectMode: false,
             data: [
                 {
                     name: t("graph.series.download"),
-                    icon: 'circle',
+                    icon: 'roundRect',
                 },
                 {
                     name: t("graph.series.upload"),
-                    icon: 'circle',
+                    icon: 'roundRect',
                 },
             ],
-            textStyle: {
-                color: '#aaa'
-            },
         };
         this.option.series = [
             {
@@ -41,12 +49,16 @@ export class RetransmitsGraph extends DashboardGraph {
                 data: [],
                 type: 'line',
                 symbol: 'none',
+                lineStyle: { width: 1.5 },
+                areaStyle: { opacity: 0.14 },
             },
             {
                 name: t("graph.series.upload"),
                 data: [],
                 type: 'line',
                 symbol: 'none',
+                lineStyle: { width: 1.5 },
+                areaStyle: { opacity: 0.14 },
             },
         ];
         this.option && this.chart.setOption(this.option);

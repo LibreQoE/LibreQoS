@@ -102,7 +102,7 @@ function loadUsers() {
         }
 
         const tableWrap = $('<div class="table-responsive lqos-table-wrap">');
-        const table = $('<table class="lqos-table lqos-table-compact mb-0">')
+        const table = $('<table class="lqos-table lqos-table-dense lqos-table-auto mb-0">')
             .append(`<thead><tr><th>${t("config.users.username")}</th><th>${t("config.users.role")}</th><th>${t("common.table.actions")}</th></tr></thead>`);
         const tbody = $('<tbody>');
         

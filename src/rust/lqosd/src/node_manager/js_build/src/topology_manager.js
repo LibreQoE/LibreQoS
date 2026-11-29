@@ -231,6 +231,15 @@ function treePageHrefForNodeId(nodeId) {
     return `/tree.html?${params.toString()}`;
 }
 
+function capacitiesHrefForTarget({nodeId = null, attachmentId = null, query = null} = {}) {
+    const params = new URLSearchParams();
+    if (nodeId) params.set("node_id", nodeId);
+    if (attachmentId) params.set("attachment_id", attachmentId);
+    if (query) params.set("q", query);
+    const qs = params.toString();
+    return qs ? `capacities.html?${qs}` : "capacities.html";
+}
+
 function indexTopologyState(data) {
     topologyManagerState = data;
     topologyNodeById = new Map();
@@ -1320,7 +1329,7 @@ function renderHierarchyPanel() {
         : null;
     const savedBlock = document.getElementById("topologyManagerSavedOverride");
     if (savedBlock) {
-        const showSaved = !!savedIds;
+        const showSaved = !!savedIds && !samePathIds(canonicalIds, savedIds);
         savedBlock.classList.toggle("d-none", !showSaved);
         if (showSaved) {
             renderHierarchyPath("topologyManagerSavedOverridePath", savedIds, {
@@ -1458,7 +1467,7 @@ function renderAttachmentEditor(meta) {
                                         <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
                                             <div class="flex-grow-1 min-w-0">
                                                 <div class="d-flex flex-wrap align-items-center gap-2">
-                                                    <div class="fw-semibold">${escapeHtml(option.attachment_name)}</div>
+                                                    <a class="fw-semibold link-body-emphasis text-decoration-none" href="${escapeHtml(capacitiesHrefForTarget({attachmentId: option.attachment_id, nodeId: meta.node_id, query: option.attachment_name}))}">${escapeHtml(option.attachment_name)} <i class="fa fa-arrow-up-right-from-square small opacity-50"></i></a>
                                                     ${roleText ? `<span class="badge text-bg-light">${escapeHtml(roleText)}</span>` : ""}
                                                     ${attachmentHealthBadge(option)}
                                                     ${isEffective ? `<span class='badge text-bg-primary'>${t("topology_manager.badge.effective")}</span>` : ""}
@@ -1525,99 +1534,53 @@ function renderAttachmentHealthList(parentMeta, options = {}) {
     }
 
     const showProbeButtons = options.showProbeButtons !== false;
-    const showRateButtons = options.showRateButtons !== false && !!topologyManagerState?.writable;
     return `
         <div class="list-group topology-manager-rank-list">
             ${explicitOptions.map((option) => {
-                const kindText = escapeHtml(option.attachment_kind || t("topology_manager.editor.attachment_kind_unknown"));
-                const roleText = attachmentRoleLabel(option);
-                const detailText = attachmentHealthDetails(option);
-                const reasonNote = attachmentReasonNote(option);
                 const selectionBadges = attachmentSelectionBadges(parentMeta, option);
                 const isUsingNow = !!option.effective_selected;
                 const isPreferred = attachmentIsPreferred(parentMeta, option);
-                const editingRate = isEditingAttachmentRate(parentMeta, option);
-                const telemetryHint =
-                    !option.can_override_rate && option.rate_override_disabled_reason
-                        ? `<div class="small text-body-secondary mt-1">${escapeHtml(t("topology_manager.health.override_wins", {reason: option.rate_override_disabled_reason}))}</div>`
-                        : "";
-                const rateButtonsHtml = !showRateButtons
-                    ? ""
-                    : `
-                            <button class="btn btn-sm ${editingRate ? "btn-primary" : "btn-outline-primary"}" type="button" data-edit-attachment-rate-parent-id="${escapeHtml(parentMeta.parent_node_id)}" data-edit-attachment-rate-id="${escapeHtml(option.attachment_id)}">
-                                ${editingRate ? t("topology_manager.rate.editing") : option.has_rate_override ? t("topology_manager.rate.edit") : t("topology_manager.rate.set")}
-                            </button>
-                            ${option.has_rate_override
-                                ? `<button class="btn btn-sm btn-outline-danger" type="button" data-clear-attachment-rate-parent-id="${escapeHtml(parentMeta.parent_node_id)}" data-clear-attachment-rate-id="${escapeHtml(option.attachment_id)}">
-                                    ${t("topology_manager.rate.clear")}
-                                </button>`
-                                : ""}${telemetryHint}`;
+                const bandwidth = formatAttachmentBandwidth(option);
+                const rateSource = attachmentRateSourceLabel(option);
+                const probeIps = (option?.local_probe_ip || option?.remote_probe_ip)
+                    ? `${escapeHtml(option.local_probe_ip || "?")} ↔ ${escapeHtml(option.remote_probe_ip || "?")}`
+                    : "";
+                const metaParts = [
+                    bandwidth ? escapeHtml(bandwidth) : "",
+                    rateSource ? escapeHtml(rateSource) : "",
+                    probeIps,
+                ].filter(Boolean);
+                const alertParts = [];
+                if (option?.probe_enabled && option?.health_reason && option.health_status !== "healthy") {
+                    alertParts.push(escapeHtml(option.health_reason));
+                }
+                if (option?.suppressed_until_unix) {
+                    alertParts.push(escapeHtml(t("topology.health.suppressed_until", {
+                        time: formatUnixTimestamp(option.suppressed_until_unix),
+                    })));
+                }
                 return `
                 <div class="list-group-item topology-manager-attachment-row ${isUsingNow ? "topology-manager-attachment-row-active" : ""} ${!isUsingNow && isPreferred ? "topology-manager-attachment-row-preferred" : ""}">
-                    <div class="d-flex flex-column gap-2">
-                        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
-                            <div class="flex-grow-1 min-w-0">
-                                <div class="d-flex flex-wrap align-items-center gap-2">
-                                    <div class="fw-semibold">${escapeHtml(option.attachment_name)}</div>
-                                    ${roleText ? `<span class="badge text-bg-light">${escapeHtml(roleText)}</span>` : ""}
-                                    ${attachmentHealthBadge(option)}
-                                    ${selectionBadges}
-                                    ${attachmentProbeBadge(option)}
-                                    ${option.has_rate_override ? `<span class='badge text-bg-warning'>${t("topology_manager.attachment.rate")}</span>` : ""}
-                                </div>
-                                <div class="topology-manager-attachment-status-line">
-                                    <span>${kindText}</span>
-                                    ${attachmentStatusLine(option) ? `<span>${attachmentStatusLine(option)}</span>` : ""}
-                                </div>
-                                ${reasonNote
-                                    ? `<div class="topology-manager-attachment-note mt-1">${reasonNote}</div>`
-                                    : detailText
-                                        ? `<div class="topology-manager-attachment-note mt-1">${detailText}</div>`
-                                        : ""}
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                        <div class="flex-grow-1 min-w-0">
+                            <div class="d-flex flex-wrap align-items-center gap-2">
+                                <a class="fw-semibold link-body-emphasis text-decoration-none" href="${escapeHtml(capacitiesHrefForTarget({attachmentId: option.attachment_id, nodeId: selectedNodeId, query: option.attachment_name}))}">${escapeHtml(option.attachment_name)} <i class="fa fa-arrow-up-right-from-square small opacity-50"></i></a>
+                                ${selectionBadges}
+                                ${option.probe_enabled ? attachmentHealthBadge(option) : ""}
                             </div>
-                            <div class="d-flex flex-wrap gap-2 justify-content-end">
-                                ${(showProbeButtons && option.pair_id) || rateButtonsHtml
-                                    ? `<div class="dropdown">
-                                        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="${tAttr("topology_manager.row_actions")}">
-                                            <i class="fa fa-ellipsis"></i>
-                                        </button>
-                                        <ul class="dropdown-menu dropdown-menu-end">
-                                            ${showProbeButtons && option.pair_id
-                                                ? `<li><button class="dropdown-item" type="button" data-probe-policy-pair-id="${escapeHtml(option.pair_id)}" data-probe-policy-enabled="${option.probe_enabled ? "false" : "true"}">
-                                                    ${option.probe_enabled ? t("topology_manager.probe.turn_off") : t("topology_manager.probe.turn_on")}
-                                                </button></li>`
-                                                : ""}
-                                            ${rateButtonsHtml ? `<li>${rateButtonsHtml}</li>` : ""}
-                                        </ul>
-                                    </div>`
-                                    : ""}
-                            </div>
+                            ${metaParts.length > 0
+                                ? `<div class="topology-manager-attachment-status-line">${metaParts.join(" · ")}</div>`
+                                : ""}
+                            ${alertParts.length > 0
+                                ? `<div class="topology-manager-attachment-note mt-1">${alertParts.join(" · ")}</div>`
+                                : ""}
                         </div>
-                        ${editingRate
-                            ? `
-                                <div class="border rounded p-2 bg-body-tertiary">
-                                    <div class="row g-2 align-items-end">
-                                        <div class="col-md-4">
-                                            <label class="form-label small mb-1" for="topologyManagerAttachmentRateDownload">${t("topology_manager.rate.download")}</label>
-                                            <input class="form-control form-control-sm" id="topologyManagerAttachmentRateDownload" type="number" min="1" value="${escapeHtml(attachmentRateDraftDownloadMbps)}" placeholder="500">
-                                        </div>
-                                        <div class="col-md-4">
-                                            <label class="form-label small mb-1" for="topologyManagerAttachmentRateUpload">${t("topology_manager.rate.upload")}</label>
-                                            <input class="form-control form-control-sm" id="topologyManagerAttachmentRateUpload" type="number" min="1" value="${escapeHtml(attachmentRateDraftUploadMbps)}" placeholder="500">
-                                        </div>
-                                        <div class="col-md-4">
-                                            <div class="d-flex flex-wrap gap-2">
-                                                <button class="btn btn-sm btn-primary" type="button" id="topologyManagerSaveAttachmentRate" ${attachmentRateSaveDisabled() ? "disabled" : ""}>
-                                                    ${t("topology_manager.rate.save")}
-                                                </button>
-                                                <button class="btn btn-sm btn-outline-secondary" type="button" id="topologyManagerCancelAttachmentRate">
-                                                    ${t("common.action.cancel")}
-                                                </button>
-                                            </div>
-                                        </div>
-                                    </div>
-                                </div>
-                            `
+                        ${showProbeButtons && option.pair_id
+                            ? `<div class="d-flex gap-1 align-items-center" role="group" aria-label="${tAttr("topology_manager.row_actions")}">
+                                <button class="btn btn-sm btn-outline-secondary" type="button" data-probe-policy-pair-id="${escapeHtml(option.pair_id)}" data-probe-policy-enabled="${option.probe_enabled ? "false" : "true"}">
+                                    ${option.probe_enabled ? t("topology_manager.probe.turn_off") : t("topology_manager.probe.turn_on")}
+                                </button>
+                            </div>`
                             : ""}
                     </div>
                 </div>
@@ -1782,6 +1745,7 @@ function renderDetailsPanel() {
     }
 
     clearSavedButton.disabled = !meta.has_override;
+    clearSavedButton.classList.toggle("d-none", !meta.has_override);
     const currentParent = meta.current_parent_node_name || NO_PARENT_LABEL;
     const effectiveParent = meta.effective_parent_node_name || currentParent;
     const legalParentCount = allowedParentsForSelected().length;
@@ -1830,8 +1794,8 @@ function renderDetailsPanel() {
     }
     const parentLine = `<div class="topology-manager-parent-line small">${parentParts.join(" · ")}</div>`;
     const branchSummaryPills = [
-        `<span class="topology-manager-summary-pill"><span>${t("topology_manager.details.descendants")}</span><strong>${formatNumber(descendantCount(meta.node_id))}</strong></span>`,
-        `<span class="topology-manager-summary-pill"><span>${t("topology_manager.details.legal_parents")}</span><strong>${formatNumber(legalParentCount)}</strong></span>`,
+        `<span>${t("topology_manager.details.descendants")}: <strong>${formatNumber(descendantCount(meta.node_id))}</strong></span>`,
+        `<span>${t("topology_manager.details.legal_parents")}: <strong>${formatNumber(legalParentCount)}</strong></span>`,
     ];
     const showInlineAttachmentEditButton = !editingDisabled
         && !moveMode
@@ -1849,9 +1813,10 @@ function renderDetailsPanel() {
         ].join(" ")
         : t("topology_manager.details.no_radio_paths");
     const branchTreeHref = treePageHrefForNodeId(meta.node_id);
+    const branchCapacitiesHref = capacitiesHrefForTarget({nodeId: meta.node_id, query: meta.node_name});
     const branchNameHtml = branchTreeHref
-        ? `<a class="fw-semibold fs-5 link-body-emphasis text-decoration-none" href="${escapeHtml(branchTreeHref)}">${escapeHtml(meta.node_name)}</a>`
-        : `<div class="fw-semibold fs-5">${escapeHtml(meta.node_name)}</div>`;
+        ? `<div class="d-flex align-items-center gap-2"><a class="fw-semibold fs-5 link-body-emphasis text-decoration-none" href="${escapeHtml(branchTreeHref)}">${escapeHtml(meta.node_name)}</a><a class="btn btn-sm btn-outline-secondary py-0 px-1" href="${escapeHtml(branchCapacitiesHref)}" aria-label="capacities"><i class="fa fa-layer-group"></i></a></div>`
+        : `<div class="d-flex align-items-center gap-2"><div class="fw-semibold fs-5">${escapeHtml(meta.node_name)}</div><a class="btn btn-sm btn-outline-secondary py-0 px-1" href="${escapeHtml(branchCapacitiesHref)}" aria-label="capacities"><i class="fa fa-layer-group"></i></a></div>`;
 
     let primaryActionsHtml = "";
     if (!editingDisabled) {
@@ -1902,17 +1867,16 @@ function renderDetailsPanel() {
         <div class="topology-manager-section">
             <div class="topology-manager-section-header">
                 <div class="topology-manager-section-header-main">
-                    <div class="small text-uppercase text-body-secondary">${t("topology_manager.details.branch")}</div>
                     ${branchNameHtml}
                     <div class="small text-body-secondary">${escapeHtml(nodeKindLabel(meta.node_id))}</div>
                 </div>
-                <span class="badge ${meta.can_move ? "text-bg-info" : "text-bg-secondary"}">${meta.can_move ? t("topology_manager.details.movable") : t("topology_manager.details.read_only_badge")}</span>
+                ${meta.can_move ? "" : `<span class="badge text-bg-secondary">${t("topology_manager.details.read_only_badge")}</span>`}
             </div>
             ${parentLine}
             <div class="topology-manager-summary-meta">
-                ${branchSummaryPills.join("")}
+                ${branchSummaryPills.join(" · ")}
             </div>
-            <div class="topology-manager-compact-note"><i class="fa fa-circle-info me-1"></i>${escapeHtml(statusNote)}</div>
+            ${editingDisabled ? `<div class="topology-manager-compact-note">${escapeHtml(statusNote)}</div>` : ""}
         </div>
 
         ${editingDisabled
@@ -1932,42 +1896,23 @@ function renderDetailsPanel() {
                     `
                     : `
                         <div class="topology-manager-section">
-                            <div class="topology-manager-section-header">
-                                <div class="topology-manager-section-header-main">
+                            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                                <div>
                                     <div class="small text-uppercase text-body-secondary">${t("topology_manager.details.radio_paths")}</div>
                                     <div class="topology-manager-section-subtitle">${attachmentParentSummary}</div>
                                 </div>
+                                ${attachmentParent
+                                    ? `<a class="btn btn-sm btn-outline-secondary" href="topology_probes.html" title="${tAttr("topology_manager.details.more_actions")}">
+                                        <i class="fa fa-wave-square"></i> ${t("topology_manager.details.probe_debug")}
+                                    </a>`
+                                    : ""}
                             </div>
-                            ${radioIsAuto
-                                ? `<div class="topology-manager-kv-grid"><div class="topology-manager-kv-row"><span>${t("topology_manager.details.radio_paths")}</span><strong>${t("topology_manager.details.auto_integration")}</strong></div></div>`
-                                : `<div class="topology-manager-kv-grid">
-                                <div class="topology-manager-kv-row"><span>${t("topology_manager.details.using_now")}</span><strong>${escapeHtml(currentAttachment)}</strong></div>
-                                <div class="topology-manager-kv-row"><span>${t("topology_manager.attachment.preferred")}</span><strong>${escapeHtml(attachmentPreferenceLabel)}</strong></div>
-                                ${currentAttachmentName === effectiveAttachmentName
-                                    ? ""
-                                    : `<div class="topology-manager-kv-row"><span>${t("topology_manager.details.will_apply")}</span><strong>${escapeHtml(effectiveAttachment)}</strong></div>`}
-                            </div>`}
                             ${attachmentParent
-                                ? `
-                                    <div>
-                                        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-                                            <div class="small text-uppercase text-body-secondary mb-0">${t("topology_manager.details.attachment_health")}</div>
-                                            <div class="dropdown">
-                                                <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-toggle="dropdown" aria-expanded="false" title="${tAttr("topology_manager.details.more_actions")}">
-                                                    <i class="fa fa-ellipsis"></i>
-                                                </button>
-                                                <ul class="dropdown-menu dropdown-menu-end">
-                                                    <li><a class="dropdown-item" href="topology_probes.html"><i class="fa fa-wave-square"></i> ${t("topology_manager.details.probe_debug")}</a></li>
-                                                </ul>
-                                            </div>
-                                        </div>
-                                        ${renderAttachmentHealthList(attachmentParent)}
-                                    </div>
-                                `
+                                ? renderAttachmentHealthList(attachmentParent)
                                 : `<div class='topology-manager-compact-note'>${t("topology_manager.details.no_health_rows")}</div>`}
                             ${showAttachmentInspectEditor
                                 ? `
-                                    <div class="pt-1 border-top border-secondary-subtle">
+                                    <div class="pt-2 mt-2 border-top border-secondary-subtle">
                                         <div class="small text-uppercase text-body-secondary mb-2">${t("topology_manager.action.edit_link_path")}</div>
                                         ${renderAttachmentEditor(meta)}
                                     </div>
@@ -2422,6 +2367,10 @@ function renderMap() {
             }
             const nodeId = nodeEl.getAttribute("data-map-node-id");
             if (!nodeId) return;
+            if (moveMode && legalParentIds.has(nodeId) && nodeId !== selectedNodeId) {
+                setProposedParent(nodeId, {autoCommit: true});
+                return;
+            }
             setSelectedNode(nodeId);
         });
     });
@@ -2689,6 +2638,16 @@ async function clearManualAttachmentGroup() {
 }
 
 function bindDetailsInteractions() {
+    document.getElementById("topologyManagerTabAttachments")?.addEventListener("click", () => {
+        if (moveMode) {
+            cancelMoveMode();
+        }
+    });
+    document.getElementById("topologyManagerTabMove")?.addEventListener("click", () => {
+        if (!moveMode) {
+            enterMoveMode();
+        }
+    });
     document.getElementById("topologyManagerStartMove")?.addEventListener("click", () => {
         enterMoveMode();
     });

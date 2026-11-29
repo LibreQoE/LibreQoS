@@ -793,6 +793,10 @@ pub struct RadioDetails {
     /// The radio's reported PHY rate, Mbps, when the family exposes one.
     /// Capacity is derived from it, never supplied as a document field.
     pub phy_mbps: Option<f64>,
+    /// Reported transmit (downlink) PHY rate, Mbps, for asymmetric links.
+    pub tx_phy_mbps: Option<f64>,
+    /// Reported receive (uplink) PHY rate, Mbps, for asymmetric links.
+    pub rx_phy_mbps: Option<f64>,
     /// The concrete query that produced these facts.
     pub provenance: Vec<Source>,
 }
@@ -803,8 +807,12 @@ pub struct RadioDetails {
 /// in that precedence order.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapacityDerivation {
-    /// The derived capacity, when one could be computed.
+    /// The derived symmetric (or conservative min) capacity, when one could be computed.
     pub mbps: Option<f64>,
+    /// Derived download (TX) capacity in Mbps, when known.
+    pub download_mbps: Option<f64>,
+    /// Derived upload (RX) capacity in Mbps, when known.
+    pub upload_mbps: Option<f64>,
     /// Which input produced it.
     pub source: CapacitySource,
 }

@@ -10,7 +10,7 @@
 //! is logged once while the unsupplemented document is compiled.
 
 use crate::ImportedTopologyBundle;
-use lqos_config::{CircuitAnchor, Config};
+use lqos_config::{ApPollingMode, CircuitAnchor, Config};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Number, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -403,7 +403,7 @@ pub fn plan_supplement(
             // The poller already applied the 3c precedence and factors; this
             // stage only applies its own pin/CRM/unknown-device precedence.
             entry.proposed_mbps = Some(base_mbps);
-            capacity_decision(imported, &index, pins, node_id)
+            capacity_decision(imported, &index, pins, config, node_id)
         } else if factor.is_none() {
             "ignored_no_factor"
         } else if factor.is_some_and(|value| !value.is_finite() || value <= 0.0) {
@@ -413,10 +413,10 @@ pub fn plan_supplement(
             // is used; the report keeps it for pinned/CRM/unknown decisions.
             let factor = factor.expect("factor validated");
             entry.proposed_mbps = Some(base_mbps * factor);
-            capacity_decision(imported, &index, pins, node_id)
+            capacity_decision(imported, &index, pins, config, node_id)
         };
         entry.decision = decision.to_string();
-        if decision == "used" {
+        if decision_is_used(decision) {
             plan.capacity_used += 1;
         } else {
             plan.capacity_ignored += 1;
@@ -562,7 +562,7 @@ fn apply_placement(imported: &mut ImportedTopologyBundle, edits: &[PlacementEdit
 
 fn apply_capacity(imported: &mut ImportedTopologyBundle, plan: &SupplementPlan) {
     for entry in &plan.capacity {
-        if entry.decision != "used" {
+        if !decision_is_used(&entry.decision) {
             continue;
         }
         let Some(proposed) = entry.proposed_mbps else {
@@ -625,7 +625,18 @@ fn set_tree_rates_map(map: &mut Map<String, Value>, node_id: &str, mbps: f64) ->
     changed
 }
 
-fn node_has_crm_rate(imported: &ImportedTopologyBundle, node_id: &str) -> bool {
+/// Where a node's compiled rate came from, for the capacity precedence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NodeRate {
+    /// No rate at all.
+    None,
+    /// lqos-74t.209: a rate the integration filled in (no operator/CRM rate).
+    IntegrationDefault,
+    /// An operator or CRM rate (including the add-site-speed override).
+    Operator,
+}
+
+fn node_rate(imported: &ImportedTopologyBundle, node_id: &str) -> NodeRate {
     if let Some(canonical) = imported.native_canonical.as_ref()
         && let Some(node) = canonical.nodes.iter().find(|node| node.node_id == node_id)
     {
@@ -640,14 +651,31 @@ fn node_has_crm_rate(imported: &ImportedTopologyBundle, node_id: &str) -> bool {
             .or(node.rate_input.legacy_imported_upload_mbps)
             .unwrap_or(0);
         if download > 0 || upload > 0 {
-            return true;
+            // An add-site-speed override always beats polling (driver Q5),
+            // even if a stale default flag survived on the node.
+            let operator_override = node.rate_input.source
+                == lqos_config::TopologyCanonicalRateInputSource::OperatorOverride;
+            return if node.rate_input.integration_default && !operator_override {
+                NodeRate::IntegrationDefault
+            } else {
+                NodeRate::Operator
+            };
         }
     }
-    tree_rates(&imported.compatibility_network_json, node_id)
-        .is_some_and(|(download, upload)| download > 0 || upload > 0)
+    match tree_rate_node(&imported.compatibility_network_json, node_id) {
+        Some((download, upload, is_default)) if download > 0 || upload > 0 => {
+            if is_default {
+                NodeRate::IntegrationDefault
+            } else {
+                NodeRate::Operator
+            }
+        }
+        _ => NodeRate::None,
+    }
 }
 
-fn tree_rates(value: &Value, node_id: &str) -> Option<(u64, u64)> {
+/// The compatibility-tree node's rates plus its integration-default marker.
+fn tree_rate_node(value: &Value, node_id: &str) -> Option<(u64, u64, bool)> {
     let map = value.as_object()?;
     for value in map.values() {
         let Some(node) = value.as_object() else {
@@ -656,11 +684,13 @@ fn tree_rates(value: &Value, node_id: &str) -> Option<(u64, u64)> {
         if node.get("id").and_then(Value::as_str) == Some(node_id) {
             let download = read_u64(node.get("downloadBandwidthMbps")).unwrap_or(0);
             let upload = read_u64(node.get("uploadBandwidthMbps")).unwrap_or(0);
-            return Some((download, upload));
+            return Some((
+                download,
+                upload,
+                lqos_config::network_node_rate_is_integration_default(node),
+            ));
         }
-        if let Some(children) = node.get("children")
-            && let Some(found) = tree_rates(children, node_id)
-        {
+        if let Some(found) = node.get("children").and_then(|c| tree_rate_node(c, node_id)) {
             return Some(found);
         }
     }
@@ -758,6 +788,15 @@ fn capacity_spec(record: &Value, config: &Config) -> Option<CapacityProposal> {
     })
 }
 
+/// lqos-74t.209: a polled capacity that replaced an integration-filled default
+/// rate. It is a USED decision (see [`decision_is_used`]).
+const DECISION_USED_REPLACED_DEFAULT: &str = "used_replaced_integration_default";
+
+/// True for the decisions that apply the polled capacity.
+fn decision_is_used(decision: &str) -> bool {
+    decision == "used" || decision == DECISION_USED_REPLACED_DEFAULT
+}
+
 /// The supplement's own precedence over a computable proposal. The 3c engine
 /// already ranked phy/per-SM/CRM inside the observation; this stage only
 /// decides whether the polled value may replace the compiled topology.
@@ -765,17 +804,62 @@ fn capacity_decision(
     imported: &ImportedTopologyBundle,
     index: &NodeIndex,
     pins: &SupplementPins,
+    config: &Config,
     node_id: &str,
 ) -> &'static str {
     if !index.nodes.contains_key(node_id) {
         "ignored_unknown_device"
     } else if pins.capacity.contains(node_id) {
         "ignored_pin"
-    } else if node_has_crm_rate(imported, node_id) {
+    } else if node_is_operator_override(imported, node_id) {
+        // An operator override always wins, including over Use poller.
         "ignored_crm_rate"
     } else {
-        "used"
+        match config
+            .ap_polling
+            .device_polling_mode
+            .get(node_id)
+            .copied()
+            .unwrap_or_default()
+        {
+            ApPollingMode::Off => "ignored_polling_off",
+            ApPollingMode::Monitor => "ignored_polling_monitor",
+            ApPollingMode::UsePoller => match node_rate(imported, node_id) {
+                NodeRate::IntegrationDefault => DECISION_USED_REPLACED_DEFAULT,
+                NodeRate::Operator | NodeRate::None => "used",
+            },
+            ApPollingMode::Auto => match node_rate(imported, node_id) {
+                NodeRate::Operator => "ignored_crm_rate",
+                NodeRate::IntegrationDefault => DECISION_USED_REPLACED_DEFAULT,
+                NodeRate::None => "used",
+            },
+        }
     }
+}
+
+/// True when the canonical node carries an explicit operator rate override.
+/// The compatibility-tree fallback cannot distinguish an override from a CRM
+/// rate, so only the canonical source is authoritative here.
+fn node_is_operator_override(imported: &ImportedTopologyBundle, node_id: &str) -> bool {
+    let Some(canonical) = imported.native_canonical.as_ref() else {
+        return false;
+    };
+    let Some(node) = canonical.nodes.iter().find(|node| node.node_id == node_id) else {
+        return false;
+    };
+    let download = node
+        .rate_input
+        .intrinsic_download_mbps
+        .or(node.rate_input.legacy_imported_download_mbps)
+        .unwrap_or(0);
+    let upload = node
+        .rate_input
+        .intrinsic_upload_mbps
+        .or(node.rate_input.legacy_imported_upload_mbps)
+        .unwrap_or(0);
+    (download > 0 || upload > 0)
+        && node.rate_input.source
+            == lqos_config::TopologyCanonicalRateInputSource::OperatorOverride
 }
 
 /// How many circuits the compiled topology currently pins under each node.
@@ -869,7 +953,7 @@ fn write_report(
     let capacity_applied = plan
         .capacity
         .iter()
-        .filter(|entry| entry.decision == "used")
+        .filter(|entry| decision_is_used(&entry.decision))
         .filter_map(|entry| {
             entry.proposed_mbps.map(|proposed_mbps| AppliedCapacity {
                 node_id: entry.node_id.clone(),
@@ -880,7 +964,7 @@ fn write_report(
     let capacity_ignored = plan
         .capacity
         .iter()
-        .filter(|entry| entry.decision != "used")
+        .filter(|entry| !decision_is_used(&entry.decision))
         .cloned()
         .collect();
     let report = ApSupplementReport {

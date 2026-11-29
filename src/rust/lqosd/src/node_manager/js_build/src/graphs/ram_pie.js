@@ -5,21 +5,34 @@ export class RamPie extends DashboardGraph {
     constructor(id) {
         super(id);
         this.option = {
+            legend: {
+                bottom: 2,
+                left: 'center',
+            },
             series: [
                 {
                     type: 'pie',
-                    radius: '50%',
+                    radius: ['48%', '70%'],
+                    center: ['50%', '44%'],
+                    padAngle: 2,
+                    itemStyle: {
+                        borderRadius: 4,
+                    },
+                    label: {
+                        show: false,
+                    },
+                    labelLine: {
+                        show: false,
+                    },
                     data: [
                         { name: t("graph.pie.free"), value: 0 },
                         { name: t("graph.pie.used"), value: 0 }
                     ],
-                    label: {
-                        color: '#aaa'
-                    }
                 }
             ],
             tooltip: {
                 trigger: 'item',
+                formatter: '{b}: {d}%',
             },
         }
         this.option && this.chart.setOption(this.option);

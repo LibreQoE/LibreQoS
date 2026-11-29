@@ -203,10 +203,14 @@ fn main() -> ExitCode {
     }
     // AVAIL 0(e) (install_integrity_preflight_card.md): detect a hand-rolled
     // (non-package-owned) v3 tree — REPORT/health degrade only, never a BLOCK.
-    verdict = verdict.with_install(lqos_preflight::install::assess(
-        &lqos_preflight::install::CommandDpkg,
-        lqos_preflight::install::INTEGRITY_SET,
-    ));
+    // A fresh host has no v3 tree at all: nothing to judge, so no check.
+    let integrity_set = lqos_preflight::install::INTEGRITY_SET;
+    if lqos_preflight::install::v3_tree_present(integrity_set, |p| Path::new(p).exists()) {
+        verdict = verdict.with_install(lqos_preflight::install::assess(
+            &lqos_preflight::install::CommandDpkg,
+            integrity_set,
+        ));
+    }
     // The netplan arm needs the dataplane pair from the host config; without a
     // readable config there is no pair to intersect, so the arm is skipped.
     if let Some(config) = load_host_config() {

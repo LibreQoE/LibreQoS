@@ -126,7 +126,7 @@ function qoqRow(labelText, badge, blocks, colorFn, labelHtml = null) {
     return `
         <div class="exec-heat-row" role="listitem" aria-label="${escapeAttr(heatRowAriaLabel(labelText, badge, latestLabel))}">
             <div class="exec-heat-label text-truncate" title="${labelTitle}">
-                ${typeMonoMarkup(badge)}<div class="fw-semibold text-truncate">${visibleLabel}</div>
+                ${typeMonoMarkup(badge)}<div class="exec-heat-name text-truncate">${visibleLabel}</div>
             </div>
             <div class="exec-heat-cells" role="img" aria-label="${escapeAttr(t("executive.heat.aria.history", {label: labelText}))}">${qoqHeatmapRow(blocks, colorFn)}</div>
             <div class="text-muted small text-end exec-latest">${formattedLatest}</div>

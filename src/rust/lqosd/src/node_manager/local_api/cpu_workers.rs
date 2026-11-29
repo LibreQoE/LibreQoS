@@ -192,6 +192,48 @@ pub(crate) fn utilization_section(workers: &[analytics_ipc::WorkerUtilRow]) -> V
     }
 }
 
+/// `lqosd --print-cpu-workers [--socket PATH]`: one JSON line for the support
+/// bundle's 60 s / 1 s hot-core capture (triage rank 2). Read-only: the
+/// bridge's per-worker utilization rows straight from its analytics socket
+/// (`--socket`, else `LIBREQOS_ANALYTICS_SOCKET`), plus the running daemon's
+/// `GetCpuWorkers` document (ownership, affinity, CPU usage) over the bus.
+/// Either source may be absent; that is reported, never invented.
+pub fn print_cpu_workers(socket: Option<std::path::PathBuf>) -> i32 {
+    let socket = socket.or_else(|| std::env::var_os("LIBREQOS_ANALYTICS_SOCKET").map(Into::into));
+    let utilization = match socket.as_ref().map(|path| analytics_ipc::connect_snapshot(path, 1)) {
+        Some(Ok(snapshot)) => utilization_section(&snapshot.workers),
+        Some(Err(error)) => json!({"available": false, "reason": format!("snapshot: {error:?}"), "rows": []}),
+        None => json!({"available": false, "reason": "no analytics socket", "rows": []}),
+    };
+    let bus = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .ok()
+        .and_then(|runtime| {
+            runtime.block_on(async {
+                let mut client = LibreqosBusClient::new().await.ok()?;
+                let responses = client.request(vec![BusRequest::GetCpuWorkers]).await.ok()?;
+                responses.into_iter().find_map(|response| match response {
+                    BusResponse::CpuWorkers(document) => serde_json::from_str::<Value>(&document).ok(),
+                    _ => None,
+                })
+            })
+        });
+    let unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    println!(
+        "{}",
+        json!({
+            "unix_ms": unix_ms,
+            "utilization": utilization,
+            "cpu_workers": bus.unwrap_or_else(|| json!({"available": false, "reason": "bus unavailable"})),
+        })
+    );
+    0
+}
+
 /// `GET /local-api/cpu-workers` — the same-origin browser surface for the CPU &
 /// Workers page. It reuses the daemon's `GetCpuWorkers` bus request and
 /// assembles the SAME shape as the public `/cpu_workers` endpoint; the session
@@ -441,6 +483,7 @@ mod utilization_section_tests {
             backlog_mean: 12,
             cycles_per_busy_lap: 1_000,
             phase_cycles: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+            ..Default::default()
         };
         let section = utilization_section(&[row]);
         assert_eq!(section["available"], true);

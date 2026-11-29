@@ -596,6 +596,18 @@ fn build_session_cookie_with_secure(token: String, secure: bool) -> Cookie<'stat
     cookie
 }
 
+fn build_logout_cookie_with_secure(secure: bool) -> Cookie<'static> {
+    let mut cookie = build_session_cookie_with_secure(String::new(), secure);
+    cookie.make_removal();
+    cookie
+}
+
+/// Clears the HttpOnly `User-Token` session cookie so browser logout ends the session.
+pub async fn logout(jar: CookieJar) -> impl IntoResponse {
+    let cookie = build_logout_cookie_with_secure(session_cookie_secure());
+    (jar.add(cookie), StatusCode::NO_CONTENT)
+}
+
 fn session_cookie_secure() -> bool {
     load_config()
         .ok()
@@ -807,6 +819,7 @@ fn runtime_onboarding_exempt_path(path: &str) -> bool {
         path,
         "/setup_runtime.html"
             | "/config_integration.html"
+            | "/config_integrations.html"
             | "/config_splynx.html"
             | "/config_netzur.html"
             | "/config_visp.html"
@@ -1480,6 +1493,17 @@ mod tests {
         assert!(rendered.contains("HttpOnly"));
         assert!(rendered.contains("SameSite=Lax"));
         assert!(!rendered.contains("Secure"));
+    }
+
+    #[test]
+    fn logout_cookie_clears_http_only_session_cookie() {
+        let cookie = build_logout_cookie_with_secure(false);
+        let rendered = cookie.to_string();
+
+        assert!(rendered.starts_with("User-Token=;"));
+        assert!(rendered.contains("HttpOnly"));
+        assert!(rendered.contains("Path=/"));
+        assert!(rendered.contains("Max-Age=0"));
     }
 
     #[test]

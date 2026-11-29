@@ -17,16 +17,17 @@ impl SupportInfo for LqosConfig {
     }
 
     fn get_filename(&self) -> Option<String> {
-        Some("/etc/lqos.conf".to_string())
+        Some(lqos_config::config_path())
     }
 
     fn gather(&mut self) -> anyhow::Result<()> {
-        let path = Path::new("/etc/lqos.conf");
+        let config_path = lqos_config::config_path();
+        let path = Path::new(&config_path);
         if !path.exists() {
-            anyhow::bail!("/etc/lqos.conf could not be opened");
+            anyhow::bail!("{config_path} could not be opened");
         }
         self.output = std::fs::read_to_string(path)?;
-        success("Gathered /etc/lqos.conf");
+        success(&format!("Gathered {config_path}"));
         Ok(())
     }
 }

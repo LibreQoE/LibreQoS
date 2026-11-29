@@ -316,10 +316,15 @@ pub struct Config {
     /// T1 named legacy escape (t1_tree_repoint_derivation T1b): when true,
     /// the dashboard tree store is populated from the legacy `network.json`
     /// instead of the v3 compiler artifact
-    /// (`state/topology/dataplane_transaction.json`). Default (unset/false):
+    /// (`state/shaping/dataplane_transaction.json`). Default (unset/false):
     /// the artifact is the only tree source — no implicit legacy fallback.
     #[serde(default)]
     pub legacy_network_json_tree: bool,
+
+    /// lqos-74t.207.2: operator names for the dataplane ports, keyed by PCI
+    /// address (`"0000:03:00.0" = "Uplink"`). See `port_aliases.rs`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub port_aliases: std::collections::BTreeMap<String, String>,
 }
 
 impl Config {
@@ -622,6 +627,7 @@ impl Default for Config {
             enable_site_heatmaps: true,
             enable_asn_heatmaps: true,
             legacy_network_json_tree: false,
+            port_aliases: std::collections::BTreeMap::new(),
         }
     }
 }

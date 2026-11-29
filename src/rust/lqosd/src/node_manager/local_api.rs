@@ -1,11 +1,14 @@
 pub(crate) mod ap_polling;
 pub(crate) mod api_key_auth;
+pub(crate) mod autobalance_moves;
 pub(crate) mod circuit;
+pub(crate) mod capacities;
 pub(crate) mod circuit_activity;
 pub(crate) mod circuit_count;
 pub(crate) mod circuit_live;
 pub(crate) mod circuit_override;
 pub(crate) mod config;
+pub(crate) mod libreqos_network_editor;
 pub(crate) mod cpu_workers;
 pub(crate) mod dashboard_themes;
 pub(crate) mod device_counts;
@@ -52,7 +55,12 @@ pub fn local_api(shaper_query: tokio::sync::mpsc::Sender<ShaperQueryCommand>) ->
             get(throughput_attribution_debug::throughput_attribution_debug),
         )
         .route("/cpu-workers", get(cpu_workers::get_cpu_workers))
+        .route(
+            "/autobalance-moves",
+            get(autobalance_moves::get_autobalance_moves),
+        )
         .route("/ap-polling", get(ap_polling::get_ap_polling))
+        .route("/capacities", get(capacities::get_capacities))
         .route("/network-mode/status", get(network_mode::status))
         .route("/network-mode/inspect", post(network_mode::inspect))
         .route("/network-mode/apply", post(network_mode::apply))
@@ -64,6 +72,10 @@ pub fn local_api(shaper_query: tokio::sync::mpsc::Sender<ShaperQueryCommand>) ->
             post(network_mode::retry_shaping),
         )
         .route("/config/cobrand", post(config::upload_cobrand))
+        .route(
+            "/libreqos-network",
+            get(libreqos_network_editor::get_editor).post(libreqos_network_editor::save_editor),
+        )
         .route("/ssl/status", get(ssl::status))
         .route("/ssl/setup", post(ssl::setup))
         .route("/ssl/disable", post(ssl::disable))

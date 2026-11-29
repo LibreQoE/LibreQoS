@@ -185,7 +185,7 @@ function tableMarkup(columns, rows, emptyMessage) {
     const tbody = rows.map((row) => `<tr>${columns.map((column) => `<td>${column.render(row)}</td>`).join("")}</tr>`).join("");
     return `
         <div class="table-responsive lqos-table-wrap">
-            <table class="lqos-table lqos-table-compact align-middle mb-0">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
                 ${thead}
                 <tbody>${tbody}</tbody>
             </table>

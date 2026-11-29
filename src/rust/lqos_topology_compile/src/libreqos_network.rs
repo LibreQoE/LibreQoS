@@ -16,7 +16,7 @@ use lqos_config::{
     CircuitAnchor, CircuitAnchorsFile, Config, ConfigShapedDevices, ShapedDevice,
     TopologyCanonicalIngressKind, TopologyCanonicalNode, TopologyCanonicalRateInput,
     TopologyCanonicalStateFile, TopologyCircuitMatchIdentity, TopologyCircuitMatchIndex,
-    TunnelIdentity,
+    TunnelIdentity, TunnelPrefixScope,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -106,6 +106,11 @@ pub enum NetworkMatchMode {
     /// `(VNI, VLAN)` pairs (today's `MapTunnel`).
     #[serde(rename = "vxlan+vlan")]
     VxlanVlan,
+    /// lqos-74t.207.3: a VNI plus subscriber prefixes per circuit; several
+    /// circuits may share a VNI, told apart by the first L3 header after the
+    /// VXLAN decap. Prefixes are VNI-scoped (MDUs may reuse a /24).
+    #[serde(rename = "vxlan+ip")]
+    VxlanIp,
     /// A service VLAN id per circuit (the first non-steering tag).
     #[serde(rename = "vlan")]
     Vlan,
@@ -458,6 +463,83 @@ pub fn validate_libreqos_network(file: &LibreQosNetworkFile) -> Result<(), Libre
             }
         }
     }
+    if mode == NetworkMatchMode::VxlanIp {
+        validate_vxlan_ip_prefixes(file)?;
+    }
+    Ok(())
+}
+
+/// Upper bound on VNI-scoped prefixes across the whole `vxlan+ip` file.
+pub const VXLAN_IP_MAX_PREFIXES: usize = 65_536;
+
+/// One parsed VNI-scoped prefix: address family, the network as a u128
+/// range `[start, end]`, and where it came from.
+struct ScopedPrefix {
+    vni: u32,
+    v6: bool,
+    start: u128,
+    end: u128,
+    len: u32,
+    circuit: usize,
+    text: String,
+}
+
+/// Parses a `vxlan+ip` prefix (bare address = host route) into its masked range.
+fn scoped_range(value: &str) -> Option<(bool, u128, u128, u32)> {
+    if let Some((address, len)) = parse_ipv4_cidr(value) {
+        let bits = u32::from(address) as u128;
+        let host = if len == 0 { u32::MAX as u128 } else { ((1u128 << (32 - len)) - 1) & 0xffff_ffff };
+        let start = bits & !host & 0xffff_ffff;
+        return Some((false, start, start | host, len));
+    }
+    let (address, len) = parse_ipv6_cidr(value)?;
+    let bits = u128::from(address);
+    let host = if len == 0 { u128::MAX } else if len == 128 { 0 } else { (1u128 << (128 - len)) - 1 };
+    let start = bits & !host;
+    Some((true, start, start | host, len))
+}
+
+/// Whole-file `vxlan+ip` rules: the prefix cap, and no two prefixes in one VNI
+/// overlapping (CIDR blocks are nested or disjoint, so a sorted sweep with a
+/// containment stack finds every overlap in O(n log n)). Reuse ACROSS VNIs is
+/// the point of the mode and is allowed.
+fn validate_vxlan_ip_prefixes(file: &LibreQosNetworkFile) -> Result<(), LibreQosNetworkError> {
+    let mut all: Vec<ScopedPrefix> = Vec::new();
+    for (index, circuit) in file.circuits.iter().enumerate() {
+        let Some(vni) = circuit.r#match.vni else { continue };
+        for text in &circuit.r#match.prefixes {
+            let Some((v6, start, end, len)) = scoped_range(text) else { continue };
+            all.push(ScopedPrefix { vni, v6, start, end, len, circuit: index, text: text.clone() });
+        }
+    }
+    if all.len() > VXLAN_IP_MAX_PREFIXES {
+        return Err(err(
+            "circuits",
+            format!("{} vxlan+ip prefixes exceed the {VXLAN_IP_MAX_PREFIXES} bound", all.len()),
+        ));
+    }
+    all.sort_by(|a, b| (a.vni, a.v6, a.start, a.len).cmp(&(b.vni, b.v6, b.start, b.len)));
+    let mut open: Vec<&ScopedPrefix> = Vec::new();
+    for prefix in &all {
+        while let Some(top) = open.last() {
+            if top.vni != prefix.vni || top.v6 != prefix.v6 || top.end < prefix.start {
+                open.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(outer) = open.last() {
+            let other = &file.circuits[outer.circuit].id;
+            return Err(err(
+                format!("circuits[{}].match.prefixes", prefix.circuit),
+                format!(
+                    "prefix '{}' overlaps '{}' (circuit '{other}') in vni {}",
+                    prefix.text, outer.text, prefix.vni
+                ),
+            ));
+        }
+        open.push(prefix);
+    }
     Ok(())
 }
 
@@ -500,6 +582,46 @@ fn validate_binding(
             }
             if binding.label.is_some() || !binding.prefixes.is_empty() {
                 return Err(err(path, "vxlan+vlan mode carries only 'vni'+'vlan'"));
+            }
+        }
+        NetworkMatchMode::VxlanIp => {
+            let Some(vni) = binding.vni else {
+                return Err(err(path, "vxlan+ip mode requires 'vni'"));
+            };
+            if vni == 0 || vni > VXLAN_VNI_MAX {
+                return Err(err(path, format!("vni {vni} is outside 1..={VXLAN_VNI_MAX}")));
+            }
+            if binding.prefixes.is_empty() {
+                return Err(err(path, "vxlan+ip mode requires a non-empty 'prefixes' list"));
+            }
+            if binding.vlan.is_some() || binding.label.is_some() {
+                return Err(err(path, "vxlan+ip mode carries only 'vni'+'prefixes'"));
+            }
+            for prefix in &binding.prefixes {
+                let Some((_, _, _, len)) = scoped_range(prefix) else {
+                    return Err(err(
+                        format!("{path}.prefixes"),
+                        format!("'{prefix}' is not an IPv4/IPv6 address or CIDR"),
+                    ));
+                };
+                if len == 0 {
+                    return Err(err(
+                        format!("{path}.prefixes"),
+                        format!("'{prefix}' is a /0; a catch-all is not a subscriber prefix"),
+                    ));
+                }
+            }
+            // The prefixes are VNI-scoped; device IPs would compile to GLOBAL
+            // maps (where reused /24s collide), so devices carry none here.
+            if circuit
+                .devices
+                .iter()
+                .any(|device| !device.ipv4.is_empty() || !device.ipv6.is_empty())
+            {
+                return Err(err(
+                    format!("circuits[{index}].devices"),
+                    "vxlan+ip mode: list the subscriber's addresses in match.prefixes, not device ipv4/ipv6",
+                ));
             }
         }
         NetworkMatchMode::Vlan => {
@@ -555,6 +677,12 @@ impl LibreQosNetworkFile {
                     TopologyCircuitMatchIdentity::Tunnel(TunnelIdentity {
                         vni,
                         vlan: binding.vlan.unwrap_or(u16::MAX),
+                    })
+                }),
+                NetworkMatchMode::VxlanIp => binding.vni.map(|vni| {
+                    TopologyCircuitMatchIdentity::TunnelPrefixes(TunnelPrefixScope {
+                        vni,
+                        prefixes: binding.prefixes.clone(),
                     })
                 }),
                 NetworkMatchMode::Vlan => binding.vlan.map(TopologyCircuitMatchIdentity::Vlan),
@@ -1143,5 +1271,141 @@ mod tests {
                 vlan: 64
             }))
         );
+    }
+}
+
+/// lqos-74t.207.3: the `vxlan+ip` mode (VNI + subscriber prefixes).
+#[cfg(test)]
+mod vxlan_ip_tests {
+    use super::*;
+
+    fn world(circuits: &str) -> String {
+        format!(
+            r#"{{
+            "schema_version": 2,
+            "match": {{ "mode": "vxlan+ip" }},
+            "topology": [ {{ "id": "mdu-a", "type": "site", "name": "MDU A" }} ],
+            "circuits": [ {circuits} ]
+        }}"#
+        )
+    }
+
+    fn circuit(id: &str, vni: u32, prefixes: &str) -> String {
+        format!(
+            r#"{{ "id": "{id}", "parent": "mdu-a",
+                 "plan": {{ "commit_down_mbps": 10.0, "commit_up_mbps": 5.0, "ceil_down_mbps": 100.0, "ceil_up_mbps": 50.0 }},
+                 "match": {{ "vni": {vni}, "prefixes": [{prefixes}] }} }}"#
+        )
+    }
+
+    fn reason(raw: &str) -> String {
+        match parse_libreqos_network(raw) {
+            Err(LibreQosNetworkError::Validation { reason, .. }) => reason,
+            other => panic!("expected a validation error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn several_subscribers_share_a_vni_and_the_identity_carries_their_prefixes() {
+        let raw = world(&format!(
+            "{}, {}",
+            circuit("unit-1000", 14400, r#""10.1.1.0/24", "2001:db8:100::/56""#),
+            circuit("unit-1001", 14400, r#""10.1.2.0/24""#)
+        ));
+        let file = parse_libreqos_network(&raw).expect("valid vxlan+ip world");
+        let index = file.circuit_match_index();
+        assert_eq!(
+            index.get("unit-1000"),
+            Some(&TopologyCircuitMatchIdentity::TunnelPrefixes(TunnelPrefixScope {
+                vni: 14400,
+                prefixes: vec!["10.1.1.0/24".into(), "2001:db8:100::/56".into()],
+            }))
+        );
+        assert!(index.contains_key("unit-1001"));
+    }
+
+    /// Found on .12 with beta20.32: a full-mode compile rebuilt canonical
+    /// state from the (always empty) compatibility tree, so the site lost its
+    /// rate, exported at the 1-Mbps floor, and every circuit clamped to it.
+    #[test]
+    fn a_full_mode_compile_keeps_the_site_rate() {
+        let raw = world(&circuit("unit-1000", 14400, r#""10.1.1.0/24""#)).replace(
+            r#"{ "id": "mdu-a", "type": "site", "name": "MDU A" }"#,
+            r#"{ "id": "mdu-a", "type": "site", "name": "MDU A",
+                 "rate": { "commit_down_mbps": 100.0, "commit_up_mbps": 100.0, "ceil_down_mbps": 1000.0, "ceil_up_mbps": 900.0 } }"#,
+        );
+        let bundle = parse_libreqos_network(&raw)
+            .expect("valid world")
+            .into_imported_bundle("libreqos_network")
+            .expect("bundle");
+        let compiled = crate::compile_topology(bundle, crate::TopologyCompileMode::Full)
+            .expect("full compile");
+        let site = compiled
+            .canonical
+            .nodes
+            .iter()
+            .find(|node| node.node_id == "mdu-a")
+            .expect("site in canonical");
+        assert_eq!(site.rate_input.intrinsic_download_mbps, Some(1000));
+        assert_eq!(site.rate_input.intrinsic_upload_mbps, Some(900));
+        fn find<'a>(value: &'a serde_json::Value, id: &str) -> Option<&'a serde_json::Value> {
+            let map = value.as_object()?;
+            for node in map.values() {
+                if node.get("id").and_then(serde_json::Value::as_str) == Some(id) {
+                    return Some(node);
+                }
+                if let Some(found) = node.get("children").and_then(|c| find(c, id)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let exported = find(&compiled.compatibility_network_json, "mdu-a")
+            .expect("site exported to the compatibility tree");
+        assert_eq!(exported["downloadBandwidthMbps"].as_u64(), Some(1000));
+        assert_eq!(exported["uploadBandwidthMbps"].as_u64(), Some(900));
+    }
+
+    #[test]
+    fn the_same_prefix_in_two_vnis_is_allowed() {
+        let raw = world(&format!(
+            "{}, {}",
+            circuit("a", 100, r#""10.1.1.0/24""#),
+            circuit("b", 200, r#""10.1.1.0/24""#)
+        ));
+        assert!(parse_libreqos_network(&raw).is_ok());
+    }
+
+    #[test]
+    fn overlapping_prefixes_inside_one_vni_are_rejected() {
+        let raw = world(&format!(
+            "{}, {}",
+            circuit("a", 100, r#""10.1.0.0/16""#),
+            circuit("b", 100, r#""10.1.2.5""#)
+        ));
+        assert!(reason(&raw).contains("overlaps"), "{}", reason(&raw));
+        let same = world(&format!(
+            "{}, {}",
+            circuit("a", 100, r#""2001:db8::/48""#),
+            circuit("b", 100, r#""2001:db8:0:1::/64""#)
+        ));
+        assert!(reason(&same).contains("overlaps"));
+    }
+
+    #[test]
+    fn catch_alls_vlans_bad_prefixes_and_device_ips_are_rejected() {
+        assert!(reason(&world(&circuit("a", 100, r#""0.0.0.0/0""#))).contains("/0"));
+        assert!(reason(&world(&circuit("a", 100, r#""::/0""#))).contains("/0"));
+        assert!(reason(&world(&circuit("a", 100, r#""10.1.1.300/24""#))).contains("not an IPv4/IPv6"));
+        assert!(reason(&world(&circuit("a", 100, ""))).contains("non-empty"));
+        assert!(reason(&world(&circuit("a", 0, r#""10.1.1.0/24""#))).contains("outside"));
+        let with_vlan = world(&circuit("a", 100, r#""10.1.1.0/24""#))
+            .replace(r#""vni": 100,"#, r#""vni": 100, "vlan": 64,"#);
+        assert!(reason(&with_vlan).contains("only 'vni'+'prefixes'"));
+        let with_device_ip = world(&circuit("a", 100, r#""10.1.1.0/24""#)).replace(
+            r#""match": { "vni""#,
+            r#""devices": [ { "id": "d1", "ipv4": ["10.1.1.5"] } ], "match": { "vni""#,
+        );
+        assert!(reason(&with_device_ip).contains("match.prefixes"));
     }
 }

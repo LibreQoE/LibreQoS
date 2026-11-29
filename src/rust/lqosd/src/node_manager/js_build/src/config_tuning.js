@@ -118,39 +118,43 @@ function renderDpdkStatus(rows) {
         return;
     }
 
-    const list = document.createElement("div");
-    list.className = "d-flex flex-column gap-2";
+    const wrap = document.createElement("div");
+    wrap.className = "table-responsive lqos-table-wrap";
+    const table = document.createElement("table");
+    table.className = "lqos-table lqos-table-dense lqos-table-auto align-middle mb-0";
+    const tbody = document.createElement("tbody");
     rows.forEach((row) => {
-        const item = document.createElement("div");
-        item.className = "border rounded p-2";
+        const tr = document.createElement("tr");
 
-        const head = document.createElement("div");
-        head.className = "d-flex justify-content-between align-items-start gap-2";
+        const tdLabel = document.createElement("td");
         const label = document.createElement("div");
         label.className = "fw-semibold";
         label.textContent = row.label;
         const badge = document.createElement("span");
-        badge.className = `badge rounded-pill ${kindBadgeClass(row.kind)}`;
+        badge.className = `badge rounded-pill mt-1 ${kindBadgeClass(row.kind)}`;
         badge.textContent = row.kind;
-        head.append(label, badge);
+        tdLabel.append(label, badge);
 
+        const tdValue = document.createElement("td");
         const value = document.createElement("div");
         value.textContent = row.value ?? t("config.tuning.dpdk.value_unavailable");
-
         const source = document.createElement("div");
-        source.className = "text-secondary";
+        source.className = "text-secondary small";
         source.textContent = row.source;
-
-        item.append(head, value, source);
+        tdValue.append(value, source);
         if (row.note) {
             const note = document.createElement("div");
-            note.className = "text-secondary fst-italic";
+            note.className = "text-secondary small fst-italic";
             note.textContent = row.note;
-            item.appendChild(note);
+            tdValue.appendChild(note);
         }
-        list.appendChild(item);
+
+        tr.append(tdLabel, tdValue);
+        tbody.appendChild(tr);
     });
-    target.appendChild(list);
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    target.appendChild(wrap);
 }
 
 function loadDpdkStatus() {

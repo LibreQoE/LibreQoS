@@ -312,7 +312,8 @@ impl TunnelCircuitsFile {
             .collect()
     }
 
-    /// Derives the device-less shaping circuits (commit == ceil; symmetrical v1).
+    /// Derives the device-less shaping circuits (commit == ceil in each
+    /// direction; down and up rates are independent).
     pub fn to_shaping_circuits(&self) -> Vec<TopologyShapingCircuitInput> {
         let labels = self.site_display_labels();
         let mut circuits: Vec<TopologyShapingCircuitInput> = self
@@ -353,6 +354,7 @@ impl TunnelCircuitsFile {
                     }),
                     vlan_identity: None,
                     mpls_identity: None,
+                    tunnel_prefixes: None,
                     devices: Vec::new(),
                 }
             })

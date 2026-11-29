@@ -799,3 +799,149 @@ fn stale_legacy_anchor_is_still_cleaned_with_the_supplement_present() {
     compile(&config);
     assert!(!anchors.exists());
 }
+
+// ── lqos-74t.209: integration-default rates do not block polled capacity ──
+
+/// A site with `count` APs. `rate` is each AP's rate; `defaulted` marks it the
+/// way the Python graph does when the integration filled the value in.
+fn ap_world(count: usize, rate: u64, defaulted: bool) -> Value {
+    let mut children = serde_json::Map::new();
+    for index in 0..count {
+        let mut node = json!({
+            "id": format!("ap{index}"),
+            "name": format!("AP {index}"),
+            "type": "AP",
+            "downloadBandwidthMbps": rate,
+            "uploadBandwidthMbps": rate,
+            "children": {}
+        });
+        if defaulted {
+            node["rateSource"] = json!("integration_default");
+        }
+        children.insert(format!("AP {index}"), node);
+    }
+    json!({
+        "Site One": {
+            "id": "s1", "name": "Site One", "type": "Site",
+            "downloadBandwidthMbps": 10000, "uploadBandwidthMbps": 10000,
+            "rateSource": "integration_default",
+            "children": Value::Object(children)
+        }
+    })
+}
+
+fn bundle_for(network: Value, with_canonical: bool) -> ImportedTopologyBundle {
+    let mut bundle = fixture_bundle();
+    bundle.native_canonical =
+        with_canonical.then(|| TopologyCanonicalStateFile::from_legacy_network_json(&network));
+    bundle.compatibility_network_json = network;
+    bundle
+}
+
+fn capacity_for_all(count: usize) -> ApObservations {
+    let mut devices = serde_json::Map::new();
+    for index in 0..count {
+        devices.insert(
+            format!("ap{index}"),
+            json!({"sequence": 0, "observed_at": 1, "stations": [],
+                   "capacity": {"phy_mbps": 100.0, "factor": 0.7}}),
+        );
+    }
+    observations(Value::Object(devices))
+}
+
+fn no_pins() -> SupplementPins {
+    SupplementPins {
+        placement: HashMap::new(),
+        capacity: BTreeSet::new(),
+    }
+}
+
+/// The Muhammed case: every AP carries the integration's 10000/10000
+/// fallback. Every polled capacity applies (76/76), reported as replacing the
+/// default.
+#[test]
+fn defaulted_ap_rates_take_the_polled_capacity() {
+    let config = temp_config("defaulted-76", true);
+    let plan = plan_supplement(
+        &bundle_for(ap_world(76, 10_000, true), true),
+        &capacity_for_all(76),
+        &no_pins(),
+        &config,
+    );
+    assert_eq!(plan.capacity.len(), 76);
+    assert_eq!(plan.capacity_used, 76, "every defaulted AP takes its polled capacity");
+    assert_eq!(plan.capacity_ignored, 0);
+    assert!(plan
+        .capacity
+        .iter()
+        .all(|entry| entry.decision == "used_replaced_integration_default"
+            && entry.proposed_mbps == Some(70.0)));
+}
+
+/// A genuine operator 10G AP (no default marker) is still an operator rate —
+/// there is no special case on the literal 10000.
+#[test]
+fn an_operator_set_10g_ap_still_ignores_the_polled_capacity() {
+    let config = temp_config("operator-10g", true);
+    let plan = plan_supplement(
+        &bundle_for(ap_world(1, 10_000, false), true),
+        &capacity_for_all(1),
+        &no_pins(),
+        &config,
+    );
+    assert_eq!(plan.capacity[0].decision, "ignored_crm_rate");
+    assert_eq!(plan.capacity_used, 0);
+}
+
+/// An AP with no rate behaves as before: the polled capacity is used.
+#[test]
+fn a_no_rate_ap_uses_the_polled_capacity_as_before() {
+    let config = temp_config("no-rate", true);
+    let plan = plan_supplement(
+        &bundle_for(ap_world(1, 0, false), true),
+        &capacity_for_all(1),
+        &no_pins(),
+        &config,
+    );
+    assert_eq!(plan.capacity[0].decision, "used");
+    assert_eq!(plan.capacity_used, 1);
+}
+
+/// An add-site-speed override always beats polling, even if a stale default
+/// flag survived on the canonical node (driver Q5).
+#[test]
+fn an_operator_override_beats_polling_despite_a_stale_default_flag() {
+    let config = temp_config("override-wins", true);
+    let mut bundle = bundle_for(ap_world(1, 10_000, true), true);
+    let canonical = bundle.native_canonical.as_mut().expect("canonical");
+    let node = canonical
+        .nodes
+        .iter_mut()
+        .find(|node| node.node_id == "ap0")
+        .expect("ap0");
+    assert!(node.rate_input.integration_default, "the import carries the marker");
+    node.rate_input.source = lqos_config::TopologyCanonicalRateInputSource::OperatorOverride;
+    let plan = plan_supplement(&bundle, &capacity_for_all(1), &no_pins(), &config);
+    assert_eq!(plan.capacity[0].decision, "ignored_crm_rate");
+}
+
+/// Without a canonical node, the compatibility tree's marker is honoured too.
+#[test]
+fn the_tree_fallback_honours_the_default_marker() {
+    let config = temp_config("tree-fallback", true);
+    let defaulted = plan_supplement(
+        &bundle_for(ap_world(1, 10_000, true), false),
+        &capacity_for_all(1),
+        &no_pins(),
+        &config,
+    );
+    assert_eq!(defaulted.capacity[0].decision, "used_replaced_integration_default");
+    let operator = plan_supplement(
+        &bundle_for(ap_world(1, 10_000, false), false),
+        &capacity_for_all(1),
+        &no_pins(),
+        &config,
+    );
+    assert_eq!(operator.capacity[0].decision, "ignored_crm_rate");
+}

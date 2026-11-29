@@ -6,6 +6,7 @@
 mod ap_polling;
 mod ap_polling_state;
 mod ap_poller_engine;
+mod capacity_projection;
 mod blackboard;
 pub mod bridge_analytics;
 pub mod bridge_broker;
@@ -39,7 +40,6 @@ mod test_support;
 mod k3_retirement_gate;
 mod throughput_tracker;
 mod tool_status;
-mod tunnel_circuits_ingest;
 mod tuning;
 mod urgent;
 mod validation;
@@ -203,6 +203,15 @@ fn main() -> Result<()> {
 
     // PLACEMENT_STALE instrument: one read-only fetch of the bridge's applied
     // report, with the placement-identity verdict against the desired world.
+    if std::env::args().any(|arg| arg == "--print-cpu-workers") {
+        let args: Vec<String> = std::env::args().collect();
+        let socket = args
+            .iter()
+            .position(|arg| arg == "--socket")
+            .and_then(|index| args.get(index + 1))
+            .map(std::path::PathBuf::from);
+        std::process::exit(node_manager::local_api::cpu_workers::print_cpu_workers(socket));
+    }
     if std::env::args().any(|arg| arg == "--print-applied-report") {
         let args: Vec<String> = std::env::args().collect();
         let value = |flag: &str| {
@@ -240,7 +249,17 @@ fn main() -> Result<()> {
     info!("LibreQoS Daemon Starting");
 
     // Load config
-    let config = lqos_config::load_config()?;
+    let config = lqos_config::load_config().inspect_err(|_| {
+        // Fail closed, but say how to recover (card 5c, ruling A): a missing
+        // config ends in a visible `failed` unit, not a silent restart loop.
+        let path = lqos_config::config_path();
+        if !std::path::Path::new(&path).exists() {
+            error!(
+                "lqosd cannot start: no configuration at {}. Run `sudo lqos_setup tui` to create it.",
+                path
+            );
+        }
+    })?;
     // Phase D: the explicit repair entry — lqosd startup is the PRIMARY owner.
     // It runs BEFORE the runtime's first load; a failure is a LOUD boot failure
     // (fail-closed), never a degraded silent start.
@@ -336,7 +355,6 @@ fn main() -> Result<()> {
     // cold-pass ingest. Spawn them on the common startup path instead: kernel
     // boxes are unchanged and bridge boxes gain both.
     shaped_devices_tracker::topology_runtime_status_watcher()?;
-    tunnel_circuits_ingest::start_tunnel_circuits_watcher()?;
     libreqos_network_ingest::start_libreqos_network_watcher()?;
     // K2 slice 1: the ASN GeoTable is mode-neutral data (the TopFlows ASN
     // join needs it on bridge boxes too); only the kernel flowbee feed stays

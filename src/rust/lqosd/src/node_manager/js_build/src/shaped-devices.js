@@ -9,9 +9,11 @@ import {
 import {colorByQoqScore} from "./helpers/color_scales";
 import {toNumber} from "./lq_js_common/helpers/scaling";
 import {t, tAttr, tn} from "./i18n/index.js";
+import {pageWindow} from "./ui/pagination.mjs";
+import {formatOrDash, rowKey} from "./ui/format.mjs";
 
 let shapedDevices = [];
-let devicesPerPage = 24;
+let devicesPerPage = 50;
 let page = 0;
 let searchTerm = "";
 // translatable: false — "Static", "Dynamic" are the view-kind tokens stored and compared here, never shown
@@ -23,8 +25,9 @@ let totalRows = 0;
 let totalCircuits = 0;
 let circuitMetricsWatchSignature = null;
 const wsClient = get_ws_client();
-const DYNAMIC_VIEW_MODE_STORAGE_KEY = "lqosShapedDevicesDynamicViewMode";
-let dynamicViewMode = loadDynamicViewMode();
+let drawer = null;
+let drawerCircuitId = null;
+let drawerReturnFocus = null;
 
 function dynamicEmptyReason() {
     return t("shaped_devices.dynamic_empty");
@@ -37,7 +40,7 @@ function qooTooltipHtml() {
         t("shaped_devices.qoo.model") + "</p>";
 }
 
-// translatable: false — "Error" is the pubsub client's websocket event name, not UI text
+// translatable: false — "Enter" "Escape" "Error" — keyboard keys and the pubsub client's websocket event name, not UI labels
 function sendWsRequest(responseEvent, request) {
     return new Promise((resolve, reject) => {
         let done = false;
@@ -83,38 +86,6 @@ function formatPlanValue(value) {
     let formatted = parseFloat(asNumber).toFixed(3);
     formatted = formatted.replace(/\.?0+$/, "");
     return formatted;
-}
-
-function normalizeDynamicViewMode(mode) {
-    return mode === "list" ? "list" : "cards";
-}
-
-function loadDynamicViewMode() {
-    try {
-        if (window.localStorage) {
-            return normalizeDynamicViewMode(window.localStorage.getItem(DYNAMIC_VIEW_MODE_STORAGE_KEY));
-        }
-    } catch (_error) {
-        // Ignore storage failures and fall back to the default cards view.
-    }
-    return "cards";
-}
-
-function persistDynamicViewMode(mode) {
-    try {
-        if (window.localStorage) {
-            window.localStorage.setItem(
-                DYNAMIC_VIEW_MODE_STORAGE_KEY,
-                normalizeDynamicViewMode(mode),
-            );
-        }
-    } catch (_error) {
-        // Ignore storage failures and keep the current in-memory preference.
-    }
-}
-
-function isDynamicListView() {
-    return shapedDevicesKind === "Dynamic" && dynamicViewMode === "list";
 }
 
 function countCircuits() {
@@ -163,22 +134,14 @@ function setShapedDevicesKind(kind) {
         searchBox.value = "";
     }
     circuitMetricsWatchSignature = null;
+    closeDrawer();
     updateKindTabs();
     requestShapedDevicesPage();
 }
 
-function setDynamicViewMode(mode) {
-    const normalized = normalizeDynamicViewMode(mode);
-    if (dynamicViewMode === normalized) {
-        return;
-    }
-    dynamicViewMode = normalized;
-    persistDynamicViewMode(dynamicViewMode);
-    renderDevices();
-}
-
 function filterDevices() {
     page = 0;
+    closeDrawer();
     requestShapedDevicesPage();
 }
 
@@ -192,7 +155,7 @@ function formatQooScore(score0to100, fallback = "-") {
     }
     const clamped = Math.min(100, Math.max(0, Math.round(numeric)));
     const color = colorByQoqScore(clamped);
-    return "<span class='muted' style='color: " + color + "'>■</span>" + clamped;
+    return "<span class='lqos-metric-inline'><span class='lqos-dot' style='background-color: " + color + "'></span><span class='lqos-num'>" + clamped + "</span></span>";
 }
 
 function formatRttFromNanosOpt(nanosOpt, fallback = "-") {
@@ -242,6 +205,23 @@ function formatIpTuple(tuple, defaultPrefix) {
     return `${addr}/${prefix}`;
 }
 
+function deviceIpStrings(device) {
+    const ips = [];
+    if (Array.isArray(device.ipv4)) {
+        device.ipv4.forEach((ip) => {
+            const formatted = formatIpTuple(ip, 32);
+            if (formatted) ips.push(formatted);
+        });
+    }
+    if (Array.isArray(device.ipv6)) {
+        device.ipv6.forEach((ip) => {
+            const formatted = formatIpTuple(ip, 128);
+            if (formatted) ips.push(formatted);
+        });
+    }
+    return ips;
+}
+
 function registerMetricEl(circuitId, metricName, el) {
     if (!circuitId || circuitId === "") return;
     let metrics = metricElsByCircuitId.get(circuitId);
@@ -284,12 +264,12 @@ function applyCircuitUpdate(device) {
     updateMetricHtml(
         circuitId,
         "tpDown",
-        formatThroughput(toNumber(device.bytes_per_second.down, 0) * 8, toNumber(plan.down, 0)) + staleSuffix,
+        formatThroughput(toNumber(device.bytes_per_second?.down, 0) * 8, toNumber(plan.down, 0)) + staleSuffix,
     );
     updateMetricHtml(
         circuitId,
         "tpUp",
-        formatThroughput(toNumber(device.bytes_per_second.up, 0) * 8, toNumber(plan.up, 0)) + staleSuffix,
+        formatThroughput(toNumber(device.bytes_per_second?.up, 0) * 8, toNumber(plan.up, 0)) + staleSuffix,
     );
     updateMetricHtml(
         circuitId,
@@ -310,525 +290,336 @@ function applyCircuitUpdate(device) {
     updateMetricHtml(circuitId, "reXmitUp", formatRetransmit(fractionUp));
 }
 
-function buildIpListEl(device) {
-    const wrapper = document.createElement("div");
-    wrapper.classList.add("small", "text-body-secondary", "redactable");
-    const addLine = (text) => {
-        const div = document.createElement("div");
-        div.innerText = text;
-        wrapper.appendChild(div);
-    };
-    if (Array.isArray(device.ipv4)) {
-        device.ipv4.forEach((ip) => {
-            const formatted = formatIpTuple(ip, 32);
-            if (formatted) addLine(formatted);
-        });
-    }
-    if (Array.isArray(device.ipv6)) {
-        device.ipv6.forEach((ip) => {
-            const formatted = formatIpTuple(ip, 128);
-            if (formatted) addLine(formatted);
-        });
-    }
-    if (wrapper.children.length === 0) {
-        addLine("-");
-    }
-    return wrapper;
+function makeMetricValue(circuitId, metricName) {
+    const span = document.createElement("span");
+    span.innerHTML = "-";
+    registerMetricEl(circuitId, metricName, span);
+    return span;
 }
 
-function metricTableRow(labelEl, downEl, upEl) {
-    const tr = document.createElement("tr");
-    tr.classList.add("small");
-
-    const tdLabel = document.createElement("td");
-    tdLabel.classList.add("text-body-secondary");
-    tdLabel.style.width = "34%";
-    tdLabel.appendChild(labelEl);
-    tr.appendChild(tdLabel);
-
-    const tdDown = document.createElement("td");
-    tdDown.classList.add("text-end");
-    tdDown.appendChild(downEl);
-    tr.appendChild(tdDown);
-
-    const tdUp = document.createElement("td");
-    tdUp.classList.add("text-end");
-    tdUp.appendChild(upEl);
-    tr.appendChild(tdUp);
-
-    return tr;
-}
-
-function buildDeviceIdentity(device, options = {}) {
-    const {
-        circuitClasses = [],
-        deviceClasses = [],
-    } = options;
+function buildIdentityCell(device) {
     const wrapper = document.createElement("div");
     wrapper.style.minWidth = "0";
 
     if (device.circuit_id) {
         const circuitLink = document.createElement("a");
         circuitLink.href = "circuit.html?id=" + encodeURI(device.circuit_id);
-        circuitClasses.forEach((className) => circuitLink.classList.add(className));
+        circuitLink.classList.add("redactable", "fw-semibold");
         circuitLink.innerText = device.circuit_name || t("shaped_devices.unknown_circuit");
+        circuitLink.addEventListener("click", (event) => event.stopPropagation());
         wrapper.appendChild(circuitLink);
 
         if (device.device_name) {
-            const deviceLink = document.createElement("a");
-            deviceLink.href = "circuit.html?id=" + encodeURI(device.circuit_id);
-            deviceClasses.forEach((className) => deviceLink.classList.add(className));
-            deviceLink.innerText = device.device_name;
-            wrapper.appendChild(deviceLink);
-        }
-    } else {
-        const circuitName = document.createElement("div");
-        circuitClasses.forEach((className) => circuitName.classList.add(className));
-        circuitName.innerText = device.circuit_name || t("shaped_devices.unknown_circuit");
-        wrapper.appendChild(circuitName);
-
-        if (device.device_name) {
             const deviceName = document.createElement("div");
-            deviceClasses.forEach((className) => deviceName.classList.add(className));
+            deviceName.className = "small text-body-secondary redactable";
             deviceName.innerText = device.device_name;
             wrapper.appendChild(deviceName);
         }
+    } else {
+        const circuitName = document.createElement("div");
+        circuitName.classList.add("fw-semibold");
+        circuitName.innerText = device.circuit_name || t("shaped_devices.unknown_circuit");
+        wrapper.appendChild(circuitName);
     }
 
     return wrapper;
 }
 
-function buildPlanBadge(device, extraClasses = []) {
-    const badge = document.createElement("span");
-    badge.classList.add("badge", "text-bg-secondary", "exec-badge", ...extraClasses);
-    badge.innerText =
-        formatPlanValue(device.download_max_mbps) + " / " + formatPlanValue(device.upload_max_mbps) + " Mbps";
-    return badge;
+function buildEffectiveCell(device) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "lqos-metric-pair";
+    const add = (labelText, metricName) => {
+        const line = document.createElement("span");
+        line.className = "lqos-metric-pair-item";
+        const label = document.createElement("span");
+        label.className = "lqos-metric-pair-label";
+        label.innerText = labelText;
+        line.appendChild(label);
+        line.appendChild(makeMetricValue(device.circuit_id, metricName));
+        wrapper.appendChild(line);
+    };
+    add(t("common.table.dl"), "tpDown");
+    add(t("common.table.ul"), "tpUp");
+    return wrapper;
 }
 
-function buildMetricValueEl() {
+function buildSourceStateCell(device) {
+    const wrapper = document.createElement("span");
+    wrapper.className = "lqos-source-state";
+    const dot = document.createElement("span");
+    dot.className = "lqos-source-dot " + (shapedDevicesKind === "Dynamic" ? "dynamic" : "static");
+    wrapper.appendChild(dot);
+    const label = document.createElement("span");
+    label.innerText = shapedDevicesKind === "Dynamic"
+        ? t("shaped_devices.source.dynamic")
+        : t("shaped_devices.source.static");
+    wrapper.appendChild(label);
+    const latest = latestByCircuitId.get(device.circuit_id);
+    if (latest && latest.stale) {
+        const stale = document.createElement("span");
+        stale.className = "badge text-bg-warning ms-1";
+        stale.title = tAttr("shaped_devices.stale_title");
+        stale.innerText = t("shaped_devices.stale");
+        wrapper.appendChild(stale);
+    }
+    return wrapper;
+}
+
+function buildIpMacCell(device) {
+    const ips = deviceIpStrings(device);
+    const parts = [];
+    if (ips.length > 0) {
+        parts.push(ips[0]);
+        if (ips.length > 1) parts.push("+" + (ips.length - 1));
+    }
+    if (device.mac) parts.push(device.mac);
+    const wrapper = document.createElement("div");
+    wrapper.className = "redactable";
+    wrapper.innerText = parts.length > 0 ? parts.join(" · ") : "-";
+    return wrapper;
+}
+
+function buildActionsCell(device) {
+    const wrapper = document.createElement("div");
+    wrapper.className = "lqos-row-actions";
+    const detail = document.createElement("button");
+    detail.type = "button";
+    detail.className = "btn btn-sm btn-outline-secondary";
+    detail.innerText = t("common.table.details");
+    detail.addEventListener("click", (event) => {
+        event.stopPropagation();
+        openDrawer(device);
+    });
+    wrapper.appendChild(detail);
+
+    if (device.circuit_id) {
+        const open = document.createElement("a");
+        open.className = "btn btn-sm btn-outline-secondary";
+        open.href = "circuit.html?id=" + encodeURI(device.circuit_id);
+        open.innerText = t("shaped_devices.open_circuit");
+        open.addEventListener("click", (event) => event.stopPropagation());
+        wrapper.appendChild(open);
+    }
+    return wrapper;
+}
+
+function buildTableRow(device) {
+    const tr = document.createElement("tr");
+    tr.className = "lqos-row-clickable";
+    tr.tabIndex = 0;
+    if (device.circuit_id) {
+        tr.dataset.circuitId = rowKey(device);
+    }
+
+    const identityTd = document.createElement("td");
+    identityTd.appendChild(buildIdentityCell(device));
+    tr.appendChild(identityTd);
+
+    const parentTd = document.createElement("td");
+    parentTd.className = "redactable";
+    parentTd.innerText = formatOrDash(device.parent_node);
+    parentTd.title = device.parent_node || "";
+    tr.appendChild(parentTd);
+
+    const planTd = document.createElement("td");
+    planTd.className = "lqos-num";
+    planTd.innerText = `${formatPlanValue(device.download_max_mbps)} / ${formatPlanValue(device.upload_max_mbps)}` + " " + "Mbps";
+    tr.appendChild(planTd);
+
+    const effectiveTd = document.createElement("td");
+    effectiveTd.appendChild(buildEffectiveCell(device));
+    tr.appendChild(effectiveTd);
+
+    const sourceTd = document.createElement("td");
+    sourceTd.appendChild(buildSourceStateCell(device));
+    tr.appendChild(sourceTd);
+
+    const ipTd = document.createElement("td");
+    ipTd.appendChild(buildIpMacCell(device));
+    tr.appendChild(ipTd);
+
+    const actionsTd = document.createElement("td");
+    actionsTd.appendChild(buildActionsCell(device));
+    tr.appendChild(actionsTd);
+
+    tr.addEventListener("click", () => openDrawer(device));
+    tr.addEventListener("keydown", (event) => {
+        if (event.target.closest("button") || event.target.closest("a")) return;
+        // translatable: false — "Enter" is the keyboard event key compared against, not a label
+        if (event.key === "Enter") {
+            event.preventDefault();
+            openDrawer(device);
+        }
+    });
+    return tr;
+}
+
+function ensureDrawer() {
+    if (drawer) return drawer;
+    drawer = document.createElement("div");
+    drawer.className = "lqos-drawer";
+    drawer.id = "sdDrawer";
+    drawer.hidden = true;
+    drawer.addEventListener("click", (event) => {
+        if (event.target === drawer) closeDrawer();
+    });
+
+    const panel = document.createElement("div");
+    panel.className = "lqos-drawer-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-labelledby", "sdDrawerTitle");
+    drawer.appendChild(panel);
+    document.body.appendChild(drawer);
+    return drawer;
+}
+
+function drawerSection(title, builder) {
+    const section = document.createElement("section");
+    section.className = "lqos-drawer-section";
+    const heading = document.createElement("h3");
+    heading.className = "lqos-drawer-section-title";
+    heading.innerText = title;
+    section.appendChild(heading);
+    builder(section);
+    return section;
+}
+
+function drawerKv(section, rows) {
+    const grid = document.createElement("div");
+    grid.className = "lqos-drawer-kv";
+    rows.forEach(([key, value]) => {
+        const k = document.createElement("span");
+        k.className = "k";
+        k.innerText = key;
+        const v = document.createElement("span");
+        v.className = "v";
+        if (value instanceof Node) {
+            v.appendChild(value);
+        } else {
+            v.innerText = value;
+        }
+        grid.appendChild(k);
+        grid.appendChild(v);
+    });
+    section.appendChild(grid);
+}
+
+function metricValue(circuitId, metricName) {
     const span = document.createElement("span");
     span.innerHTML = "-";
+    registerMetricEl(circuitId, metricName, span);
     return span;
 }
 
-function buildMetricPairCell(circuitId, downMetricName, upMetricName) {
-    const wrapper = document.createElement("div");
-    wrapper.classList.add("lqos-direction-metric");
+function buildDrawerContent(device) {
+    const panel = drawer.querySelector(".lqos-drawer-panel");
+    clearDiv(panel);
 
-    const addLine = (label, metricName) => {
-        const line = document.createElement("div");
-        line.classList.add("lqos-direction-metric-line");
-
-        const labelEl = document.createElement("span");
-        labelEl.classList.add("lqos-direction-metric-label");
-        labelEl.innerText = label;
-        line.appendChild(labelEl);
-
-        const valueEl = buildMetricValueEl();
-        line.appendChild(valueEl);
-        wrapper.appendChild(line);
-        registerMetricEl(circuitId, metricName, valueEl);
-    };
-
-    addLine("DL", downMetricName);
-    addLine("UL", upMetricName);
-
-    return wrapper;
-}
-
-function appendListCell(row, content, classNames = []) {
-    const td = document.createElement("td");
-    classNames.forEach((className) => td.classList.add(className));
-    if (typeof content === "string") {
-        td.innerText = content;
-    } else if (content) {
-        td.appendChild(content);
-    }
-    row.appendChild(td);
-    return td;
-}
-
-function buildDeviceCard(device) {
-    const card = document.createElement("div");
-    card.classList.add("executive-card", "h-100");
-
-    // Header
     const header = document.createElement("div");
-    header.classList.add("d-flex", "justify-content-between", "align-items-start", "gap-2");
+    header.className = "lqos-drawer-header";
+    const titleWrap = document.createElement("div");
+    const title = document.createElement("h2");
+    title.className = "lqos-drawer-title";
+    title.id = "sdDrawerTitle";
+    title.innerText = device.circuit_name || t("shaped_devices.unknown_circuit");
+    const subtitle = document.createElement("p");
+    subtitle.className = "lqos-drawer-subtitle";
+    subtitle.innerText = [device.device_name, device.circuit_id].filter(Boolean).join(" · ");
+    titleWrap.appendChild(title);
+    titleWrap.appendChild(subtitle);
 
-    const titleWrap = buildDeviceIdentity(device, {
-        circuitClasses: ["redactable", "fw-semibold", "text-decoration-none"],
-        deviceClasses: ["redactable", "d-block", "small", "text-body-secondary", "text-decoration-none"],
-    });
-
-    const planBadge = buildPlanBadge(device, ["ms-auto"]);
-
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "btn-close";
+    close.setAttribute("aria-label", t("common.action.close"));
+    close.addEventListener("click", closeDrawer);
     header.appendChild(titleWrap);
-    header.appendChild(planBadge);
-    card.appendChild(header);
+    header.appendChild(close);
+    panel.appendChild(header);
 
-    // Meta: parent + IPs
-    const parent = document.createElement("div");
-    parent.classList.add("small", "text-body-secondary", "mt-1", "redactable");
-    parent.style.whiteSpace = "nowrap";
-    parent.style.overflow = "hidden";
-    parent.style.textOverflow = "ellipsis";
-    parent.title = device.parent_node || "";
-    parent.innerText = device.parent_node || "-";
-    card.appendChild(parent);
+    const latest = latestByCircuitId.get(device.circuit_id) || null;
+    const staleBadge = latest && latest.stale ? t("shaped_devices.stale") : "";
 
-    const ipList = buildIpListEl(device);
-    ipList.classList.add("mt-1");
-    card.appendChild(ipList);
+    panel.appendChild(drawerSection(t("common.table.plan"), (section) => {
+        drawerKv(section, [
+            [t("common.table.parent"), formatOrDash(device.parent_node)],
+            ["DL", `${formatPlanValue(device.download_min_mbps)} - ${formatPlanValue(device.download_max_mbps)}` + " " + "Mbps"],
+            ["UL", `${formatPlanValue(device.upload_min_mbps)} - ${formatPlanValue(device.upload_max_mbps)}` + " " + "Mbps"],
+            [t("shaped_devices.column.source_state"), staleBadge
+                ? `${shapedDevicesKind === "Dynamic" ? t("shaped_devices.source.dynamic") : t("shaped_devices.source.static")} · ${staleBadge}`
+                : (shapedDevicesKind === "Dynamic" ? t("shaped_devices.source.dynamic") : t("shaped_devices.source.static"))],
+            [t("common.table.last_seen"), metricValue(device.circuit_id, "lastSeen")],
+        ]);
+    }));
 
-    // Last seen
-    const lastSeenRow = document.createElement("div");
-    lastSeenRow.classList.add("small", "text-body-secondary", "mt-2");
-    const lastSeenLabel = document.createElement("span");
-    lastSeenLabel.innerText = t("shaped_devices.last_seen_label");
-    const lastSeenValue = document.createElement("span");
-    lastSeenValue.innerText = "-";
-    lastSeenRow.appendChild(lastSeenLabel);
-    lastSeenRow.appendChild(lastSeenValue);
-    card.appendChild(lastSeenRow);
-    registerMetricEl(device.circuit_id, "lastSeen", lastSeenValue);
+    panel.appendChild(drawerSection(t("shaped_devices.section.metrics"), (section) => {
+        const heading = section.querySelector(".lqos-drawer-section-title");
+        const info = document.createElement("i");
+        info.className = "fas fa-info-circle ms-1";
+        info.setAttribute("data-bs-toggle", "tooltip");
+        info.setAttribute("data-bs-placement", "top");
+        info.setAttribute("data-bs-html", "true");
+        info.setAttribute("title", qooTooltipHtml());
+        heading.appendChild(info);
+        drawerKv(section, [
+            [t("common.table.throughput") + " " + t("common.table.dl"), metricValue(device.circuit_id, "tpDown")],
+            [t("common.table.throughput") + " " + t("common.table.ul"), metricValue(device.circuit_id, "tpUp")],
+            [t("common.table.rtt_dl"), metricValue(device.circuit_id, "rttDown")],
+            [t("common.table.rtt_ul"), metricValue(device.circuit_id, "rttUp")],
+            ["QoO " + t("common.table.dl"), metricValue(device.circuit_id, "qooDown")],
+            ["QoO " + t("common.table.ul"), metricValue(device.circuit_id, "qooUp")],
+            [t("common.table.rxmits_dl"), metricValue(device.circuit_id, "reXmitDown")],
+            [t("common.table.rxmits_ul"), metricValue(device.circuit_id, "reXmitUp")],
+        ]);
+    }));
 
-    // Metrics table
-    const table = document.createElement("table");
-    table.classList.add("lqos-table", "lqos-table-tight", "mb-0", "mt-2");
+    panel.appendChild(drawerSection(t("shaped_devices.section.inventory"), (section) => {
+        const ips = deviceIpStrings(device);
+        drawerKv(section, [
+            [t("shaped_devices.field.circuit_id"), formatOrDash(device.circuit_id)],
+            [t("shaped_devices.field.device_id"), formatOrDash(device.device_id)],
+            [t("shaped_devices.field.mac"), formatOrDash(device.mac)],
+            [t("shaped_devices.column.ip_mac"), formatOrDash(ips.join(", "))],
+            [t("shaped_devices.field.comment"), formatOrDash(device.comment)],
+            [t("shaped_devices.field.sqm_override"), formatOrDash(device.sqm_override)],
+        ]);
+    }));
 
-    const thead = document.createElement("thead");
-    const headRow = document.createElement("tr");
-    const headMetric = document.createElement("th");
-    headMetric.innerText = "";
-    const headDl = document.createElement("th");
-    headDl.classList.add("text-end");
-    headDl.innerHTML = "DL <i class='fa fa-arrow-down'></i>";
-    const headUl = document.createElement("th");
-    headUl.classList.add("text-end");
-    headUl.innerHTML = "UL <i class='fa fa-arrow-up'></i>";
-    headRow.appendChild(headMetric);
-    headRow.appendChild(headDl);
-    headRow.appendChild(headUl);
-    thead.appendChild(headRow);
-    table.appendChild(thead);
-
-    const tbody = document.createElement("tbody");
-
-    const tpLabel = document.createElement("span");
-    tpLabel.innerText = t("common.table.throughput");
-    const tpDown = document.createElement("span");
-    tpDown.innerHTML = "-";
-    const tpUp = document.createElement("span");
-    tpUp.innerHTML = "-";
-    tbody.appendChild(metricTableRow(tpLabel, tpDown, tpUp));
-    registerMetricEl(device.circuit_id, "tpDown", tpDown);
-    registerMetricEl(device.circuit_id, "tpUp", tpUp);
-
-    const rttLabel = document.createElement("span");
-    rttLabel.innerText = "RTT";
-    const rttDown = document.createElement("span");
-    rttDown.innerHTML = "-";
-    const rttUp = document.createElement("span");
-    rttUp.innerHTML = "-";
-    tbody.appendChild(metricTableRow(rttLabel, rttDown, rttUp));
-    registerMetricEl(device.circuit_id, "rttDown", rttDown);
-    registerMetricEl(device.circuit_id, "rttUp", rttUp);
-
-    const qooLabelWrap = document.createElement("span");
-    qooLabelWrap.innerHTML = "QoO <i class='fas fa-info-circle'></i>";
-    qooLabelWrap.setAttribute("data-bs-toggle", "tooltip");
-    qooLabelWrap.setAttribute("data-bs-placement", "top");
-    qooLabelWrap.setAttribute("data-bs-html", "true");
-    qooLabelWrap.setAttribute("title", qooTooltipHtml());
-    const qooDown = document.createElement("span");
-    qooDown.innerHTML = "-";
-    const qooUp = document.createElement("span");
-    qooUp.innerHTML = "-";
-    tbody.appendChild(metricTableRow(qooLabelWrap, qooDown, qooUp));
-    registerMetricEl(device.circuit_id, "qooDown", qooDown);
-    registerMetricEl(device.circuit_id, "qooUp", qooUp);
-
-    const rxLabel = document.createElement("span");
-    rxLabel.innerText = t("common.table.retransmits");
-    const rxDown = document.createElement("span");
-    rxDown.innerHTML = "-";
-    const rxUp = document.createElement("span");
-    rxUp.innerHTML = "-";
-    tbody.appendChild(metricTableRow(rxLabel, rxDown, rxUp));
-    registerMetricEl(device.circuit_id, "reXmitDown", rxDown);
-    registerMetricEl(device.circuit_id, "reXmitUp", rxUp);
-
-    table.appendChild(tbody);
-    card.appendChild(table);
-
-    return card;
-}
-
-function buildDeviceListRow(device) {
-    const row = document.createElement("tr");
-    row.classList.add("align-middle");
-
-    const identity = buildDeviceIdentity(device, {
-        circuitClasses: ["redactable", "fw-semibold", "text-decoration-none"],
-        deviceClasses: ["redactable", "d-block", "small", "text-body-secondary", "text-decoration-none"],
-    });
-    appendListCell(row, identity);
-
-    const parent = document.createElement("div");
-    parent.classList.add("small", "redactable");
-    parent.innerText = device.parent_node || "-";
-    appendListCell(row, parent);
-
-    appendListCell(row, buildPlanBadge(device));
-    appendListCell(row, buildMetricPairCell(device.circuit_id, "tpDown", "tpUp"), ["text-nowrap"]);
-    appendListCell(row, buildMetricPairCell(device.circuit_id, "rttDown", "rttUp"), ["text-nowrap"]);
-    appendListCell(row, buildMetricPairCell(device.circuit_id, "qooDown", "qooUp"), ["text-nowrap"]);
-    appendListCell(row, buildMetricPairCell(device.circuit_id, "reXmitDown", "reXmitUp"), ["text-nowrap"]);
-
-    const lastSeenValue = document.createElement("span");
-    lastSeenValue.innerText = "-";
-    appendListCell(row, lastSeenValue, ["text-nowrap"]);
-    registerMetricEl(device.circuit_id, "lastSeen", lastSeenValue);
-
-    appendListCell(row, buildIpListEl(device), ["text-nowrap"]);
-
-    return row;
-}
-
-function ensureLayout() {
-    const target = document.getElementById("deviceTable");
-    if (!target) return null;
-
-    let toolbar = document.getElementById("sdToolbar");
-    let grid = document.getElementById("sdCardsGrid");
-    let listWrap = document.getElementById("sdListWrap");
-    let listBody = document.getElementById("sdListBody");
-    if (toolbar && grid && listWrap && listBody) {
-        return {
-            target,
-            toolbar,
-            grid,
-            listWrap,
-            listBody,
-            searchInput: document.getElementById("sdSearch"),
-            perPageSelect: document.getElementById("sdPerPage"),
-            viewToggleWrap: document.getElementById("sdViewToggleWrap"),
-            viewCardsButton: document.getElementById("sdViewCards"),
-            viewListButton: document.getElementById("sdViewList"),
-            prevButton: document.getElementById("sdPrevPage"),
-            nextButton: document.getElementById("sdNextPage"),
-            pageCounter: document.getElementById("sdPageCounter"),
-            summary: document.getElementById("sdSummary"),
-        };
+    const actions = document.createElement("div");
+    actions.className = "lqos-drawer-actions";
+    if (device.circuit_id) {
+        const open = document.createElement("a");
+        open.className = "btn btn-primary";
+        open.href = "circuit.html?id=" + encodeURI(device.circuit_id);
+        open.innerText = t("shaped_devices.open_circuit");
+        actions.appendChild(open);
     }
+    panel.appendChild(actions);
 
-    clearDiv(target);
+    initTooltipsWithin(panel);
+    applyCircuitUpdate(latest || {circuit_id: device.circuit_id});
+}
 
-    toolbar = document.createElement("div");
-    toolbar.id = "sdToolbar";
-    toolbar.classList.add("d-flex", "flex-wrap", "align-items-center", "gap-2", "mb-1");
+function openDrawer(device) {
+    if (!device) return;
+    ensureDrawer();
+    drawerCircuitId = device.circuit_id || null;
+    drawerReturnFocus = document.activeElement;
+    buildDrawerContent(device);
+    drawer.hidden = false;
+    const close = drawer.querySelector(".btn-close");
+    close?.focus();
+}
 
-    const searchGroup = document.createElement("div");
-    searchGroup.classList.add("input-group", "input-group-sm");
-    searchGroup.style.maxWidth = "340px";
-
-    const searchIcon = document.createElement("span");
-    searchIcon.classList.add("input-group-text");
-    searchIcon.innerHTML = "<i class='fa fa-search'></i>";
-    searchGroup.appendChild(searchIcon);
-
-    const searchInput = document.createElement("input");
-    searchInput.type = "text";
-    searchInput.classList.add("form-control");
-    searchInput.id = "sdSearch";
-    searchInput.placeholder = t("shaped_devices.search_placeholder");
-    searchInput.value = searchTerm;
-    searchInput.oninput = () => {
-        searchTerm = $("#sdSearch").val();
-        filterDevices();
-    };
-    searchInput.onkeydown = (event) => {
-        if (event.keyCode === 13) {
-            searchTerm = $("#sdSearch").val();
-            filterDevices();
-        }
-    };
-    searchGroup.appendChild(searchInput);
-    toolbar.appendChild(searchGroup);
-
-    const perPageWrap = document.createElement("div");
-    perPageWrap.classList.add("d-flex", "align-items-center", "gap-1");
-    const perPageLabel = document.createElement("label");
-    perPageLabel.classList.add("small", "text-body-secondary");
-    perPageLabel.innerText = t("common.toolbar.per_page");
-    const perPageSelect = document.createElement("select");
-    perPageSelect.id = "sdPerPage";
-    perPageSelect.classList.add("form-select", "form-select-sm");
-    perPageLabel.htmlFor = perPageSelect.id;
-    perPageSelect.setAttribute("aria-label", t("common.toolbar.devices_per_page"));
-    [12, 24, 48, 96].forEach((n) => {
-        const opt = document.createElement("option");
-        opt.value = String(n);
-        opt.innerText = String(n);
-        if (n === devicesPerPage) opt.selected = true;
-        perPageSelect.appendChild(opt);
-    });
-    perPageSelect.onchange = () => {
-        devicesPerPage = parseInt(perPageSelect.value, 10);
-        if (!Number.isFinite(devicesPerPage) || devicesPerPage <= 0) {
-            devicesPerPage = 24;
-        }
-        page = 0;
-        requestShapedDevicesPage();
-    };
-    perPageWrap.appendChild(perPageLabel);
-    perPageWrap.appendChild(perPageSelect);
-    toolbar.appendChild(perPageWrap);
-
-    const viewToggleWrap = document.createElement("div");
-    viewToggleWrap.id = "sdViewToggleWrap";
-    viewToggleWrap.classList.add("d-none", "d-flex", "align-items-center", "gap-1");
-    const viewLabel = document.createElement("span");
-    viewLabel.classList.add("small", "text-body-secondary");
-    viewLabel.innerText = t("common.toolbar.view");
-    const viewToggle = document.createElement("div");
-    viewToggle.classList.add("btn-group", "btn-group-sm", "lqos-shaped-devices-view-toggle");
-    viewToggle.setAttribute("role", "group");
-    viewToggle.setAttribute("aria-label", t("shaped_devices.dynamic_view_aria"));
-
-    const viewCards = document.createElement("button");
-    viewCards.id = "sdViewCards";
-    viewCards.type = "button";
-    viewCards.classList.add("btn", "btn-outline-secondary");
-    viewCards.innerHTML = "<i class='fa fa-th-large me-1'></i>" + t("common.toolbar.cards");
-    viewCards.onclick = () => {
-        setDynamicViewMode("cards");
-    };
-
-    const viewList = document.createElement("button");
-    viewList.id = "sdViewList";
-    viewList.type = "button";
-    viewList.classList.add("btn", "btn-outline-secondary");
-    viewList.innerHTML = "<i class='fa fa-list me-1'></i>" + t("common.toolbar.list");
-    viewList.onclick = () => {
-        setDynamicViewMode("list");
-    };
-
-    viewToggle.appendChild(viewCards);
-    viewToggle.appendChild(viewList);
-    viewToggleWrap.appendChild(viewLabel);
-    viewToggleWrap.appendChild(viewToggle);
-    toolbar.appendChild(viewToggleWrap);
-
-    const pagerWrap = document.createElement("div");
-    pagerWrap.classList.add("d-flex", "align-items-center", "gap-2");
-    const pager = document.createElement("div");
-    pager.classList.add("btn-group", "btn-group-sm");
-
-    const prev = document.createElement("button");
-    prev.id = "sdPrevPage";
-    prev.type = "button";
-    prev.classList.add("btn", "btn-secondary");
-    prev.innerHTML = "<i class='fa fa-arrow-left'></i>";
-    prev.setAttribute("aria-label", t("common.toolbar.previous_devices_page"));
-    prev.title = t("common.toolbar.previous_page");
-    prev.onclick = () => {
-        page = Math.max(0, page - 1);
-        requestShapedDevicesPage();
-    };
-    const next = document.createElement("button");
-    next.id = "sdNextPage";
-    next.type = "button";
-    next.classList.add("btn", "btn-secondary");
-    next.innerHTML = "<i class='fa fa-arrow-right'></i>";
-    next.setAttribute("aria-label", t("common.toolbar.next_devices_page"));
-    next.title = t("common.toolbar.next_page");
-    next.onclick = () => {
-        const totalPages = Math.max(1, Math.ceil(totalRows / devicesPerPage));
-        page = Math.min(totalPages - 1, page + 1);
-        requestShapedDevicesPage();
-    };
-    pager.appendChild(prev);
-    pager.appendChild(next);
-    pagerWrap.appendChild(pager);
-
-    const pageCounter = document.createElement("span");
-    pageCounter.id = "sdPageCounter";
-    pageCounter.classList.add("small", "text-body-secondary");
-    pagerWrap.appendChild(pageCounter);
-
-    toolbar.appendChild(pagerWrap);
-
-    const summary = document.createElement("div");
-    summary.id = "sdSummary";
-    summary.classList.add("small", "text-body-secondary", "ms-auto");
-    toolbar.appendChild(summary);
-
-    // E2 honesty badge: which dataplane feeds the live counters, and
-    // whether bridge stats are stale (last-good, socket unreachable).
-    const statsSource = document.createElement("span");
-    statsSource.id = "sdStatsSource";
-    statsSource.classList.add("small", "text-body-secondary", "ms-2");
-    toolbar.appendChild(statsSource);
-
-    target.appendChild(toolbar);
-
-    grid = document.createElement("div");
-    grid.id = "sdCardsGrid";
-    grid.classList.add("row", "row-cols-1", "row-cols-md-2", "row-cols-xl-3", "g-3");
-    target.appendChild(grid);
-
-    listWrap = document.createElement("div");
-    listWrap.id = "sdListWrap";
-    listWrap.classList.add("table-responsive", "lqos-table-wrap", "d-none");
-
-    const listTable = document.createElement("table");
-    listTable.classList.add("lqos-table", "lqos-table-tight", "mb-0", "lqos-shaped-devices-list-table");
-
-    const listHead = document.createElement("thead");
-    const listHeadRow = document.createElement("tr");
-    [
-        t("common.table.circuit"),
-        t("common.table.parent"),
-        t("common.table.plan"),
-        t("common.table.throughput"),
-        "RTT",
-        "QoO",
-        t("common.table.retransmits"),
-        t("common.table.last_seen"),
-        "IPs",
-    ].forEach((label) => {
-        const th = document.createElement("th");
-        th.innerText = label;
-        listHeadRow.appendChild(th);
-    });
-    listHead.appendChild(listHeadRow);
-    listTable.appendChild(listHead);
-
-    listBody = document.createElement("tbody");
-    listBody.id = "sdListBody";
-    listTable.appendChild(listBody);
-    listWrap.appendChild(listTable);
-    target.appendChild(listWrap);
-
-    return {
-        target,
-        toolbar,
-        grid,
-        listWrap,
-        listBody,
-        searchInput,
-        perPageSelect,
-        viewToggleWrap,
-        viewCardsButton: viewCards,
-        viewListButton: viewList,
-        prevButton: prev,
-        nextButton: next,
-        pageCounter,
-        summary,
-    };
+function closeDrawer() {
+    if (!drawer || drawer.hidden) return;
+    drawer.hidden = true;
+    drawerCircuitId = null;
+    if (drawerReturnFocus && typeof drawerReturnFocus.focus === "function") {
+        drawerReturnFocus.focus();
+    }
+    drawerReturnFocus = null;
 }
 
 function currentShapedDevicesPageQuery() {
@@ -894,6 +685,7 @@ async function requestShapedDevicesPage() {
             current.up = Math.max(toNumber(current.up, 0), toNumber(device.upload_max_mbps, 0));
             planByCircuitId.set(device.circuit_id, current);
         });
+        closeDrawer();
         renderDevices();
         requestCircuitMetricsWatch(true);
         renderCounts();
@@ -901,97 +693,219 @@ async function requestShapedDevicesPage() {
         shapedDevices = [];
         totalRows = 0;
         totalCircuits = 0;
+        page = 0;
         renderDevices();
         renderCounts();
     }
 }
 
-function updateViewToggle(layout) {
-    const showToggle = shapedDevicesKind === "Dynamic";
-    if (layout.viewToggleWrap) {
-        layout.viewToggleWrap.classList.toggle("d-none", !showToggle);
-        layout.viewToggleWrap.classList.toggle("d-flex", showToggle);
+function ensureLayout() {
+    const target = document.getElementById("deviceTable");
+    if (!target) return null;
+
+    let toolbar = document.getElementById("sdToolbar");
+    let tableWrap = document.getElementById("sdTableWrap");
+    let tableBody = document.getElementById("sdTableBody");
+    let pager = document.getElementById("sdPager");
+    let prevButton = document.getElementById("sdPrevPage");
+    let nextButton = document.getElementById("sdNextPage");
+    if (toolbar && tableWrap && tableBody && pager && prevButton && nextButton) {
+        return {
+            target,
+            toolbar,
+            tableBody,
+            pager,
+            prevButton,
+            nextButton,
+            searchInput: document.getElementById("sdSearch"),
+            perPageSelect: document.getElementById("sdPerPage"),
+        };
     }
-    const cardsActive = !isDynamicListView();
-    if (layout.viewCardsButton) {
-        layout.viewCardsButton.classList.toggle("active", cardsActive);
-        layout.viewCardsButton.setAttribute("aria-pressed", cardsActive.toString());
-    }
-    if (layout.viewListButton) {
-        layout.viewListButton.classList.toggle("active", !cardsActive);
-        layout.viewListButton.setAttribute("aria-pressed", (!cardsActive).toString());
-    }
+
+    clearDiv(target);
+
+    toolbar = document.createElement("div");
+    toolbar.id = "sdToolbar";
+    toolbar.className = "lqos-toolbar";
+
+    const searchInput = document.createElement("input");
+    searchInput.type = "search";
+    searchInput.id = "sdSearch";
+    searchInput.className = "form-control lqos-toolbar-search";
+    searchInput.placeholder = t("shaped_devices.search_placeholder");
+    searchInput.setAttribute("aria-label", t("common.search.action"));
+    searchInput.value = searchTerm;
+    searchInput.addEventListener("input", () => {
+        searchTerm = searchInput.value;
+        filterDevices();
+    });
+    toolbar.appendChild(searchInput);
+
+    const perPageLabel = document.createElement("label");
+    perPageLabel.className = "small text-body-secondary";
+    perPageLabel.htmlFor = "sdPerPage";
+    perPageLabel.innerText = t("common.toolbar.per_page");
+    toolbar.appendChild(perPageLabel);
+
+    const perPageSelect = document.createElement("select");
+    perPageSelect.id = "sdPerPage";
+    perPageSelect.className = "form-select";
+    perPageSelect.setAttribute("aria-label", t("common.toolbar.devices_per_page"));
+    [25, 50, 100, 250].forEach((n) => {
+        const opt = document.createElement("option");
+        opt.value = String(n);
+        opt.innerText = String(n);
+        if (n === devicesPerPage) opt.selected = true;
+        perPageSelect.appendChild(opt);
+    });
+    perPageSelect.addEventListener("change", () => {
+        const nextSize = parseInt(perPageSelect.value, 10);
+        devicesPerPage = Number.isFinite(nextSize) && nextSize > 0 ? nextSize : 50;
+        page = 0;
+        requestShapedDevicesPage();
+    });
+    toolbar.appendChild(perPageSelect);
+
+    // E2 honesty badge: which dataplane feeds the live counters, and
+    // whether bridge stats are stale (last-good, socket unreachable).
+    const statsSource = document.createElement("span");
+    statsSource.id = "sdStatsSource";
+    statsSource.className = "small text-body-secondary";
+    statsSource.style.marginLeft = "auto";
+    toolbar.appendChild(statsSource);
+
+    target.appendChild(toolbar);
+
+    tableWrap = document.createElement("div");
+    tableWrap.id = "sdTableWrap";
+    tableWrap.className = "lqos-table-wrap";
+    const table = document.createElement("table");
+    table.className = "lqos-table lqos-table-dense";
+    const colgroup = document.createElement("colgroup");
+    ["21%", "11%", "11%", "19%", "10%", "12%", "16%"].forEach((width) => {
+        const col = document.createElement("col");
+        col.style.width = width;
+        colgroup.appendChild(col);
+    });
+    table.appendChild(colgroup);
+    const thead = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    [
+        t("shaped_devices.column.subscriber"),
+        t("common.table.parent"),
+        t("common.table.plan"),
+        t("shaped_devices.column.effective"),
+        t("shaped_devices.column.source_state"),
+        t("shaped_devices.column.ip_mac"),
+        t("common.table.actions"),
+    ].forEach((label) => {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = label;
+        headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
+    table.appendChild(thead);
+    tableBody = document.createElement("tbody");
+    tableBody.id = "sdTableBody";
+    table.appendChild(tableBody);
+    tableWrap.appendChild(table);
+    target.appendChild(tableWrap);
+
+    pager = document.createElement("div");
+    pager.className = "lqos-pagination";
+    pager.id = "sdPager";
+    const info = document.createElement("span");
+    info.className = "lqos-pagination-info";
+    info.id = "sdPagerInfo";
+    pager.appendChild(info);
+
+    prevButton = document.createElement("button");
+    prevButton.id = "sdPrevPage";
+    prevButton.type = "button";
+    prevButton.className = "btn btn-sm btn-outline-secondary";
+    prevButton.setAttribute("aria-label", t("common.toolbar.previous_devices_page"));
+    prevButton.innerHTML = "<i class='fa fa-arrow-left'></i>";
+    prevButton.addEventListener("click", () => {
+        page = Math.max(0, page - 1);
+        requestShapedDevicesPage();
+    });
+    pager.appendChild(prevButton);
+
+    nextButton = document.createElement("button");
+    nextButton.id = "sdNextPage";
+    nextButton.type = "button";
+    nextButton.className = "btn btn-sm btn-outline-secondary";
+    nextButton.setAttribute("aria-label", t("common.toolbar.next_devices_page"));
+    nextButton.innerHTML = "<i class='fa fa-arrow-right'></i>";
+    nextButton.addEventListener("click", () => {
+        page = Math.min(pageWindow(totalRows, devicesPerPage, page).pages - 1, page + 1);
+        requestShapedDevicesPage();
+    });
+    pager.appendChild(nextButton);
+    target.appendChild(pager);
+
+    return {
+        target,
+        toolbar,
+        tableBody,
+        pager,
+        prevButton,
+        nextButton,
+        searchInput,
+        perPageSelect,
+    };
 }
 
 function renderDevices() {
     const layout = ensureLayout();
     if (!layout) return;
 
-    const totalPages = Math.max(1, Math.ceil(totalRows / devicesPerPage));
-    if (page >= totalPages) page = totalPages - 1;
-    if (page < 0) page = 0;
+    const view = pageWindow(totalRows, devicesPerPage, page);
+    const clamped = view.page !== page;
+    page = view.page;
+
+    if (clamped && totalRows > 0) {
+        requestShapedDevicesPage();
+        return;
+    }
 
     if (layout.perPageSelect && String(devicesPerPage) !== layout.perPageSelect.value) {
         layout.perPageSelect.value = String(devicesPerPage);
     }
-    updateViewToggle(layout);
-    if (layout.prevButton) layout.prevButton.disabled = page <= 0;
-    if (layout.nextButton) layout.nextButton.disabled = page >= totalPages - 1;
-    if (layout.pageCounter) {
-        layout.pageCounter.innerText = t("shaped_devices.page_of", {page: page + 1, total: totalPages});
-    }
-    if (layout.summary) {
+    layout.prevButton.disabled = view.page <= 0;
+    layout.nextButton.disabled = view.page >= view.pages - 1;
+    const info = document.getElementById("sdPagerInfo");
+    if (info) {
         if (totalRows === 0) {
-            layout.summary.innerText = shapedDevicesKind === "Dynamic"
+            info.innerText = shapedDevicesKind === "Dynamic"
                 ? dynamicEmptyReason()
                 : t("shaped_devices.no_matches");
         } else {
-            const start = page * devicesPerPage + 1;
-            const end = Math.min((page + 1) * devicesPerPage, totalRows);
-            const range = {start, end, total: totalRows};
-            layout.summary.innerText = shapedDevicesKind === "Dynamic"
+            const range = {start: view.start, end: view.end, total: totalRows};
+            const position = t("shaped_devices.page_of", {page: view.page + 1, total: view.pages});
+            info.innerText = (shapedDevicesKind === "Dynamic"
                 ? t("shaped_devices.showing_first", range)
-                : t("shaped_devices.showing", range);
+                : t("shaped_devices.showing", range)) + " · " + position;
         }
     }
 
     metricElsByCircuitId = new Map();
-    clearDiv(layout.grid);
-    clearDiv(layout.listBody);
+    clearDiv(layout.tableBody);
 
-    const showList = isDynamicListView();
-    layout.grid.classList.toggle("d-none", showList);
-    layout.listWrap.classList.toggle("d-none", !showList);
-
-    if (showList) {
-        if (shapedDevices.length === 0) {
-            const tr = document.createElement("tr");
-            const td = document.createElement("td");
-            td.colSpan = 9;
-            td.className = "text-muted";
-            td.innerText = shapedDevicesKind === "Dynamic"
-                ? dynamicEmptyReason()
-                : t("shaped_devices.no_devices");
-            tr.appendChild(td);
-            layout.listBody.appendChild(tr);
-        } else {
-            shapedDevices.forEach((device) => {
-                layout.listBody.appendChild(buildDeviceListRow(device));
-            });
-        }
-    } else if (shapedDevices.length === 0) {
-        const col = document.createElement("div");
-        col.classList.add("col-12", "text-muted");
-        col.innerText = shapedDevicesKind === "Dynamic"
+    if (shapedDevices.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 7;
+        td.className = "lqos-table-empty";
+        td.innerText = shapedDevicesKind === "Dynamic"
             ? dynamicEmptyReason()
             : t("shaped_devices.no_match");
-        layout.grid.appendChild(col);
+        tr.appendChild(td);
+        layout.tableBody.appendChild(tr);
     } else {
         shapedDevices.forEach((device) => {
-            const col = document.createElement("div");
-            col.classList.add("col");
-            col.appendChild(buildDeviceCard(device));
-            layout.grid.appendChild(col);
+            layout.tableBody.appendChild(buildTableRow(device));
         });
     }
 
@@ -1004,6 +918,14 @@ function renderDevices() {
     });
 
     initTooltipsWithin(layout.target);
+    if (drawerCircuitId) {
+        const current = shapedDevices.find((device) => device.circuit_id === drawerCircuitId);
+        if (current) {
+            buildDrawerContent(current);
+        } else {
+            closeDrawer();
+        }
+    }
 }
 
 function handleCircuitMetrics(msg) {
@@ -1045,6 +967,10 @@ document.getElementById("sdTabStatic")?.addEventListener("click", () => {
 });
 document.getElementById("sdTabDynamic")?.addEventListener("click", () => {
     setShapedDevicesKind("Dynamic");
+});
+
+document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") closeDrawer();
 });
 
 updateKindTabs();

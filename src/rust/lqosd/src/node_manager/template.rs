@@ -490,7 +490,7 @@ mod tests {
     /// help sentence: that copy is a deliberate operator-visible addition, and
     /// the shell and login pins still hold across the merge.
     const SHELL_VISIBLE_TEXT_SHA256: &str =
-        "e171ade1fbb3a3dfe9a6a5825c3664096c2946044ac710d22f55a796fb6402e2";
+        "1966e381f540878d9bc087f7f622ca81d99c83d28f054a252fc0bbbc7a55c36f";
     const LOGIN_VISIBLE_TEXT_SHA256: &str =
         "81f7d23abffff681a08ce4d7db74cea0a11b613242db18f5d772f1d2c8d8f2cb";
     const FIRST_RUN_VISIBLE_TEXT_SHA256: &str =

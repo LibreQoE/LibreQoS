@@ -1,29 +1,58 @@
-//! In-memory AP-polling status and the per-device failure alert.
+//! In-memory AP-polling status.
 //!
 //! The poller publishes one [`SweepOutcome`] per managed device after each
 //! sweep; this module folds them into the per-device status that the read-only
-//! `GET /local-api/ap-polling` surface reports. It also owns the
-//! `AP_POLL_FAILED` episode: exactly one journal line and one urgent item after
-//! `[ap_polling].failures_before_alert` consecutive failures, cleared by the
-//! next success.
+//! `GET /local-api/ap-polling` surface reports.
+//!
+//! SNMP failures are page-only: a device that was polled and did not answer is
+//! `Failing` on the Poller page and raises no urgent item. Devices that were
+//! never pollable (no management IP, unsupported model, SNMPv3, or a capacity
+//! the operator/CRM already supplies) are `NotPolled` with a reason.
 //!
 //! The status is diagnostic only: nothing here reads or writes shaping state,
 //! so a failing AP can never slow or alter packet processing. The observation
 //! file (`ap_observations.json`) remains the persisted store; this module only
-//! mirrors its latest sweep for the local API and adds the failure bookkeeping
-//! the file does not carry.
+//! mirrors its latest sweep for the local API.
 
 use crate::urgent;
-use lqos_bus::{UrgentSeverity, UrgentSource};
 use lqos_utils::unix_time::unix_now;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::net::IpAddr;
-use tracing::{info, warn};
+use tracing::debug;
 
-/// Urgent/alert code for one device's failure episode. The node id is the
-/// dedupe key, so two APs never collapse into one alert.
+/// Legacy urgent/alert code removed by the page-only change. It is kept only so
+/// the first sweep can clear an item left by an older build.
 pub(crate) const AP_POLL_FAILED_CODE: &str = "AP_POLL_FAILED";
+
+/// Why a device was not polled. These strings are the API's stable reason
+/// tokens; the Poller page maps each one to operator prose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotPolledReason {
+    /// The operator/CRM already supplies the capacity (`ignored_crm_rate`).
+    IntegrationCapacity,
+    /// The compiled `DeviceRef` has no management address.
+    NoManagementIp,
+    /// No supported adapter/model could answer, or the pinned adapter is not
+    /// loaded.
+    UnsupportedModel,
+    /// `[ap_polling].snmp_version = 3`, which the vendored engine cannot speak.
+    Snmpv3Unsupported,
+    /// The operator set this device's polling mode to Off.
+    PollingOff,
+}
+
+impl NotPolledReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::IntegrationCapacity => "integration_capacity",
+            Self::NoManagementIp => "no_management_ip",
+            Self::UnsupportedModel => "unsupported_model",
+            Self::Snmpv3Unsupported => "snmpv3_unsupported",
+            Self::PollingOff => "polling_off",
+        }
+    }
+}
 
 /// Lifecycle of the polling task, as far as the API surface can prove it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,8 +83,10 @@ pub(crate) enum DeviceState {
     Observing,
     /// The latest poll produced an observation.
     Ok,
-    /// The latest poll produced no observation.
+    /// The latest attempted poll produced no observation.
     Failing,
+    /// The device was deliberately not polled, for the carried reason.
+    NotPolled(NotPolledReason),
 }
 
 impl DeviceState {
@@ -64,11 +95,12 @@ impl DeviceState {
             Self::Observing => "observing",
             Self::Ok => "ok",
             Self::Failing => "failing",
+            Self::NotPolled(_) => "not_polled",
         }
     }
 }
 
-/// The latest known status of one AP.
+/// The latest known status of one device.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DeviceStatus {
     /// Integration-minted node id.
@@ -80,6 +112,10 @@ pub(crate) struct DeviceStatus {
     /// Capacity from the latest observation (kept from the last good poll
     /// while the device is failing, so the row can still show what was known).
     pub(crate) capacity_mbps: Option<f64>,
+    /// Download (TX) capacity from the latest observation, when asymmetric.
+    pub(crate) download_capacity_mbps: Option<f64>,
+    /// Upload (RX) capacity from the latest observation, when asymmetric.
+    pub(crate) upload_capacity_mbps: Option<f64>,
     /// `phy`, `per_sm_rate`, `crm`, or `unknown` from the last good poll.
     pub(crate) capacity_source: Option<String>,
     /// Station rows in the last good poll.
@@ -90,21 +126,24 @@ pub(crate) struct DeviceStatus {
     /// `station_count - crm_pinned_count` for the latest good poll: positive
     /// means the AP sees more stations than the CRM pins under it.
     pub(crate) drift_delta: Option<i64>,
-    /// Unix time of the latest completed poll (success or failure).
+    /// Unix time of the latest attempted poll (success or failure). `None`
+    /// when the device was not polled at all.
     pub(crate) last_poll: Option<u64>,
     /// Unix time of the latest successful observation.
     pub(crate) last_ok: Option<u64>,
-    /// Consecutive polls without an observation.
+    /// Consecutive attempted polls without an observation.
     pub(crate) consecutive_failures: u32,
     /// The adapter that produced the last good observation, when known.
     pub(crate) adapter_id: Option<String>,
-    /// True while the `AP_POLL_FAILED` episode is open for this device.
-    pub(crate) alerted: bool,
+    /// Why the device was not polled, when it was not.
+    pub(crate) not_polled_reason: Option<NotPolledReason>,
 }
 
 impl DeviceStatus {
     pub(crate) fn state(&self) -> DeviceState {
-        if self.consecutive_failures > 0 {
+        if let Some(reason) = self.not_polled_reason {
+            DeviceState::NotPolled(reason)
+        } else if self.consecutive_failures > 0 {
             DeviceState::Failing
         } else if self.last_ok.is_some() {
             DeviceState::Ok
@@ -121,7 +160,7 @@ pub(crate) struct Snapshot {
     pub(crate) service: ServiceState,
     /// Effective poll interval in seconds.
     pub(crate) interval_s: u64,
-    /// Threshold in force for the latest sweep.
+    /// Retained for config compatibility. It no longer drives an alert.
     pub(crate) failures_before_alert: u32,
     /// Unix time of the latest completed sweep, `None` before the first one.
     pub(crate) last_sweep_at: Option<u64>,
@@ -129,20 +168,31 @@ pub(crate) struct Snapshot {
     pub(crate) devices: Vec<DeviceStatus>,
 }
 
+/// Classifies one device's last attempt. Only [`SweepResult::Failed`] means a
+/// poll was attempted and produced no response; [`SweepResult::NotPolled`] is a
+/// deliberate skip that the page explains with its reason.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SweepResult {
+    /// An observation was produced.
+    Observed,
+    /// A poll was attempted and produced no observation.
+    Failed,
+    /// The device was deliberately not polled.
+    NotPolled(NotPolledReason),
+}
+
 /// One device's result from a single sweep.
-///
-/// `observed == false` covers every no-observation outcome (timeout, unknown
-/// family, absent management IP, unsupported SNMP version); the poller does
-/// not distinguish them today.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct SweepOutcome {
     pub(crate) node_id: String,
     pub(crate) model: Option<String>,
     pub(crate) mgmt_ip: Option<IpAddr>,
     pub(crate) adapter_id: Option<String>,
-    pub(crate) observed: bool,
+    pub(crate) result: SweepResult,
     /// Observation fields; `None` when the poll produced no observation.
     pub(crate) capacity_mbps: Option<f64>,
+    pub(crate) download_capacity_mbps: Option<f64>,
+    pub(crate) upload_capacity_mbps: Option<f64>,
     pub(crate) capacity_source: Option<String>,
     pub(crate) station_count: Option<u64>,
     /// Pins read from the last supplement report for this node, when present.
@@ -225,12 +275,16 @@ pub(crate) fn snapshot() -> Option<Snapshot> {
     })
 }
 
-/// Folds one sweep's outcomes into the store and runs the alert episodes.
+/// Folds one sweep's outcomes into the store.
 ///
 /// Devices absent from `outcomes` are dropped (they left the compiled
 /// topology). The last known capacity/station count is retained while a
 /// device fails so the API row does not lose the payload that made the device
 /// useful; `last_ok` and `state` carry the staleness.
+///
+/// No urgent item is raised. An `AP_POLL_FAILED` item left by an older build is
+/// cleared for every device seen in this sweep and for every device that left
+/// the topology, so the first sweep after the upgrade empties the old list.
 pub(crate) fn apply_sweep(outcomes: &[SweepOutcome], interval_s: u64, failures_before_alert: u32) {
     let now = unix_now().unwrap_or(0);
     let threshold = failures_before_alert.max(1);
@@ -255,6 +309,12 @@ pub(crate) fn apply_sweep(outcomes: &[SweepOutcome], interval_s: u64, failures_b
             capacity_mbps: previous
                 .as_ref()
                 .and_then(|previous| previous.capacity_mbps),
+            download_capacity_mbps: previous
+                .as_ref()
+                .and_then(|previous| previous.download_capacity_mbps),
+            upload_capacity_mbps: previous
+                .as_ref()
+                .and_then(|previous| previous.upload_capacity_mbps),
             capacity_source: previous
                 .as_ref()
                 .and_then(|previous| previous.capacity_source.clone()),
@@ -273,35 +333,42 @@ pub(crate) fn apply_sweep(outcomes: &[SweepOutcome], interval_s: u64, failures_b
             adapter_id: previous
                 .as_ref()
                 .and_then(|previous| previous.adapter_id.clone()),
-            alerted: previous.as_ref().is_some_and(|previous| previous.alerted),
+            not_polled_reason: None,
         };
 
         if outcome.crm_pinned_count.is_some() {
             status.crm_pinned_count = outcome.crm_pinned_count;
         }
 
-        if outcome.observed {
-            status.last_ok = Some(now);
-            status.consecutive_failures = 0;
-            status.capacity_mbps = outcome.capacity_mbps;
-            status.capacity_source = outcome.capacity_source.clone();
-            status.station_count = outcome.station_count;
-            status.drift_delta = status
-                .station_count
-                .zip(status.crm_pinned_count)
-                .map(|(observed, pinned)| observed as i64 - pinned as i64);
-            if outcome.adapter_id.is_some() {
-                status.adapter_id = outcome.adapter_id.clone();
+        // Cleanup only: the alert path is retired, but an item left in the
+        // in-memory store by an older build must not outlive this sweep.
+        clear_stale_alert(&status.node_id);
+
+        match outcome.result {
+            SweepResult::Observed => {
+                status.last_ok = Some(now);
+                status.consecutive_failures = 0;
+                status.capacity_mbps = outcome.capacity_mbps;
+                status.download_capacity_mbps = outcome.download_capacity_mbps;
+                status.upload_capacity_mbps = outcome.upload_capacity_mbps;
+                status.capacity_source = outcome.capacity_source.clone();
+                status.station_count = outcome.station_count;
+                status.drift_delta = status
+                    .station_count
+                    .zip(status.crm_pinned_count)
+                    .map(|(observed, pinned)| observed as i64 - pinned as i64);
+                if outcome.adapter_id.is_some() {
+                    status.adapter_id = outcome.adapter_id.clone();
+                }
             }
-            if status.alerted {
-                status.alerted = false;
-                clear_alert(&status.node_id, "answered again");
+            SweepResult::Failed => {
+                // Page-only: count the miss for the row; raise nothing.
+                status.consecutive_failures = status.consecutive_failures.saturating_add(1);
             }
-        } else {
-            status.consecutive_failures = status.consecutive_failures.saturating_add(1);
-            if !status.alerted && status.consecutive_failures >= threshold {
-                raise_alert(&status);
-                status.alerted = true;
+            SweepResult::NotPolled(reason) => {
+                status.not_polled_reason = Some(reason);
+                status.consecutive_failures = 0;
+                status.last_poll = None;
             }
         }
 
@@ -309,73 +376,20 @@ pub(crate) fn apply_sweep(outcomes: &[SweepOutcome], interval_s: u64, failures_b
     }
     // A device that leaves the compiled topology ends its episode with it; an
     // orphaned urgent item would otherwise outlive the device by its TTL.
-    for (node_id, previous) in std::mem::take(&mut store.devices) {
-        if previous.alerted {
-            clear_alert(&node_id, "left the compiled topology");
-        }
+    for node_id in std::mem::take(&mut store.devices).into_keys() {
+        clear_stale_alert(&node_id);
     }
     store.devices = next;
 }
 
-/// Raises one episode: the journal line comes FIRST (74t.195: an in-memory-only
-/// item is undiagnosable from the field), then the urgent item the UI shows.
-fn raise_alert(status: &DeviceStatus) {
-    let message = format!(
-        "AP_POLL_FAILED: node {} has not produced an observation for {} consecutive polls \
-         (mgmt_ip={}, adapter={}); check reachability, SNMP community/version, and adapter \
-         detection. Shaping is unaffected.",
-        status.node_id,
-        status.consecutive_failures,
-        status
-            .mgmt_ip
-            .map(|ip| ip.to_string())
-            .unwrap_or_else(|| "unknown".to_string()),
-        status.adapter_id.as_deref().unwrap_or("unknown"),
-    );
-    journal_failure(&message);
-    urgent::submit(
-        UrgentSource::System,
-        UrgentSeverity::Warning,
-        AP_POLL_FAILED_CODE.to_string(),
-        message,
-        Some(format!("node_id={}", status.node_id)),
-        Some(status.node_id.clone()),
-    );
-}
-
-/// Closes the episode: the urgent item goes away; the recovery is journaled at
-/// info (the failure line above is the default-visible one).
-fn clear_alert(node_id: &str, why: &str) {
+/// Clears a legacy `AP_POLL_FAILED` urgent item for one node. Never raises.
+fn clear_stale_alert(node_id: &str) {
     let cleared = urgent::clear_by_identity(AP_POLL_FAILED_CODE, node_id);
     if cleared > 0 {
-        info!(
+        debug!(
             target: "ap_polling",
-            "AP_POLL_RECOVERED: node {node_id} {why}; cleared {cleared} alert(s)"
+            "cleared {cleared} stale AP_POLL_FAILED item(s) for node {node_id}"
         );
-    }
-}
-
-fn journal_failure(message: &str) {
-    warn!(target: "ap_polling", "{message}");
-    #[cfg(test)]
-    journal_capture::record(message);
-}
-
-/// Test-only capture of the journal line (the `warn!` itself is not observable
-/// without a global subscriber; the lesson is that the line is emitted on the
-/// same path the alert is raised).
-#[cfg(test)]
-mod journal_capture {
-    use parking_lot::Mutex;
-
-    static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-    pub(super) fn record(line: &str) {
-        LINES.lock().push(line.to_string());
-    }
-
-    pub(super) fn take() -> Vec<String> {
-        std::mem::take(&mut *LINES.lock())
     }
 }
 
@@ -383,6 +397,7 @@ mod journal_capture {
 mod tests {
     use super::*;
     use crate::urgent::test_lock as urgent_test_lock;
+    use lqos_bus::{UrgentSeverity, UrgentSource};
     use lqos_config::{ApPollingConfig, Config};
 
     fn config(enabled: bool) -> Config {
@@ -399,18 +414,20 @@ mod tests {
 
     fn reset() {
         *STORE.lock() = None;
-        let _ = journal_capture::take();
         urgent::clear_all();
     }
 
-    fn device(node_id: &str, observed: bool) -> SweepOutcome {
+    fn device(node_id: &str, result: SweepResult) -> SweepOutcome {
+        let observed = matches!(result, SweepResult::Observed);
         SweepOutcome {
             node_id: node_id.to_string(),
             model: Some("ePMP 4500L".to_string()),
             mgmt_ip: Some("100.124.6.121".parse().expect("test IP")),
             adapter_id: observed.then(|| "cambium_epmp".to_string()),
-            observed,
+            result,
             capacity_mbps: observed.then_some(192.5),
+            download_capacity_mbps: observed.then_some(192.5),
+            upload_capacity_mbps: observed.then_some(192.5),
             capacity_source: observed.then(|| "per_sm_rate".to_string()),
             station_count: observed.then_some(3),
             crm_pinned_count: observed.then_some(2),
@@ -424,77 +441,79 @@ mod tests {
             .collect()
     }
 
+    fn legacy_alert(node_id: &str) {
+        urgent::submit(
+            UrgentSource::System,
+            UrgentSeverity::Warning,
+            AP_POLL_FAILED_CODE.to_string(),
+            format!("AP_POLL_FAILED: node {node_id}"),
+            Some(format!("node_id={node_id}")),
+            Some(node_id.to_string()),
+        );
+    }
+
     #[test]
-    fn alert_fires_once_at_the_threshold_and_journals() {
+    fn not_polled_devices_carry_a_reason_and_raise_no_alert() {
         let _urgent = urgent_test_lock();
         let _store = test_lock();
         reset();
         init(&config(true));
+        legacy_alert("node-ap-1");
 
-        for _ in 0..2 {
-            apply_sweep(&[device("node-ap-1", false)], 30, 3);
-        }
-        assert!(
-            journal_capture::take().is_empty(),
-            "below threshold is quiet"
+        apply_sweep(
+            &[device(
+                "node-ap-1",
+                SweepResult::NotPolled(NotPolledReason::IntegrationCapacity),
+            )],
+            30,
+            3,
         );
-        assert!(alerts().is_empty(), "below threshold raises no urgent item");
 
-        apply_sweep(&[device("node-ap-1", false)], 30, 3);
-        let lines = journal_capture::take();
-        assert_eq!(lines.len(), 1, "the threshold raises one journal line");
-        assert!(lines[0].starts_with("AP_POLL_FAILED: node node-ap-1"));
-        assert_eq!(alerts().len(), 1, "one urgent item per episode");
-        assert_eq!(alerts()[0].dedupe_key.as_deref(), Some("node-ap-1"));
-
-        // Still failing: no re-fire, no second journal line.
-        for _ in 0..5 {
-            apply_sweep(&[device("node-ap-1", false)], 30, 3);
-        }
-        assert!(journal_capture::take().is_empty());
-        assert_eq!(alerts().len(), 1);
         let snapshot = snapshot().expect("store exists");
-        assert_eq!(snapshot.devices[0].consecutive_failures, 8);
-        assert!(snapshot.devices[0].alerted);
+        let row = &snapshot.devices[0];
+        assert_eq!(
+            row.state(),
+            DeviceState::NotPolled(NotPolledReason::IntegrationCapacity)
+        );
+        assert_eq!(row.state().as_str(), "not_polled");
+        assert_eq!(
+            row.not_polled_reason.map(NotPolledReason::as_str),
+            Some("integration_capacity")
+        );
+        assert_eq!(row.last_poll, None, "no poll was attempted");
+        assert_eq!(row.consecutive_failures, 0);
+        assert!(
+            alerts().is_empty(),
+            "the legacy item was cleared and nothing new was raised"
+        );
 
         reset();
     }
 
     #[test]
-    fn success_clears_the_episode_and_resets_the_counter() {
+    fn failures_stay_page_only_and_reset_on_success() {
         let _urgent = urgent_test_lock();
         let _store = test_lock();
         reset();
         init(&config(true));
 
-        for _ in 0..3 {
-            apply_sweep(&[device("node-ap-1", false)], 30, 3);
+        for _ in 0..10 {
+            apply_sweep(&[device("node-ap-1", SweepResult::Failed)], 30, 3);
         }
-        assert_eq!(alerts().len(), 1);
-        assert_eq!(journal_capture::take().len(), 1);
+        let row = &snapshot().expect("store exists").devices[0];
+        assert_eq!(row.state(), DeviceState::Failing);
+        assert_eq!(row.consecutive_failures, 10);
+        assert!(alerts().is_empty(), "a failing poll raises no urgent item");
 
-        apply_sweep(&[device("node-ap-1", true)], 30, 3);
-        assert!(
-            alerts().is_empty(),
-            "the next success clears the urgent item"
-        );
-        let snapshot = snapshot().expect("store exists");
-        let row = &snapshot.devices[0];
-        assert_eq!(row.consecutive_failures, 0);
-        assert!(!row.alerted);
+        apply_sweep(&[device("node-ap-1", SweepResult::Observed)], 30, 3);
+        let row = &snapshot().expect("store exists").devices[0];
         assert_eq!(row.state(), DeviceState::Ok);
+        assert_eq!(row.consecutive_failures, 0);
+        assert_eq!(row.last_ok, Some(row.last_poll.expect("a poll ran")));
         assert_eq!(row.capacity_mbps, Some(192.5));
         assert_eq!(row.station_count, Some(3));
         assert_eq!(row.crm_pinned_count, Some(2));
         assert_eq!(row.drift_delta, Some(1), "3 observed - 2 pinned");
-        assert!(row.last_ok.is_some());
-
-        // A new episode after recovery alerts again.
-        for _ in 0..3 {
-            apply_sweep(&[device("node-ap-1", false)], 30, 3);
-        }
-        assert_eq!(alerts().len(), 1);
-        assert_eq!(journal_capture::take().len(), 1);
 
         reset();
     }
@@ -506,12 +525,12 @@ mod tests {
         reset();
         init(&config(true));
 
-        apply_sweep(&[device("node-ap-1", true)], 30, 3);
+        apply_sweep(&[device("node-ap-1", SweepResult::Observed)], 30, 3);
         let observed_at = snapshot().expect("store exists").devices[0]
             .last_ok
             .expect("a good poll records last_ok");
 
-        apply_sweep(&[device("node-ap-1", false)], 30, 3);
+        apply_sweep(&[device("node-ap-1", SweepResult::Failed)], 30, 3);
         let row = &snapshot().expect("store exists").devices[0];
         assert_eq!(row.state(), DeviceState::Failing);
         assert_eq!(row.last_ok, Some(observed_at));
@@ -529,21 +548,21 @@ mod tests {
     }
 
     #[test]
-    fn zero_threshold_alerts_on_the_first_failure() {
+    fn the_failure_threshold_is_retained_but_no_longer_raises() {
         let _urgent = urgent_test_lock();
         let _store = test_lock();
         reset();
         init(&config(true));
 
-        apply_sweep(&[device("node-ap-1", false)], 30, 0);
-        assert_eq!(alerts().len(), 1);
+        apply_sweep(&[device("node-ap-1", SweepResult::Failed)], 30, 0);
+        assert!(alerts().is_empty());
         assert_eq!(snapshot().expect("store exists").failures_before_alert, 1);
 
         reset();
     }
 
     #[test]
-    fn removed_devices_leave_the_store_and_lifecycle_is_explicit() {
+    fn removed_devices_leave_the_store_and_clear_a_legacy_alert() {
         let _urgent = urgent_test_lock();
         let _store = test_lock();
         reset();
@@ -556,28 +575,21 @@ mod tests {
         init(&config(true));
         mark_running();
         apply_sweep(
-            &[device("node-ap-1", true), device("node-ap-2", true)],
+            &[
+                device("node-ap-1", SweepResult::Observed),
+                device("node-ap-2", SweepResult::Observed),
+            ],
             30,
             3,
         );
         assert_eq!(snapshot().expect("store exists").devices.len(), 2);
 
-        // Open an episode on node-ap-2 while node-ap-1 stays healthy.
-        for _ in 0..3 {
-            apply_sweep(
-                &[device("node-ap-1", true), device("node-ap-2", false)],
-                30,
-                3,
-            );
-        }
-        assert_eq!(alerts().len(), 1, "node-ap-2 is alerting");
+        legacy_alert("node-ap-2");
+        assert_eq!(alerts().len(), 1);
 
         // node-ap-2 leaves the topology: its episode closes with it.
-        apply_sweep(&[device("node-ap-1", true)], 30, 3);
-        assert!(
-            alerts().is_empty(),
-            "an alert dies with the device that left the topology"
-        );
+        apply_sweep(&[device("node-ap-1", SweepResult::Observed)], 30, 3);
+        assert!(alerts().is_empty());
         let latest = snapshot().expect("store exists");
         assert_eq!(latest.devices.len(), 1);
         assert_eq!(latest.devices[0].node_id, "node-ap-1");
@@ -599,19 +611,20 @@ mod tests {
     }
 
     #[test]
-    fn journal_line_names_the_device_and_never_contains_shaping_claims() {
-        let _urgent = urgent_test_lock();
-        let _store = test_lock();
-        reset();
-        init(&config(true));
-
-        apply_sweep(&[device("node-ap-1", false)], 30, 1);
-        let line = journal_capture::take().pop().expect("a journal line");
-        assert!(line.contains("node-ap-1"));
-        assert!(line.contains("100.124.6.121"));
-        assert!(line.contains("Shaping is unaffected"));
-
-        reset();
+    fn every_not_polled_reason_has_a_stable_token() {
+        for (reason, token) in [
+            (
+                NotPolledReason::IntegrationCapacity,
+                "integration_capacity",
+            ),
+            (NotPolledReason::NoManagementIp, "no_management_ip"),
+            (NotPolledReason::UnsupportedModel, "unsupported_model"),
+            (NotPolledReason::Snmpv3Unsupported, "snmpv3_unsupported"),
+            (NotPolledReason::PollingOff, "polling_off"),
+        ] {
+            assert_eq!(reason.as_str(), token);
+            assert_eq!(DeviceState::NotPolled(reason).as_str(), "not_polled");
+        }
     }
 
     #[test]
@@ -623,9 +636,9 @@ mod tests {
 
         apply_sweep(
             &[
-                device("node-z", true),
-                device("node-a", false),
-                device("node-m", true),
+                device("node-z", SweepResult::Observed),
+                device("node-a", SweepResult::Failed),
+                device("node-m", SweepResult::Observed),
             ],
             30,
             3,

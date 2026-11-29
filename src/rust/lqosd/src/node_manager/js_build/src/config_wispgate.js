@@ -1,11 +1,16 @@
-import {saveConfig, loadConfig, renderConfigMenu} from "./config/config_helper";
+import {
+    bindSecretField,
+    loadConfig,
+    renderConfigMenu,
+    saveConfig,
+    secretWillExistAfterSave,
+} from "./config/config_helper";
 import {t} from "./i18n/index.js";
 
 function validateConfig() {
     // Validate required fields when enabled
     if (document.getElementById("enableWispgate").checked) {
-        const apiKey = document.getElementById("wispgate_api_token").value.trim();
-        if (!apiKey) {
+        if (!secretWillExistAfterSave("wispgate_integration", "wispgate_api_token", "wispgate_api_token")) {
             alert(t("config.wispgate.validation.key_required"));
             return false;
         }
@@ -48,8 +53,13 @@ loadConfig(() => {
             wispgateIntegration.enable_wispgate ?? false;
 
         // String fields
-        document.getElementById("wispgate_api_token").value =
-            wispgateIntegration.wispgate_api_token ?? "";
+        bindSecretField({
+            section: "wispgate_integration",
+            field: "wispgate_api_token",
+            inputId: "wispgate_api_token",
+            statusId: "wispgateApiTokenStatus",
+            clearButtonId: "clearWispgateApiToken",
+        });
         document.getElementById("wispgate_api_url").value =
             wispgateIntegration.wispgate_api_url ?? "";
 

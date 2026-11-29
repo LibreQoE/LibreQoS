@@ -2,7 +2,7 @@ use std::{path::Path, process::Command};
 
 use cursive::{
     Cursive,
-    view::Resizable,
+    view::{Resizable, Scrollable},
     views::{Dialog, LinearLayout, RadioButton, RadioGroup, TextView},
 };
 
@@ -28,13 +28,190 @@ pub fn get_interface_options() -> anyhow::Result<Vec<InterfaceOption>> {
         .collect::<Vec<_>>();
     interfaces.sort();
     interfaces.dedup();
-    Ok(interfaces
+    let mut options: Vec<InterfaceOption> = interfaces
         .into_iter()
         .map(|name| InterfaceOption {
             label: interface_label(&name),
             name,
         })
-        .collect())
+        .collect();
+    // Card #1: the ports setup already bound to DPDK have no netdev, so the
+    // list above cannot see them. Offer them under their configured names.
+    for bound in bound_interface_options(&bound_facts()) {
+        if !options.iter().any(|o| o.name == bound.name) {
+            options.push(bound);
+        }
+    }
+    Ok(options)
+}
+
+/// The facts [`bound_interface_options`] decides over, gathered once from the
+/// host: the effective WAN/LAN pair (systemd's env order), each BDF's current
+/// driver, and the configured names.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundFacts {
+    /// `(role, bdf, current driver, configured name)` for WAN then LAN.
+    pub ports: Vec<(&'static str, String, Option<String>, Option<String>)>,
+}
+
+fn bound_facts() -> BoundFacts {
+    let config = lqos_config::load_config().ok();
+    // A two-port bridge names WAN and LAN; on-a-stick names one interface
+    // that is both (review finding 6: that port was never offered).
+    let names = config.as_ref().and_then(|c| {
+        c.bridge
+            .as_ref()
+            .map(|b| (b.to_internet.clone(), b.to_network.clone()))
+            .or_else(|| {
+                c.single_interface
+                    .as_ref()
+                    .map(|si| (si.interface.clone(), si.interface.clone()))
+            })
+    });
+    let mut ports = Vec::new();
+    for (role, key) in [("WAN", "LQOS_DPDK_WAN_BDF"), ("LAN", "LQOS_DPDK_LAN_BDF")] {
+        let Some(bdf) = lqos_setup::bootstrap::bridge_env_value(key) else {
+            continue;
+        };
+        let driver = lqos_setup::port_class::driver_of_bdf(&bdf);
+        let name = names.as_ref().map(|(wan, lan)| {
+            if role == "WAN" { wan.clone() } else { lan.clone() }
+        });
+        ports.push((role, bdf, driver, name.filter(|n| !n.is_empty())));
+    }
+    BoundFacts { ports }
+}
+
+/// Card #1 (pure): a port is offered as "bound" only when the EFFECTIVE pair
+/// names it, its CURRENT driver is a DPDK driver, and the config names it. A
+/// role is never taken from the role-keyed bind STATE (card R4).
+pub fn bound_interface_options(facts: &BoundFacts) -> Vec<InterfaceOption> {
+    facts
+        .ports
+        .iter()
+        .filter_map(|(role, bdf, driver, name)| {
+            let driver = driver.as_deref()?;
+            if !lqos_setup::nic_bind::is_dpdk_driver(driver) {
+                return None;
+            }
+            let name = name.clone()?;
+            Some(InterfaceOption {
+                label: format!("{name} - bound to DPDK ({role}, {bdf}, in use by the bridge)"),
+                name,
+            })
+        })
+        .collect()
+}
+
+/// Card #2: one line per network device the list above does NOT offer, with
+/// the reason, so a missing NIC is never a silent mystery.
+pub fn hidden_interface_reasons() -> Vec<String> {
+    let mut reasons = Vec::new();
+    let offered: Vec<String> = get_interface_options()
+        .map(|opts| opts.into_iter().map(|o| o.name).collect())
+        .unwrap_or_default();
+    // Hardware netdevs that exist but were filtered out.
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|n| Path::new("/sys/class/net").join(n).join("device").exists())
+            .collect();
+        names.sort();
+        for name in names {
+            if offered.contains(&name) {
+                continue;
+            }
+            if let Err(why) = interface_supports_lqos(&name) {
+                reasons.push(format!("{name}: {why}"));
+            } else if Path::new("/sys/class/net").join(&name).join("master").exists() {
+                reasons.push(format!("{name}: enslaved to a bond or bridge"));
+            }
+        }
+    }
+    // PCI network functions with no netdev.
+    let pair = bound_facts().ports;
+    let bound_bdfs: Vec<String> = pair
+        .iter()
+        .filter(|(_, _, _, name)| name.as_ref().is_some_and(|n| offered.contains(n)))
+        .map(|(_, bdf, _, _)| bdf.clone())
+        .collect();
+    if let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") {
+        let mut bdfs: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        bdfs.sort();
+        for bdf in bdfs {
+            let dev = Path::new("/sys/bus/pci/devices").join(&bdf);
+            let class = std::fs::read_to_string(dev.join("class")).unwrap_or_default();
+            if !class.trim().starts_with("0x02") || pci_has_netdev(&dev) {
+                continue;
+            }
+            // sysfs BDFs are lowercase; an operator-written env may not be.
+            if bound_bdfs.iter().any(|b| b.eq_ignore_ascii_case(&bdf)) {
+                continue;
+            }
+            let role = pair
+                .iter()
+                .find(|(_, b, _, _)| b.eq_ignore_ascii_case(&bdf))
+                .map(|(role, _, _, _)| *role);
+            let reason =
+                hidden_pci_reason(lqos_setup::port_class::driver_of_bdf(&bdf).as_deref(), role);
+            reasons.push(format!("{bdf}: {reason}"));
+        }
+    }
+    reasons
+}
+
+/// True when a PCI function has a kernel netdev: `<dev>/net` for most NICs, or
+/// `<dev>/virtioN/net` for virtio, whose netdev hangs off the virtio device one
+/// level down. Missing the virtio case listed every virtio NIC as "created no
+/// network interface".
+pub fn pci_has_netdev(dev: &Path) -> bool {
+    if dev.join("net").exists() {
+        return true;
+    }
+    std::fs::read_dir(dev)
+        .map(|entries| {
+            entries.flatten().any(|entry| {
+                entry.file_name().to_string_lossy().starts_with("virtio")
+                    && entry.path().join("net").exists()
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Card #2 (pure): why a PCI network function without a netdev is not offered.
+pub fn hidden_pci_reason(driver: Option<&str>, pair_role: Option<&str>) -> String {
+    match driver {
+        Some(d) if lqos_setup::nic_bind::is_dpdk_driver(d) && pair_role.is_some() => format!(
+            "bound to DPDK ({d}) as the bridge's {} port, but lqos.conf names no \
+             interface for it; use \"Release bound ports\" below to choose ports \
+             again",
+            pair_role.unwrap_or_default()
+        ),
+        Some(d) if lqos_setup::nic_bind::is_dpdk_driver(d) => format!(
+            "bound to DPDK ({d}) and not in the configured pair; release it with \
+             `sudo lqos_setup bind-nics --unbind` to select it"
+        ),
+        Some(d) => format!("driver {d} created no network interface (see `dmesg`)"),
+        None => "no kernel driver loaded (see `dmesg`; for Intel 82599/X520, an \
+                 unsupported SFP+ module is a common cause)"
+            .to_string(),
+    }
+}
+
+/// Card #3 (pure): the default `(to_internet, to_network)` for an empty config:
+/// two DIFFERENT interfaces when there are at least two.
+pub fn default_bridge_pair(interfaces: &[InterfaceOption]) -> Option<(String, String)> {
+    let first = interfaces.first()?.name.clone();
+    let second = interfaces
+        .iter()
+        .find(|o| o.name != first)
+        .map(|o| o.name.clone())
+        .unwrap_or_else(|| first.clone());
+    Some((first, second))
 }
 
 pub(crate) fn interface_supports_lqos(interface: &str) -> anyhow::Result<()> {
@@ -186,17 +363,25 @@ fn build_interface_list(
 fn build_layout() -> LinearLayout {
     let bridge_mode = CURRENT_CONFIG.lock().bridge_mode;
     match bridge_mode {
-        BridgeMode::Linux | BridgeMode::XDP => {
+        BridgeMode::Linux => {
             let interfaces = get_interface_options().expect("Failed to get interfaces");
 
-            // If the configuration has empty interface fields, set them to the first available interface
-            {
+            // Empty fields default to two DIFFERENT interfaces (card #3).
+            if let Some((wan, lan)) = default_bridge_pair(&interfaces) {
                 let mut config = CURRENT_CONFIG.lock();
-                if config.to_internet.is_empty() && !interfaces.is_empty() {
-                    config.to_internet = interfaces[0].name.clone();
+                if config.to_internet.is_empty() {
+                    config.to_internet = wan;
                 }
-                if config.to_network.is_empty() && !interfaces.is_empty() {
-                    config.to_network = interfaces[0].name.clone();
+                if config.to_network.is_empty() {
+                    config.to_network = if lan != config.to_internet {
+                        lan
+                    } else {
+                        interfaces
+                            .iter()
+                            .map(|o| o.name.clone())
+                            .find(|n| *n != config.to_internet)
+                            .unwrap_or(lan)
+                    };
                 }
             }
 
@@ -319,13 +504,214 @@ fn build_layout() -> LinearLayout {
 
 pub fn interface_menu(s: &mut Cursive) {
     get_interfaces().expect("Failed to get interfaces");
+    let hidden = hidden_interface_reasons();
+    let mut body = LinearLayout::vertical().child(build_layout());
+    if !hidden.is_empty() {
+        body.add_child(TextView::new("\nNot shown:"));
+        for line in hidden {
+            body.add_child(TextView::new(format!("  {line}")));
+        }
+    }
+    let any_bound = bound_facts().ports.iter().any(|(_, _, driver, _)| {
+        driver
+            .as_deref()
+            .is_some_and(lqos_setup::nic_bind::is_dpdk_driver)
+    });
+    let mut dialog = Dialog::around(body).title("Select Interfaces");
+    if any_bound {
+        // Card #224 follow-up #3: re-selecting ports on a bound box needs the
+        // ports handed back to the kernel first. Offer it here, in one step.
+        dialog.add_button("Release bound ports", confirm_release_ports);
+    }
     s.add_layer(
-        Dialog::around(build_layout())
-            .title("Select Interfaces")
+        dialog
             .button("OK", |s| {
+                // Card #3: refuse a same-port two-port bridge right here.
+                let same = {
+                    let config = CURRENT_CONFIG.lock();
+                    !matches!(config.bridge_mode, BridgeMode::Single)
+                        && !config.to_internet.is_empty()
+                        && config.to_internet == config.to_network
+                };
+                if same {
+                    s.add_layer(Dialog::info(
+                        "'To Internet' and 'To Network' are the same interface. A two-port \
+                         bridge needs two different interfaces.",
+                    ));
+                    return;
+                }
                 s.pop_layer();
-                crate::preview_selected_network_mode(s);
             })
             .full_screen(),
     );
 }
+
+/// Ask before stopping the bridge: releasing the ports stops shaping until the
+/// operator saves a selection and the bridge restarts.
+fn confirm_release_ports(s: &mut Cursive) {
+    s.add_layer(
+        Dialog::around(TextView::new(
+            "Release the dataplane ports so you can choose different ones?\n\n\
+             This stops libreqos-bridge (traffic is NOT shaped until setup is saved \
+             and the bridge starts again) and hands both ports back to their kernel \
+             drivers. They then appear in the list under their normal names.",
+        ))
+        .title("Release bound ports")
+        .button("Cancel", |s| {
+            s.pop_layer();
+        })
+        .button("Release", |s| {
+            s.pop_layer();
+            let report = release_bound_ports();
+            s.add_layer(
+                Dialog::around(TextView::new(report).scrollable())
+                    .title("Release bound ports")
+                    .button("OK", |s| {
+                        // Reopen the menu so the released ports are listed.
+                        s.pop_layer();
+                        s.pop_layer();
+                        interface_menu(s);
+                    }),
+            );
+        }),
+    );
+}
+
+/// Stop the bridge, then run this binary's own `bind-nics --unbind` (the one
+/// restore path, with its original-driver precedence). Returns a report.
+///
+/// The unbind runs ONLY after the bridge stopped: pulling a port from under a
+/// running DPDK process can hang the device (review finding 2).
+fn release_bound_ports() -> String {
+    let stop = Command::new("systemctl")
+        .args(["stop", "libreqos-bridge.service"])
+        .output();
+    let mut report = match stop {
+        Ok(out) if out.status.success() => String::from("Stopped libreqos-bridge.\n"),
+        Ok(out) => return release_stop_failed(&String::from_utf8_lossy(&out.stderr)),
+        Err(err) => return release_stop_failed(&format!("unable to run systemctl: {err}")),
+    };
+    let exe = std::env::current_exe().unwrap_or_else(|_| "lqos_setup".into());
+    match Command::new(exe).args(["bind-nics", "--unbind"]).output() {
+        Ok(out) => {
+            report.push_str(String::from_utf8_lossy(&out.stdout).trim());
+            report.push('\n');
+            report.push_str(String::from_utf8_lossy(&out.stderr).trim());
+            if out.status.success() {
+                report.push_str("\nPorts released. Choose the new ports, then save setup.");
+            } else {
+                report.push_str(RELEASE_UNBIND_FAILED);
+            }
+        }
+        Err(err) => {
+            report.push_str(&format!("Unable to run bind-nics --unbind: {err}"));
+            report.push_str(RELEASE_UNBIND_FAILED);
+        }
+    }
+    report
+}
+
+/// The bridge is stopped but the unbind did not finish: say exactly that.
+const RELEASE_UNBIND_FAILED: &str = "\nRelease failed. libreqos-bridge is stopped, and a port \
+may already be back on its kernel driver. See the messages above. To go back to \
+shaping without changing ports: sudo systemctl start libreqos-bridge";
+
+/// The report when the bridge did not stop. Nothing was unbound.
+fn release_stop_failed(detail: &str) -> String {
+    format!(
+        "systemctl stop libreqos-bridge failed: {}\n\nThe ports were NOT released: they \
+         stay bound while the bridge may still be using them. Nothing was changed. Check \
+         'systemctl status libreqos-bridge', then try again.",
+        detail.trim()
+    )
+}
+
+#[cfg(test)]
+mod bound_port_tests {
+    //! Card setup_bound_ports_and_boot_gate #1-#3 (pure decisions).
+    use super::{
+        BoundFacts, InterfaceOption, bound_interface_options, default_bridge_pair,
+        hidden_pci_reason, pci_has_netdev,
+    };
+
+    fn facts(wan_drv: Option<&str>, names: bool) -> BoundFacts {
+        BoundFacts {
+            ports: vec![
+                (
+                    "WAN",
+                    "0000:65:00.0".into(),
+                    wan_drv.map(str::to_string),
+                    names.then(|| "enp101s0f0".to_string()),
+                ),
+                (
+                    "LAN",
+                    "0000:65:00.1".into(),
+                    Some("vfio-pci".into()),
+                    names.then(|| "enp101s0f1".to_string()),
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_vfio_bound_configured_pair_is_offered_and_labelled() {
+        let opts = bound_interface_options(&facts(Some("vfio-pci"), true));
+        let names: Vec<_> = opts.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["enp101s0f0", "enp101s0f1"]);
+        assert!(opts[0].label.contains("bound to DPDK (WAN, 0000:65:00.0"), "{}", opts[0].label);
+    }
+
+    #[test]
+    fn a_kernel_bound_or_unnamed_port_is_not_offered_as_bound() {
+        // Still on its kernel driver: the live list offers it, not this one.
+        let opts = bound_interface_options(&facts(Some("ixgbe"), true));
+        assert_eq!(opts.len(), 1, "only the vfio LAN");
+        // Cold/first-tick: bound, but no lqos.conf names -> nothing to offer.
+        assert!(bound_interface_options(&facts(Some("vfio-pci"), false)).is_empty());
+        assert!(bound_interface_options(&BoundFacts::default()).is_empty());
+    }
+
+    #[test]
+    fn hidden_reasons_name_the_cause() {
+        assert!(hidden_pci_reason(Some("vfio-pci"), Some("WAN")).contains("bridge's WAN port"));
+        assert!(hidden_pci_reason(Some("vfio-pci"), None).contains("bind-nics --unbind"));
+        assert!(hidden_pci_reason(None, None).contains("SFP+"));
+        assert!(hidden_pci_reason(Some("ixgbe"), None).contains("no network interface"));
+    }
+
+    fn opt(name: &str) -> InterfaceOption {
+        InterfaceOption {
+            name: name.into(),
+            label: name.into(),
+        }
+    }
+
+    #[test]
+    fn defaults_pick_two_different_ports() {
+        assert_eq!(
+            default_bridge_pair(&[opt("a"), opt("b")]),
+            Some(("a".into(), "b".into()))
+        );
+        assert_eq!(default_bridge_pair(&[opt("a")]), Some(("a".into(), "a".into())));
+        assert_eq!(default_bridge_pair(&[]), None);
+    }
+
+    /// A virtio NIC's netdev is `<dev>/virtio0/net`; a plain NIC's is
+    /// `<dev>/net`; a bound port has neither.
+    #[test]
+    fn virtio_netdevs_are_found_one_level_down() {
+        let root = std::env::temp_dir().join(format!("lqos-netdev-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let virtio = root.join("0000:00:13.0");
+        std::fs::create_dir_all(virtio.join("virtio1/net/ens19")).unwrap();
+        let plain = root.join("0000:65:00.0");
+        std::fs::create_dir_all(plain.join("net/enp101s0f0")).unwrap();
+        let bound = root.join("0000:65:00.1");
+        std::fs::create_dir_all(&bound).unwrap();
+        assert!(pci_has_netdev(&virtio));
+        assert!(pci_has_netdev(&plain));
+        assert!(!pci_has_netdev(&bound));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+

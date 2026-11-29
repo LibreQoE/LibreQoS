@@ -1806,6 +1806,7 @@ mod supervision_tests {
                     boots: 0,
                     last_boot_unix: 0,
                     tier_counts: std::collections::BTreeMap::new(),
+                    ports: Vec::new(),
                 })
                 .unwrap();
         });
@@ -2232,6 +2233,8 @@ mod capture_tests {
                             drop_pkts: 4,
                             drop_pkts_queue_full: 1,
                             aqm_marks: 2,
+                            refused_pkts: 0,
+                            refused_bytes: 0,
                         },
                         upload: crate::QdiscDirectionRow::default(),
                         rtt_histogram: crate::RttHistogram(histogram),

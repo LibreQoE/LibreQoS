@@ -302,15 +302,39 @@ pub fn derive_capacity(
         .or(policy.model.as_deref());
     let factor = policy.factor_for(model);
     let usable_factor = factor.is_finite() && factor > 0.0;
-    if usable_factor
-        && let Some(phy) = radio
+    if usable_factor {
+        let tx_phy = radio
+            .and_then(|radio| radio.tx_phy_mbps)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        let rx_phy = radio
+            .and_then(|radio| radio.rx_phy_mbps)
+            .filter(|value| value.is_finite() && *value > 0.0);
+        if tx_phy.is_some() || rx_phy.is_some() {
+            let download_mbps = tx_phy.or(rx_phy).map(|v| v * factor);
+            let upload_mbps = rx_phy.or(tx_phy).map(|v| v * factor);
+            let mbps = match (download_mbps, upload_mbps) {
+                (Some(dl), Some(ul)) => Some(dl.min(ul)),
+                (dl, ul) => dl.or(ul),
+            };
+            return CapacityDerivation {
+                mbps,
+                download_mbps,
+                upload_mbps,
+                source: CapacitySource::Phy,
+            };
+        }
+        if let Some(phy) = radio
             .and_then(|radio| radio.phy_mbps)
             .filter(|value| value.is_finite() && *value > 0.0)
-    {
-        return CapacityDerivation {
-            mbps: Some(phy * factor),
-            source: CapacitySource::Phy,
-        };
+        {
+            let scaled = phy * factor;
+            return CapacityDerivation {
+                mbps: Some(scaled),
+                download_mbps: Some(scaled),
+                upload_mbps: Some(scaled),
+                source: CapacitySource::Phy,
+            };
+        }
     }
     let max_downlink = stations
         .iter()
@@ -322,8 +346,11 @@ pub fn derive_capacity(
         .filter(|rate| *rate > 0)
         .max();
     if usable_factor && let Some(rate) = max_downlink {
+        let scaled = rate as f64 * factor;
         return CapacityDerivation {
-            mbps: Some(rate as f64 * factor),
+            mbps: Some(scaled),
+            download_mbps: Some(scaled),
+            upload_mbps: Some(scaled),
             source: CapacitySource::PerSmRate,
         };
     }
@@ -333,11 +360,15 @@ pub fn derive_capacity(
     {
         return CapacityDerivation {
             mbps: Some(rate),
+            download_mbps: Some(rate),
+            upload_mbps: Some(rate),
             source: CapacitySource::Crm,
         };
     }
     CapacityDerivation {
         mbps: None,
+        download_mbps: None,
+        upload_mbps: None,
         source: CapacitySource::Unknown,
     }
 }
@@ -1878,6 +1909,14 @@ fn map_detail(
                     .get("phy_mbps")
                     .and_then(FieldValue::as_f64)
                     .filter(|value| value.is_finite()),
+                tx_phy_mbps: fields
+                    .get("tx_phy_mbps")
+                    .and_then(FieldValue::as_f64)
+                    .filter(|value| value.is_finite()),
+                rx_phy_mbps: fields
+                    .get("rx_phy_mbps")
+                    .and_then(FieldValue::as_f64)
+                    .filter(|value| value.is_finite()),
                 provenance: vec![Source::SnmpVendor],
             };
             let has_value = radio.model.is_some()
@@ -1886,7 +1925,86 @@ fn map_detail(
                 || radio.sm_count.is_some()
                 || radio.tx_power_dbm.is_some()
                 || radio.lan_speed_mbps.is_some()
-                || radio.phy_mbps.is_some();
+                || radio.phy_mbps.is_some()
+                || radio.tx_phy_mbps.is_some()
+                || radio.rx_phy_mbps.is_some();
+            if !has_value {
+                return Ok(false);
+            }
+            details.radio = Some(radio);
+            Ok(true)
+        }
+        ("radio", Read::Table { .. }) => {
+            let table_rows = rows(&result.data);
+            let mut model = None;
+            let mut frequency_mhz = None;
+            let mut channel_width_mhz = None;
+            let mut tx_power_dbm = None;
+            let mut phy_sum = 0.0_f64;
+            let mut phy_any = false;
+            let mut tx_sum = 0.0_f64;
+            let mut tx_any = false;
+            let mut rx_sum = 0.0_f64;
+            let mut rx_any = false;
+            for fields in table_rows {
+                if model.is_none() {
+                    model = fields.get("model").map(FieldValue::text);
+                }
+                if frequency_mhz.is_none() {
+                    frequency_mhz = fields.get("frequency_mhz").and_then(FieldValue::as_u32);
+                }
+                if channel_width_mhz.is_none() {
+                    channel_width_mhz = fields
+                        .get("channel_width_mhz")
+                        .and_then(FieldValue::as_u32);
+                }
+                if tx_power_dbm.is_none() {
+                    tx_power_dbm = fields.get("tx_power_dbm").and_then(FieldValue::as_i64);
+                }
+                if let Some(v) = fields
+                    .get("phy_mbps")
+                    .and_then(FieldValue::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    phy_sum += v;
+                    phy_any = true;
+                }
+                if let Some(v) = fields
+                    .get("tx_phy_mbps")
+                    .and_then(FieldValue::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    tx_sum += v;
+                    tx_any = true;
+                }
+                if let Some(v) = fields
+                    .get("rx_phy_mbps")
+                    .and_then(FieldValue::as_f64)
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                {
+                    rx_sum += v;
+                    rx_any = true;
+                }
+            }
+            let radio = RadioDetails {
+                model,
+                frequency_mhz,
+                channel_width_mhz,
+                sm_count: None,
+                tx_power_dbm,
+                lan_speed_mbps: None,
+                phy_mbps: phy_any.then_some(phy_sum),
+                tx_phy_mbps: tx_any.then_some(tx_sum),
+                rx_phy_mbps: rx_any.then_some(rx_sum),
+                provenance: vec![Source::SnmpVendor],
+            };
+            let has_value = radio.model.is_some()
+                || radio.frequency_mhz.is_some()
+                || radio.channel_width_mhz.is_some()
+                || radio.tx_power_dbm.is_some()
+                || radio.phy_mbps.is_some()
+                || radio.tx_phy_mbps.is_some()
+                || radio.rx_phy_mbps.is_some();
             if !has_value {
                 return Ok(false);
             }

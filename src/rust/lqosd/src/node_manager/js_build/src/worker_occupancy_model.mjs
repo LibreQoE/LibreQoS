@@ -20,6 +20,9 @@ export const PHASE_COLORS = {
     dequeue: "danger",
     TX: "primary",
     handoff: "info",
+    // The scheduler's HTB select walk: where a blocked worker burns its
+    // cycles re-scanning (Muhammed 2026-11-27), so it must be visible.
+    select: "warning",
 };
 
 // The stable bridge phase order (stats.rs PHASE_NAMES).
@@ -32,11 +35,14 @@ export const PHASE_NAMES = [
 // 74t171 phase-label fix: the names follow the CODE semantics (the bridge's
 // Phase enum), not the enum's stale names: Phase::Dissect (worker_loop
 // 1807/1850/1904) wraps the leaf/CAKE/FIFO ENQUEUE + AQM; the true packet
-// dissect/classify is inside Phase::Rx (worker_loop:1561). Phase::Select and
-// Phase::Leaf are never recorded; they contribute 0.
+// dissect/classify is inside Phase::Rx (worker_loop:1561). Phase::Select (2)
+// IS recorded (the HTB select walk; it was omitted here, so a worker that spent
+// 90% of its time in select showed a bar of the other 10% only); Phase::Leaf
+// (4) is recorded inside the enqueue group.
 export const PHASE_STACK_GROUPS = [
     {name: "RX", indices: [0]},
     {name: "enqueue", indices: [1, 4]},
+    {name: "select", indices: [2]},
     {name: "release", indices: [3]},
     {name: "dequeue", indices: [6, 7]},
     {name: "TX", indices: [5]},
@@ -57,6 +63,8 @@ function phaseLabel(name) {
         return t("cpu_workers.phase.dequeue");
     case "TX":
         return t("cpu_workers.phase.tx");
+    case "select":
+        return t("cpu_workers.phase.select");
     default:
         return t("cpu_workers.phase.handoff");
     }
@@ -185,8 +193,55 @@ export function normalizeWorkerRows(workers) {
             cyclesPerBusyLap: toNumber(row?.cycles_per_busy_lap, 0),
             phases: normalizePhaseStack(row?.phase_cycles),
             color: occupancyColor(live),
+            // Hot-core triage rank 1 (cumulative counters; rates come from
+            // `workerRates` over two reads). Absent on an older bridge.
+            rxPkts: sumPair(row?.rx_pkts),
+            handoffOutPkts: toNumber(row?.handoff_enqueued_pkts, 0),
+            handoffInPkts: toNumber(row?.handoff_dequeued_pkts, 0),
+            backlogMax: toNumber(row?.backlog_max, 0),
+            activeClasses: row?.active_classes === undefined ? null : toNumber(row.active_classes, 0),
+            rxQueues: (Array.isArray(row?.rx_queues) ? row.rx_queues : []).map((queue) => ({
+                queueId: toNumber(queue?.queue_id, null),
+                downloadPkts: toNumber(queue?.download_pkts, 0),
+                uploadPkts: toNumber(queue?.upload_pkts, 0),
+            })),
         };
     });
+}
+
+function sumPair(value) {
+    return Array.isArray(value) ? value.reduce((sum, item) => sum + toNumber(item, 0), 0) : 0;
+}
+
+/// Hot-core triage rank 1: per-second rates from two successive normalized
+/// reads (`{atMs, rows}`). `null` when there is no previous read, no elapsed
+/// time, or a counter went backwards (a bridge restart) — never a fake zero.
+export function workerRates(previous, current) {
+    if (!previous || !current) return null;
+    const dt = (toNumber(current.atMs, 0) - toNumber(previous.atMs, 0)) / 1000;
+    if (!(dt > 0)) return null;
+    const before = new Map((previous.rows || []).map((row) => [row.queueId, row]));
+    const rates = new Map();
+    for (const row of current.rows || []) {
+        const old = before.get(row.queueId);
+        if (!old) continue;
+        const delta = (now, then) => (now >= then ? (now - then) / dt : null);
+        const oldQueues = new Map((old.rxQueues || []).map((queue) => [queue.queueId, queue]));
+        rates.set(row.queueId, {
+            rxPps: delta(row.rxPkts, old.rxPkts),
+            handoffInPps: delta(row.handoffInPkts, old.handoffInPkts),
+            handoffOutPps: delta(row.handoffOutPkts, old.handoffOutPkts),
+            queues: (row.rxQueues || []).map((queue) => {
+                const was = oldQueues.get(queue.queueId) ?? {downloadPkts: 0, uploadPkts: 0};
+                return {
+                    queueId: queue.queueId,
+                    downloadPps: delta(queue.downloadPkts, was.downloadPkts),
+                    uploadPps: delta(queue.uploadPkts, was.uploadPkts),
+                };
+            }),
+        });
+    }
+    return rates;
 }
 
 /// 74t171 rework: the per-core STACKED bar — the busy fraction split by the

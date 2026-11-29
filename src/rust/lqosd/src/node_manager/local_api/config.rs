@@ -1,5 +1,4 @@
 use crate::node_manager::auth::LoginResult;
-use crate::node_manager::local_api::network_mode::NetworkModeInspection;
 use crate::node_manager::runtime_onboarding::RuntimeOnboardingState;
 use crate::shaping_runtime::ShapingRuntimeStatus;
 use axum::Extension;
@@ -59,6 +58,30 @@ pub struct VispSecretState {
 pub struct SonarSecretState {
     #[serde(default)]
     pub sonar_api_key: bool,
+    #[serde(default)]
+    pub snmp_community: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct WispGateSecretState {
+    #[serde(default)]
+    pub wispgate_api_token: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApPollingSecretState {
+    #[serde(default)]
+    pub community: bool,
+    #[serde(default)]
+    pub v3_auth_pass: bool,
+    #[serde(default)]
+    pub v3_priv_pass: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct InfluxDbSecretState {
+    #[serde(default)]
+    pub token: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -95,6 +118,12 @@ pub struct ConfigSecretState {
     pub powercode_integration: PowercodeSecretState,
     #[serde(default)]
     pub local_api: LocalApiSecretState,
+    #[serde(default)]
+    pub wispgate_integration: WispGateSecretState,
+    #[serde(default)]
+    pub ap_polling: ApPollingSecretState,
+    #[serde(default)]
+    pub influxdb: InfluxDbSecretState,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -123,6 +152,30 @@ pub struct VispSecretClearRequest {
 pub struct SonarSecretClearRequest {
     #[serde(default)]
     pub sonar_api_key: bool,
+    #[serde(default)]
+    pub snmp_community: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct WispGateSecretClearRequest {
+    #[serde(default)]
+    pub wispgate_api_token: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApPollingSecretClearRequest {
+    #[serde(default)]
+    pub community: bool,
+    #[serde(default)]
+    pub v3_auth_pass: bool,
+    #[serde(default)]
+    pub v3_priv_pass: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct InfluxDbSecretClearRequest {
+    #[serde(default)]
+    pub token: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -151,6 +204,157 @@ pub struct ConfigSecretClearRequest {
     pub netzur_integration: NetzurSecretClearRequest,
     #[serde(default)]
     pub powercode_integration: PowercodeSecretClearRequest,
+    #[serde(default)]
+    pub wispgate_integration: WispGateSecretClearRequest,
+    #[serde(default)]
+    pub ap_polling: ApPollingSecretClearRequest,
+    #[serde(default)]
+    pub influxdb: InfluxDbSecretClearRequest,
+}
+
+/// One dataplane port as the bridge sees it: the effective BDF from the bridge's
+/// env files (systemd order, `lqos_config::bridge_env`) and the PCI function's
+/// current driver. Read-only facts for the interface page (card #224 #1/#2).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct DataplanePortView {
+    /// `WAN` or `LAN`.
+    pub role: String,
+    /// The PCI address (BDF).
+    pub bdf: String,
+    /// The current kernel/DPDK driver, if any.
+    pub driver: Option<String>,
+    /// Whether the port is held by a DPDK driver.
+    pub bound_to_dpdk: bool,
+    /// lqos-74t.207.2: the operator's name for this port (`[port_aliases]`).
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// NIC vendor from `pci.ids` (or the hex vendor id when unknown).
+    #[serde(default)]
+    pub vendor: Option<String>,
+    /// NIC model from `pci.ids` (or the hex device id when unknown).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Link carrier up, from the bridge's last health report (`None` when the
+    /// bridge has not reported this port).
+    #[serde(default)]
+    pub link_up: Option<bool>,
+    /// DPDK's link text, e.g. "Link up at 10000 Mbps FDX Autoneg".
+    #[serde(default)]
+    pub link_text: Option<String>,
+    /// The port's own MAC address.
+    #[serde(default)]
+    pub mac: Option<String>,
+}
+
+/// The bridge's last reported link state for `bdf` (matched on the ethdev
+/// name, which is the PCI address for a PCI port).
+fn bridge_port_health(bdf: &str) -> Option<analytics_ipc::PortHealth> {
+    let status = crate::bridge_supervisor::bridge_health_status();
+    let report = status.as_ref().as_ref()?.report.as_ref()?;
+    report
+        .ports
+        .iter()
+        .find(|port| port.name.eq_ignore_ascii_case(bdf))
+        .cloned()
+}
+
+/// The `pci.ids` locations shipped by `hwdata` / `pciutils` on Debian/Ubuntu.
+const PCI_IDS_PATHS: [&str; 2] = ["/usr/share/misc/pci.ids", "/usr/share/hwdata/pci.ids"];
+
+/// Reads a sysfs PCI id file (`0x8086`) as four lowercase hex digits.
+fn sysfs_pci_id(bdf: &str, file: &str) -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/sys/bus/pci/devices/{bdf}/{file}")).ok()?;
+    let id = raw.trim().trim_start_matches("0x").to_ascii_lowercase();
+    (id.len() == 4 && id.chars().all(|c| c.is_ascii_hexdigit())).then_some(id)
+}
+
+/// Vendor and device names for `vendor:device` from a `pci.ids` text. Vendor
+/// lines start in column 0 (`8086  Intel Corporation`); device lines under
+/// it start with one tab (`\t1572  Ethernet Controller X710 for 10GbE SFP+`).
+fn pci_ids_lookup(text: &str, vendor: &str, device: &str) -> (Option<String>, Option<String>) {
+    let mut vendor_name = None;
+    let mut in_vendor = false;
+    for line in text.lines() {
+        if line.starts_with('#') || line.is_empty() {
+            continue;
+        }
+        if !line.starts_with('\t') {
+            if in_vendor {
+                break;
+            }
+            // `C xx  class` starts the class section; vendors end there.
+            if line.starts_with("C ") {
+                break;
+            }
+            if let Some(name) = line.strip_prefix(vendor).and_then(|rest| rest.strip_prefix("  ")) {
+                vendor_name = Some(name.trim().to_string());
+                in_vendor = true;
+            }
+            continue;
+        }
+        if in_vendor
+            && !line.starts_with("\t\t")
+            && let Some(name) = line[1..]
+                .strip_prefix(device)
+                .and_then(|rest| rest.strip_prefix("  "))
+        {
+            return (vendor_name, Some(name.trim().to_string()));
+        }
+    }
+    (vendor_name, None)
+}
+
+/// The NIC vendor and model for `bdf`, falling back to the hex ids.
+fn nic_identity(bdf: &str) -> (Option<String>, Option<String>) {
+    let (Some(vendor), Some(device)) = (sysfs_pci_id(bdf, "vendor"), sysfs_pci_id(bdf, "device"))
+    else {
+        return (None, None);
+    };
+    let text = PCI_IDS_PATHS
+        .iter()
+        .find_map(|path| std::fs::read_to_string(path).ok())
+        .unwrap_or_default();
+    let (vendor_name, model_name) = pci_ids_lookup(&text, &vendor, &device);
+    (
+        Some(vendor_name.unwrap_or_else(|| format!("PCI vendor {vendor}"))),
+        Some(model_name.unwrap_or_else(|| format!("device {device}"))),
+    )
+}
+
+/// The effective dataplane ports, WAN then LAN. A single-interface box records
+/// the same BDF in both keys; it is listed once.
+fn dataplane_ports(config: &Config) -> Vec<DataplanePortView> {
+    let mut ports: Vec<DataplanePortView> = Vec::new();
+    for (role, key) in [("WAN", "LQOS_DPDK_WAN_BDF"), ("LAN", "LQOS_DPDK_LAN_BDF")] {
+        let Some(bdf) = lqos_config::bridge_env::bridge_env_value(key) else {
+            continue;
+        };
+        if ports.iter().any(|p| p.bdf.eq_ignore_ascii_case(&bdf)) {
+            continue;
+        }
+        let driver = std::fs::read_link(format!("/sys/bus/pci/devices/{bdf}/driver"))
+            .ok()
+            .and_then(|target| target.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let bound_to_dpdk = driver
+            .as_deref()
+            .is_some_and(|d| matches!(d, "vfio-pci" | "uio_pci_generic" | "igb_uio"));
+        let alias = lqos_config::port_alias(&config.port_aliases, &bdf).map(str::to_string);
+        let (vendor, model) = nic_identity(&bdf);
+        let health = bridge_port_health(&bdf);
+        ports.push(DataplanePortView {
+            role: role.to_string(),
+            bdf,
+            driver,
+            bound_to_dpdk,
+            alias,
+            vendor,
+            model,
+            link_up: health.as_ref().map(|port| port.link_up),
+            link_text: health.as_ref().map(|port| port.link_text.clone()),
+            mac: health.and_then(|port| port.mac),
+        });
+    }
+    ports
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -160,13 +364,12 @@ pub struct ConfigView {
     pub secret_state: ConfigSecretState,
     #[serde(default)]
     pub shaping_status: ShapingRuntimeStatus,
-    #[serde(default)]
-    pub tunnel_circuits_status: crate::tunnel_circuits_ingest::TunnelCircuitsIngestStatus,
     /// 150 watcher status; 151 PR3 consumes this producer (one type).
     #[serde(default)]
     pub libreqos_network_status: crate::libreqos_network_ingest::LibreqosNetworkIngestStatus,
+    /// The bridge's effective WAN/LAN ports for the read-only interface page.
     #[serde(default)]
-    pub network_mode_inspection: NetworkModeInspection,
+    pub dataplane_ports: Vec<DataplanePortView>,
     #[serde(default)]
     pub runtime_onboarding: RuntimeOnboardingState,
     /// 151 source status. A source conflict is degraded state, not a load error.
@@ -220,6 +423,13 @@ fn redact_config_secrets(config: &mut Config) -> ConfigSecretState {
         redact_string_secret(&mut config.splynx_integration.api_secret);
     secret_state.sonar_integration.sonar_api_key =
         redact_string_secret(&mut config.sonar_integration.sonar_api_key);
+    secret_state.sonar_integration.snmp_community =
+        redact_string_secret(&mut config.sonar_integration.snmp_community);
+    secret_state.ap_polling.community = redact_string_secret(&mut config.ap_polling.community);
+    secret_state.ap_polling.v3_auth_pass =
+        redact_string_secret(&mut config.ap_polling.v3_auth_pass);
+    secret_state.ap_polling.v3_priv_pass =
+        redact_string_secret(&mut config.ap_polling.v3_priv_pass);
     secret_state.powercode_integration.powercode_api_key =
         redact_string_secret(&mut config.powercode_integration.powercode_api_key);
     secret_state.local_api.bearer_token =
@@ -237,7 +447,38 @@ fn redact_config_secrets(config: &mut Config) -> ConfigSecretState {
         secret_state.visp_integration.password = redact_string_secret(&mut visp.password);
     }
 
+    if let Some(wispgate) = config.wispgate_integration.as_mut() {
+        secret_state.wispgate_integration.wispgate_api_token =
+            redact_string_secret(&mut wispgate.wispgate_api_token);
+    }
+
+    if let Some(influxdb) = config.influxdb.as_mut() {
+        secret_state.influxdb.token = redact_string_secret(&mut influxdb.token);
+    }
+
     secret_state
+}
+
+/// Merges the secrets of an optional config section: a section the browser
+/// left out keeps the stored one, and a blank secret keeps the stored value
+/// unless the operator asked to clear it.
+fn merge_optional_section_secrets<T: Clone>(
+    existing: Option<&T>,
+    incoming: &mut Option<T>,
+    merge: impl Fn(&mut T, Option<&T>),
+) {
+    match (existing, incoming.as_mut()) {
+        (Some(existing_section), Some(incoming_section)) => {
+            merge(incoming_section, Some(existing_section));
+        }
+        (Some(existing_section), None) => {
+            let mut restored = existing_section.clone();
+            merge(&mut restored, Some(existing_section));
+            *incoming = Some(restored);
+        }
+        (None, Some(incoming_section)) => merge(incoming_section, None),
+        (None, None) => {}
+    }
 }
 
 fn merge_string_secret(incoming: &mut String, existing: &str, clear: bool) {
@@ -277,6 +518,50 @@ fn apply_secret_updates(
         &mut incoming.powercode_integration.powercode_api_key,
         &existing.powercode_integration.powercode_api_key,
         clear_secrets.powercode_integration.powercode_api_key,
+    );
+    merge_string_secret(
+        &mut incoming.sonar_integration.snmp_community,
+        &existing.sonar_integration.snmp_community,
+        clear_secrets.sonar_integration.snmp_community,
+    );
+    merge_string_secret(
+        &mut incoming.ap_polling.community,
+        &existing.ap_polling.community,
+        clear_secrets.ap_polling.community,
+    );
+    merge_string_secret(
+        &mut incoming.ap_polling.v3_auth_pass,
+        &existing.ap_polling.v3_auth_pass,
+        clear_secrets.ap_polling.v3_auth_pass,
+    );
+    merge_string_secret(
+        &mut incoming.ap_polling.v3_priv_pass,
+        &existing.ap_polling.v3_priv_pass,
+        clear_secrets.ap_polling.v3_priv_pass,
+    );
+    let wispgate_clear = clear_secrets.wispgate_integration.wispgate_api_token;
+    merge_optional_section_secrets(
+        existing.wispgate_integration.as_ref(),
+        &mut incoming.wispgate_integration,
+        |incoming_section, existing_section| {
+            merge_string_secret(
+                &mut incoming_section.wispgate_api_token,
+                existing_section.map_or("", |section| section.wispgate_api_token.as_str()),
+                wispgate_clear,
+            );
+        },
+    );
+    let influxdb_clear = clear_secrets.influxdb.token;
+    merge_optional_section_secrets(
+        existing.influxdb.as_ref(),
+        &mut incoming.influxdb,
+        |incoming_section, existing_section| {
+            merge_string_secret(
+                &mut incoming_section.token,
+                existing_section.map_or("", |section| section.token.as_str()),
+                influxdb_clear,
+            );
+        },
     );
     // Local API credentials are authoritative server state and may only be
     // changed by dedicated key-management requests.
@@ -405,10 +690,8 @@ pub fn get_config_data(login: LoginResult) -> Result<ConfigView, StatusCode> {
             };
             ConfigView {
                 shaping_status: crate::shaping_runtime::get_status(),
-                tunnel_circuits_status: crate::tunnel_circuits_ingest::get_status(),
                 libreqos_network_status: crate::libreqos_network_ingest::get_status(),
-                network_mode_inspection:
-                    crate::node_manager::local_api::network_mode::inspect_network_mode(&config),
+                dataplane_ports: dataplane_ports(&config),
                 runtime_onboarding:
                     crate::node_manager::runtime_onboarding::runtime_onboarding_state(),
                 config,
@@ -878,6 +1161,7 @@ pub async fn update_lqosd_config_data(
     if login != LoginResult::Admin {
         return Err("Unauthorized".to_string());
     }
+    lqos_config::validate_port_aliases(&config.port_aliases)?;
     let _guard = super::local_api_keys::lock_config_update().await;
     let existing =
         lqos_config::load_config().map_err(|_| "Unable to load the current config".to_string())?;
@@ -1098,6 +1382,46 @@ pub struct UserRequest {
     pub username: String,
     pub password: Option<String>,
     pub role: String,
+}
+
+#[cfg(test)]
+mod pci_ids_tests {
+    use super::pci_ids_lookup;
+
+    const SAMPLE: &str = "# comment\n\
+1af4  Red Hat, Inc.\n\
+\t1000  Virtio network device\n\
+\t\t1af4 0001  Virtio network device\n\
+8086  Intel Corporation\n\
+\t1572  Ethernet Controller X710 for 10GbE SFP+\n\
+\t1592  Ethernet Controller E810-C for QSFP\n\
+C 02  Network controller\n\
+\t00  Ethernet controller\n";
+
+    #[test]
+    fn known_vendor_and_device_resolve() {
+        assert_eq!(
+            pci_ids_lookup(SAMPLE, "8086", "1572"),
+            (
+                Some("Intel Corporation".to_string()),
+                Some("Ethernet Controller X710 for 10GbE SFP+".to_string())
+            )
+        );
+        assert_eq!(
+            pci_ids_lookup(SAMPLE, "1af4", "1000").1.as_deref(),
+            Some("Virtio network device")
+        );
+    }
+
+    #[test]
+    fn unknown_device_keeps_the_vendor_and_the_class_section_is_not_a_vendor() {
+        assert_eq!(
+            pci_ids_lookup(SAMPLE, "8086", "ffff"),
+            (Some("Intel Corporation".to_string()), None)
+        );
+        assert_eq!(pci_ids_lookup(SAMPLE, "02", "00"), (None, None));
+        assert_eq!(pci_ids_lookup("", "8086", "1572"), (None, None));
+    }
 }
 
 #[cfg(test)]
@@ -1411,6 +1735,86 @@ mod tests {
             "old-powercode"
         );
         assert_eq!(incoming.local_api, existing.local_api);
+    }
+
+    /// The SNMP communities, SNMPv3 passphrases, WispGate token and InfluxDB
+    /// token never reach the browser, and a save round-trip of the redacted
+    /// view keeps every one of them.
+    #[test]
+    fn snmp_wispgate_and_influx_secrets_are_redacted_and_survive_a_save() {
+        let mut existing = Config::default();
+        existing.sonar_integration.snmp_community = "sonar-community".to_string();
+        existing.ap_polling.community = "ap-community".to_string();
+        existing.ap_polling.v3_auth_pass = "auth-pass".to_string();
+        existing.ap_polling.v3_priv_pass = "priv-pass".to_string();
+        existing.wispgate_integration = Some(Default::default());
+        if let Some(wispgate) = existing.wispgate_integration.as_mut() {
+            wispgate.wispgate_api_token = "wispgate-token".to_string();
+            wispgate.wispgate_api_url = "https://wispgate.example".to_string();
+        }
+        existing.influxdb = Some(Default::default());
+        if let Some(influx) = existing.influxdb.as_mut() {
+            influx.token = "influx-token".to_string();
+        }
+
+        let mut view = existing.clone();
+        let state = redact_config_secrets(&mut view);
+        assert!(state.sonar_integration.snmp_community);
+        assert!(state.ap_polling.community);
+        assert!(state.ap_polling.v3_auth_pass);
+        assert!(state.ap_polling.v3_priv_pass);
+        assert!(state.wispgate_integration.wispgate_api_token);
+        assert!(state.influxdb.token);
+        let rendered = serde_json::to_string(&view).expect("config serializes");
+        for secret in [
+            "sonar-community",
+            "ap-community",
+            "auth-pass",
+            "priv-pass",
+            "wispgate-token",
+            "influx-token",
+        ] {
+            assert!(!rendered.contains(secret), "{secret} reached the view");
+        }
+
+        // Saving the redacted view untouched keeps every stored secret.
+        let mut saved = view.clone();
+        apply_secret_updates(&existing, &mut saved, &ConfigSecretClearRequest::default());
+        assert_eq!(saved.sonar_integration.snmp_community, "sonar-community");
+        assert_eq!(saved.ap_polling.community, "ap-community");
+        assert_eq!(saved.ap_polling.v3_auth_pass, "auth-pass");
+        assert_eq!(saved.ap_polling.v3_priv_pass, "priv-pass");
+        assert_eq!(
+            saved.wispgate_integration.as_ref().map(|w| w.wispgate_api_token.as_str()),
+            Some("wispgate-token")
+        );
+        assert_eq!(
+            saved.influxdb.as_ref().map(|i| i.token.as_str()),
+            Some("influx-token")
+        );
+
+        // A section the browser dropped keeps the stored one.
+        let mut dropped = view.clone();
+        dropped.wispgate_integration = None;
+        dropped.influxdb = None;
+        apply_secret_updates(&existing, &mut dropped, &ConfigSecretClearRequest::default());
+        assert_eq!(dropped.wispgate_integration, existing.wispgate_integration);
+        assert_eq!(dropped.influxdb, existing.influxdb);
+
+        // Replace and clear still work.
+        let mut changed = view.clone();
+        changed.ap_polling.community = "new-community".to_string();
+        let mut clear = ConfigSecretClearRequest::default();
+        clear.ap_polling.v3_priv_pass = true;
+        clear.wispgate_integration.wispgate_api_token = true;
+        apply_secret_updates(&existing, &mut changed, &clear);
+        assert_eq!(changed.ap_polling.community, "new-community");
+        assert!(changed.ap_polling.v3_priv_pass.is_empty());
+        assert_eq!(changed.ap_polling.v3_auth_pass, "auth-pass");
+        assert_eq!(
+            changed.wispgate_integration.as_ref().map(|w| w.wispgate_api_token.as_str()),
+            Some("")
+        );
     }
 
     #[test]

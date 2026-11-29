@@ -1,9 +1,10 @@
+<div class="lqos-page">
 <div class="row lqos-circuit-top-row align-items-stretch">
     <div class="col-12 col-lg-3">
-        <div class="lqos-circuit-panel">
-            <h5><i class="fa fa-user"></i> <span id="circuitName" class="redactable lqos-ellipsis-inline"></span></h5>
-            <div class="lqos-table-wrap">
-                <table class="lqos-table lqos-table-compact lqos-circuit-header-table">
+        <div class="lqos-circuit-panel lqos-circuit-summary-panel">
+            <h1 class="h5 lqos-circuit-title"><i class="fa fa-user"></i> <span id="circuitName" class="redactable lqos-ellipsis-inline"></span></h1>
+            <table class="lqos-table lqos-table-dense lqos-table-auto lqos-circuit-header-table">
+                <tbody>
                     <tr>
                         <td class="table-label-cell" data-i18n="common.table.parent">Parent</td>
                         <td class="table-value-cell"><a id="parentNode" class="redactable lqos-circuit-parent-link lqos-ellipsis-inline" href="#"></a></td>
@@ -36,12 +37,12 @@
                         <td class="table-label-cell">RTT</td>
                         <td class="table-value-cell">
                             <div class="form-check form-switch mb-0">
-                            <input class="form-check-input" type="checkbox" id="excludeRttToggle">
-                            <label class="form-check-label" for="excludeRttToggle" data-i18n="circuit.rtt.exclude">
-                                Exclude
-                                <span
-                                    class="ms-1 text-muted"
-                                    role="button"
+                                <input class="form-check-input" type="checkbox" id="excludeRttToggle">
+                                <label class="form-check-label" for="excludeRttToggle" data-i18n="circuit.rtt.exclude">
+                                    Exclude
+                                    <span
+                                        class="ms-1 text-body-secondary"
+                                        role="button"
                                         tabindex="0"
                                         aria-label="Exclude from RTT information" data-i18n-aria-label="circuit.rtt.exclude_aria"
                                         data-bs-toggle="tooltip"
@@ -52,15 +53,11 @@
                             </div>
                         </td>
                     </tr>
-                    <tr>
-                        <td colspan="2">
-                            <div class="d-flex align-items-center justify-content-between gap-2 flex-wrap">
-                                <div id="captureButton"></div>
-                                <div id="circuitAdminActions" class="text-end ms-auto"></div>
-                            </div>
-                        </td>
-                    </tr>
-                </table>
+                </tbody>
+            </table>
+            <div class="lqos-circuit-panel-actions">
+                <div id="captureButton"></div>
+                <div id="circuitAdminActions" class="text-end ms-auto"></div>
             </div>
         </div>
     </div>
@@ -106,7 +103,7 @@
         </button>
     </li>
     <li class="nav-item" role="presentation">
-        <button class="nav-link" id="sankey-tab" data-bs-toggle="tab" data-bs-target="#sankey" type="button" role="tab" aria-controls="profile" aria-selected="false" data-i18n="circuit.tab.sankey">
+        <button class="nav-link" id="sankey-tab" data-bs-toggle="tab" data-bs-target="#sankey" type="button" role="tab" aria-controls="sankey" aria-selected="false" data-i18n="circuit.tab.sankey">
             <i class="fa fa-map"></i> Flow Sankey <span id="activeFlowCount" class="badge">0</span>
         </button>
     </li>
@@ -116,17 +113,17 @@
         </button>
     </li>
     <li class="nav-item" role="presentation">
-        <button class="nav-link" id="traffic-tab" data-bs-toggle="tab" data-bs-target="#traffic" type="button" role="tab" aria-controls="contact" aria-selected="false" data-i18n="circuit.tab.traffic">
+        <button class="nav-link" id="traffic-tab" data-bs-toggle="tab" data-bs-target="#traffic" type="button" role="tab" aria-controls="traffic" aria-selected="false" data-i18n="circuit.tab.traffic">
             <i class="fa fa-table"></i> Traffic Flows <span id="trafficFlowCount" class="badge">0</span>
         </button>
     </li>
     <li class="nav-item" role="presentation">
-        <button class="nav-link" id="funnel-tab" data-bs-toggle="tab" data-bs-target="#funnel" type="button" role="tab" aria-controls="contact" aria-selected="false" data-i18n="circuit.tab.queue_tree">
+        <button class="nav-link" id="funnel-tab" data-bs-toggle="tab" data-bs-target="#funnel" type="button" role="tab" aria-controls="funnel" aria-selected="false" data-i18n="circuit.tab.queue_tree">
             <i class="fa fa-tree"></i> Queue Tree
         </button>
     </li>
     <li class="nav-item" role="presentation">
-        <button class="nav-link" id="cake-tab" data-bs-toggle="tab" data-bs-target="#cake" type="button" role="tab" aria-controls="contact" aria-selected="false" data-i18n="circuit.tab.queue_stats">
+        <button class="nav-link" id="cake-tab" data-bs-toggle="tab" data-bs-target="#cake" type="button" role="tab" aria-controls="cake" aria-selected="false" data-i18n="circuit.tab.queue_stats">
             <i class="fa fa-birthday-cake"></i> Queue Stats
         </button>
     </li>
@@ -234,7 +231,7 @@
             <div class="lqos-circuit-devices-header">
                 <div class="lqos-circuit-devices-header-copy">
                     <h5 data-i18n="common.table.devices"><i class="fa fa-server"></i> Devices</h5>
-                    <p class="text-muted small mb-0" data-i18n="circuit.devices.intro">Per-device live throughput, RTT, retransmits, and address inventory for this circuit.</p>
+                    <p class="text-body-secondary small mb-0" data-i18n="circuit.devices.intro">Per-device live throughput, RTT, retransmits, and address inventory for this circuit.</p>
                 </div>
             </div>
             <div class="row" id="devices">
@@ -248,60 +245,62 @@
         </div>
     </div>
     <div class="tab-pane fade" id="sankey" role="tabpanel" aria-labelledby="sankey-tab">
-        <div class="row">
-            <div class="col-12">
-                <div id="flowSankey" style="height: 600px; width: 1024px"></div>
+        <section class="lqos-panel">
+            <div class="lqos-panel-body">
+                <div id="flowSankey" style="height: 600px; width: 100%;"></div>
             </div>
-        </div>
+        </section>
     </div>
     <div class="tab-pane fade" id="top-asns" role="tabpanel" aria-labelledby="top-asns-tab">
-        <div class="row">
-            <div class="col-12" id="topAsnsTable">
+        <section class="lqos-panel">
+            <div class="lqos-panel-body" id="topAsnsTable">
                 <div class="lqos-loading-block lqos-loading-block-lg">
                     <i class="fa fa-spinner fa-spin"></i>
                     <span data-i18n="circuit.loading.asns">Loading ASN summary…</span>
                 </div>
             </div>
-        </div>
+        </section>
     </div>
     <div class="tab-pane fade" id="traffic" role="tabpanel" aria-labelledby="traffic-tab">
-        <div class="row">
-            <div class="col-12 d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-                <div class="d-inline-flex align-items-center">
-                    <input type="checkbox" id="hideSmallFlows" class="text-secondary">
-                    <label for="hideSmallFlows" class="ms-2" data-i18n="circuit.traffic.hide_small">Hide Small Flows</label>
+        <section class="lqos-panel">
+            <div class="lqos-panel-body d-flex flex-column gap-2">
+                <div class="lqos-toolbar">
+                    <div class="form-check mb-0">
+                        <input type="checkbox" id="hideSmallFlows" class="form-check-input">
+                        <label for="hideSmallFlows" class="form-check-label small" data-i18n="circuit.traffic.hide_small">Hide Small Flows</label>
+                    </div>
+                    <div class="d-inline-flex align-items-center gap-2 ms-auto">
+                        <label for="trafficPageSize" class="small text-body-secondary mb-0" data-i18n="circuit.traffic.rows">Rows</label>
+                        <select id="trafficPageSize" class="form-select form-select-sm w-auto">
+                            <option value="100" selected>100</option>
+                            <option value="250">250</option>
+                            <option value="500">500</option>
+                            <option value="1000">1000</option>
+                        </select>
+                        <button type="button" id="trafficPagePrev" class="btn btn-sm btn-outline-secondary">
+                            <i class="fa fa-chevron-left"></i>
+                        </button>
+                        <span id="trafficPageInfo" class="small text-body-secondary"></span>
+                        <button type="button" id="trafficPageNext" class="btn btn-sm btn-outline-secondary">
+                            <i class="fa fa-chevron-right"></i>
+                        </button>
+                    </div>
                 </div>
-                <div class="d-inline-flex align-items-center gap-2">
-                    <label for="trafficPageSize" class="small text-muted mb-0" data-i18n="circuit.traffic.rows">Rows</label>
-                    <select id="trafficPageSize" class="form-select form-select-sm w-auto">
-                        <option value="100" selected>100</option>
-                        <option value="250">250</option>
-                        <option value="500">500</option>
-                        <option value="1000">1000</option>
-                    </select>
-                    <button type="button" id="trafficPagePrev" class="btn btn-sm btn-outline-secondary">
-                        <i class="fa fa-chevron-left"></i>
-                    </button>
-                    <span id="trafficPageInfo" class="small text-muted"></span>
-                    <button type="button" id="trafficPageNext" class="btn btn-sm btn-outline-secondary">
-                        <i class="fa fa-chevron-right"></i>
-                    </button>
+                <div id="allTraffic">
+                    <div class="lqos-loading-block lqos-loading-block-lg">
+                        <i class="fa fa-spinner fa-spin"></i>
+                        <span data-i18n="circuit.loading.traffic">Loading traffic…</span>
+                    </div>
                 </div>
             </div>
-            <div class="col-12" id="allTraffic">
-                <div class="lqos-loading-block lqos-loading-block-lg">
-                    <i class="fa fa-spinner fa-spin"></i>
-                    <span data-i18n="circuit.loading.traffic">Loading traffic…</span>
-                </div>
-            </div>
-        </div>
+        </section>
     </div>
     <div class="tab-pane fade" id="funnel" role="tabpanel" aria-labelledby="funnel-tab">
         <div class="lqos-funnel-panel">
             <div class="lqos-funnel-header">
                 <div class="lqos-funnel-header-copy">
                     <h5 data-i18n="circuit.tab.queue_tree"><i class="fa fa-tree"></i> Queue Tree</h5>
-                    <p class="text-muted small mb-0" data-i18n="circuit.queue_tree.intro">Ancestor queue path from this circuit toward root, with live queue telemetry for each upstream node.</p>
+                    <p class="text-body-secondary small mb-0" data-i18n="circuit.queue_tree.intro">Ancestor queue path from this circuit toward root, with live queue telemetry for each upstream node.</p>
                 </div>
                 <div class="lqos-funnel-meta">
                     <span class="lqos-funnel-meta-pill" data-i18n="circuit.queue_tree.ancestor_path">Ancestor path</span>
@@ -322,7 +321,7 @@
             <div class="lqos-cake-header">
                 <div class="lqos-cake-header-copy">
                     <h5 data-i18n="circuit.tab.queue_stats"><i class="fa fa-birthday-cake"></i> Queue Stats</h5>
-                    <p class="text-muted small mb-0" data-i18n="circuit.cake.intro">Raw 1s scatter samples over the last 3 minutes. Hover any queue chart to inspect the same timestamp across all six charts.</p>
+                    <p class="text-body-secondary small mb-0" data-i18n="circuit.cake.intro">1-second samples over the last 3 minutes. Hover any cell to inspect the same timestamp across all metrics; click a cell for detail.</p>
                 </div>
                 <div class="lqos-cake-meta">
                     <span class="lqos-cake-meta-pill" data-i18n="circuit.cake.last_3_minutes">Last 3 minutes</span>
@@ -331,35 +330,8 @@
                 </div>
             </div>
             <div class="row g-3">
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel is-primary">
-                        <div id="cakeTraffic" style="height: 280px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel is-primary">
-                        <div id="cakeDelays" style="height: 280px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel is-primary">
-                        <div id="cakeBacklog" style="height: 280px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel">
-                        <div id="cakeQueueLength" style="height: 240px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel">
-                        <div id="cakeMarks" style="height: 240px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel">
-                        <div id="cakeDrops" style="height: 240px"></div>
-                    </div>
+                <div class="col-12">
+                    <div id="cakeMatrix"></div>
                 </div>
                 <div class="col-12">
                     <div class="lqos-cake-info-card">
@@ -373,7 +345,7 @@
                         </div>
                         <div class="lqos-cake-info-item">
                             <div class="lqos-cake-info-label" data-i18n="circuit.cake.interpretation">Interpretation</div>
-                            <div class="lqos-cake-info-value text-muted small" data-i18n="circuit.cake.interpretation_text">Download plots above zero, upload plots below zero. Tooltips always show absolute values with direction labels.</div>
+                            <div class="lqos-cake-info-value text-body-secondary small" data-i18n="circuit.cake.interpretation_text">Download plots above zero, upload plots below zero. Tooltips always show absolute values with direction labels.</div>
                         </div>
                     </div>
                 </div>
@@ -381,9 +353,7 @@
         </div>
     </div>
 </div>
-
-
-
+</div>
 
 <!-- E3: admin-action modals (rate edit + remove confirm). Backend
      endpoints re-check the Admin role; read-only users never see the

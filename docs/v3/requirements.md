@@ -16,11 +16,12 @@ LibreQoS v3 runs on a dedicated physical server or in a VM.
 
 ## CPU
 
-The DPDK bridge runs one worker per CPU core, and each worker polls its NIC
-queues continuously. Setup keeps two physical cores for the OS, `lqosd` and the
-bridge's control threads, and uses the rest for workers:
+The DPDK bridge runs one worker per available physical CPU core after
+reserving two cores for the OS, `lqosd`, and the bridge's control threads, and
+each worker polls its NIC queues continuously:
 
-`workers = min(physical cores − 2, NIC queues, target for the link rate)`
+`workers = min(physical cores − 2, NIC queues, target for the link rate)` (above
+1,070 Mbps the link target uses `ceil(link / 250)`).
 
 - **More physical cores mean more workers** and more capacity. Setup counts
   physical cores only; hyper-threads (SMT) are not used as workers.
@@ -40,10 +41,12 @@ quote the two together. See [Known limitations](known-limitations.md).
 
 ## Memory
 
-- The bridge needs **3072 × 2 MiB hugepages (6 GiB)**. The installer reserves
-  them; if it cannot, add `default_hugepagesz=2M hugepages=3072` to the kernel
-  command line and reboot. Preflight blocks when the pages are neither reserved
-  nor free to reserve.
+- The bridge needs at least **3072 × 2 MiB hugepages (6 GiB)**. At boot,
+  `libreqos-hugepages-numa` reserves hugepages on the dataplane NIC's NUMA node
+  (scaling up with circuit count: `min(75% RAM, max(6 GiB, circuits × 256 KiB))`)
+  and zeroes other nodes. If the initial reservation cannot succeed, add
+  `default_hugepagesz=2M hugepages=3072` to the kernel command line and reboot.
+  Preflight blocks when the pages are neither reserved nor free to reserve.
 - Add memory for the OS, `lqosd` and the WebUI on top of the hugepages.
 
 ## Network interfaces
@@ -56,15 +59,15 @@ quote the two together. See [Known limitations](known-limitations.md).
 - **Bonded dataplane interfaces are not supported.**
 - **AF_XDP is not supported.** v3 uses DPDK on the NICs below.
 
-Supported dataplane NIC families (the drivers preflight accepts):
+Supported dataplane NIC tiers (`lqos_setup` / `port_class.rs`):
 
-| Driver | NIC family | Examples |
+| Tier | Drivers | NIC families / Examples |
 |---|---|---|
-| `mlx5_core` | NVIDIA/Mellanox ConnectX-4 Lx and newer | ConnectX-4 Lx, ConnectX-5, ConnectX-6, ConnectX-7 |
-| `i40e` | Intel 700 series | X710, XL710, XXV710 |
-| `ice` | Intel 800 series | E810 |
-| `ixgbe` | Intel 10G | X520, X540, X550 |
-| `igb` | Intel 1G | I350 |
+| **Tier 1 (officially supported)** | `mlx5_core`, `i40e`, `ixgbe`, `virtio_net` | NVIDIA/Mellanox ConnectX-4 Lx / 5 / 6 / 7; Intel 700 series (X710, XL710, XXV710); Intel 10G (X520, X540, X550); modern virtio (`1af4:1041`) |
+| **Tier 2 (community DPDK PMD)** | `ice`, `igb`, `e1000e`, `vmxnet3`, `mlx4_core`, `ena`, `bnxt_en`, `qede`, `sfc` | Intel 800 series (E810), Intel 1G (I350), and other DPDK PCI PMDs — detected with a community-class notice |
+
+LibreQoS v3 is **DPDK-only**; NICs without a DPDK PMD are not supported for
+production.
 
 Intel often vendor-locks SFP+ modules; check module compatibility before you
 buy. Mellanox cards do not have this problem.
@@ -118,6 +121,23 @@ rate (total bits per second ÷ 8 ÷ average packet size) and compare that.
 **The power profile matters.** With the `eco` profile (frequency capped at
 65 %), the same host lost 16.6 % of download traffic at 40 Gbps where
 `balanced` lost 0.03 %. See [CPU power profile](power.md).
+
+## Capacity and scale planning
+
+Use these rules of thumb when sizing a new host:
+
+- **Core budget:** `workers = max(1, min(physical cores − 2, NIC queues, link target))`.
+  Reserve 2 physical cores for Linux, `lqosd`, and control threads, and plan
+  for **~2.5–3.2 Gbps per fast modern core** (or ~380k–400k pps/worker) under
+  production-like ISP traffic with CakeCore enabled.
+- **NIC queue ceiling:** A NIC with fewer RX/TX queues than your target worker
+  count caps the number of active workers regardless of CPU cores.
+- **Circuit headroom:** Memory and CPU scale with active shaped circuits.
+  Always leave at least 25–30 % peak-hour headroom for traffic growth, and
+  remember the fail-closed 1,000-circuit cap on unlicensed hosts (see
+  [Licensing, Backup, and Disaster Recovery](backup-restore-licensing.md)).
+- **Quote throughput with circuit count:** Always evaluate hardware specs
+  together with peak packet rate and active circuit count.
 
 ## Example hardware
 

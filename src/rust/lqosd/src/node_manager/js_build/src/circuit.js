@@ -30,12 +30,7 @@ import {
     validateRateInputs,
 } from "./circuit_admin_actions.mjs";
 import {sendWsRequest} from "./config/config_helper";
-import {CakeBacklog} from "./graphs/cake_backlog";
-import {CakeDelays} from "./graphs/cake_delays";
-import {CakeQueueLength} from "./graphs/cake_queue_length";
-import {CakeTraffic} from "./graphs/cake_traffic";
-import {CakeMarks} from "./graphs/cake_marks";
-import {CakeDrops} from "./graphs/cake_drops";
+import {CakeTinMatrix} from "./graphs/cake_tin_matrix";
 import {QueuingActivityWaveform} from "./graphs/queuing_activity_uplot";
 import {getNodeIdMap, linkToTreeNode} from "./executive_utils";
 import {loadConfig} from "./config/config_helper";
@@ -61,6 +56,8 @@ let circuit_id = decodeURI(params.id);
 let plan = null;
 let channelLink = null;
 let cakeChannel = null;
+let cakeNoDataTimeout = null;
+let cakeHasReceivedData = false;
 let pinger = null;
 let funnelSubscription = null;
 let speedometer = null;
@@ -80,7 +77,7 @@ let excludeRttToggle = null;
 let excludeRttLastValue = false;
 let excludeRttBusy = false;
 let latestCakeMsg = null;
-let cakeGraphs = null;
+let cakeMatrix = null;
 
 let cakeQueueUnavailable = false;
 let queueStatsMode = "live";
@@ -973,17 +970,9 @@ function updateCakeTabAvailability(msg) {
     return true;
 }
 
-function renderCakeStatusMessage(html) {
-    const cakeTab = document.getElementById("cake");
-    if (!cakeTab) {
-        return;
-    }
-    cakeTab.innerHTML = html;
-}
-
 function renderCakeGraphShell() {
     const cakeTab = document.getElementById("cake");
-    if (!cakeTab || document.getElementById("cakeBacklog")) {
+    if (!cakeTab || document.getElementById("cakeMatrix")) {
         return;
     }
     cakeTab.innerHTML = `
@@ -1000,35 +989,8 @@ function renderCakeGraphShell() {
                 </div>
             </div>
             <div class="row g-3">
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel is-primary">
-                        <div id="cakeTraffic" style="height: 280px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel is-primary">
-                        <div id="cakeDelays" style="height: 280px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel is-primary">
-                        <div id="cakeBacklog" style="height: 280px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel">
-                        <div id="cakeQueueLength" style="height: 240px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel">
-                        <div id="cakeMarks" style="height: 240px"></div>
-                    </div>
-                </div>
-                <div class="col-12 col-xl-4">
-                    <div class="lqos-cake-chart-panel">
-                        <div id="cakeDrops" style="height: 240px"></div>
-                    </div>
+                <div class="col-12">
+                    <div id="cakeMatrix"></div>
                 </div>
                 <div class="col-12">
                     <div class="lqos-cake-info-card">
@@ -1057,51 +1019,33 @@ function applyCakeMessage(msg) {
         return;
     }
     setQueueTypeDisplayFromKinds(msg.kind_down, msg.kind_up);
-    if (!cakeGraphs) {
+    $("#cakeQueueMemory").text(scaleNumber(msg.current_download.memory_used) + " / " + scaleNumber(msg.current_upload.memory_used));
+    if (!cakeMatrix) {
         return;
     }
-    $("#cakeQueueMemory").text(scaleNumber(msg.current_download.memory_used) + " / " + scaleNumber(msg.current_upload.memory_used));
-    cakeGraphs.backlog.update(msg);
-    resizeGraphIfVisible(cakeGraphs.backlog);
-    cakeGraphs.delays.update(msg);
-    resizeGraphIfVisible(cakeGraphs.delays);
-    cakeGraphs.queueLength.update(msg);
-    resizeGraphIfVisible(cakeGraphs.queueLength);
-    cakeGraphs.traffic.update(msg);
-    resizeGraphIfVisible(cakeGraphs.traffic);
-    cakeGraphs.marks.update(msg);
-    resizeGraphIfVisible(cakeGraphs.marks);
-    cakeGraphs.drops.update(msg);
-    resizeGraphIfVisible(cakeGraphs.drops);
+    cakeMatrix.update(msg);
 }
 
-function ensureCakeGraphs() {
+function ensureCakeMatrix() {
     const cakeTab = document.getElementById("cake");
-    if (!cakeTab || cakeGraphs || cakeQueueUnavailable || !isElementVisible(cakeTab)) {
+    if (!cakeTab || cakeQueueUnavailable) {
         return;
     }
-    runWhenRenderable(cakeTab, () => {
-        if (cakeGraphs || !hasRenderableSize(cakeTab)) {
-            return;
-        }
+    if (cakeMatrix) {
+        return;
+    }
+    if (!latestCakeMsg) {
+        showCakeWaitingMessage();
+        return;
+    }
+    if (!isElementVisible(cakeTab)) {
+        return;
+    }
+    if (!document.getElementById("cakeMatrix")) {
         renderCakeGraphShell();
-        cakeGraphs = {
-            backlog: new CakeBacklog("cakeBacklog"),
-            delays: new CakeDelays("cakeDelays"),
-            queueLength: new CakeQueueLength("cakeQueueLength"),
-            traffic: new CakeTraffic("cakeTraffic"),
-            marks: new CakeMarks("cakeMarks"),
-            drops: new CakeDrops("cakeDrops"),
-        };
-        const cakeChartInstances = Object.values(cakeGraphs)
-            .map((graph) => graph?.chart)
-            .filter(Boolean);
-        cakeChartInstances.forEach((chart) => {
-            chart.group = "circuitCakeQueueStats";
-        });
-        echarts.connect("circuitCakeQueueStats");
-        applyCakeMessage(latestCakeMsg);
-    });
+    }
+    cakeMatrix = new CakeTinMatrix("cakeMatrix");
+    cakeMatrix.update(latestCakeMsg);
 }
 
 function initTabLifecycle(parentNode) {
@@ -1151,11 +1095,19 @@ function initTabLifecycle(parentNode) {
                     return;
                 }
                 if (target === "#cake") {
-                    ensureCakeGraphs();
+                    startCakeSubscription();
+                    ensureCakeMatrix();
+                    cakeMatrix?.resume();
                     applyCakeMessage(latestCakeMsg);
                     syncCircuitDetailSubscriptions();
                 }
             });
+        });
+        tab.addEventListener("hidden.bs.tab", () => {
+            if (tab.getAttribute("data-bs-target") === "#cake") {
+                stopCakeSubscription();
+                cakeMatrix?.pause();
+            }
         });
     });
 
@@ -1786,17 +1738,17 @@ function formatQooScore(score0to100, fallback = "-") {
     }
     const clamped = Math.min(100, Math.max(0, Math.round(numeric)));
     const color = colorByQoqScore(clamped);
-    return "<span class='muted' style='color: " + color + "'>■</span>" + clamped;
+    return "<span class='lqos-metric-inline'><span class='lqos-dot' style='background-color: " + color + "'></span><span class='lqos-num'>" + clamped + "</span></span>";
 }
 
 function formatRttNanos(rttNanos) {
     const n = toNumber(rttNanos, 0);
     if (n === 0) {
-        return "<span class='muted' style='color: var(--bs-border-color)'>■</span>-";
+        return "<span class='lqos-metric-inline'><span class='lqos-dot' style='background-color: var(--bs-border-color)'></span><span class='lqos-num'>-</span></span>";
     }
     const rttInMs = n / 1000000;
     const color = colorByRttMs(rttInMs);
-    return "<span class='muted' style='color: " + color + "'>■</span>" + scaleNanos(n);
+    return "<span class='lqos-metric-inline'><span class='lqos-dot' style='background-color: " + color + "'></span><span class='lqos-num'>" + scaleNanos(n) + "</span></span>";
 }
 
 function formatRttPair(p50Nanos, p95Nanos) {
@@ -2033,9 +1985,8 @@ function renderTopAsnTab() {
     tableWrap.classList.add("lqos-table-wrap");
 
     const table = document.createElement("table");
-    table.classList.add("lqos-table", "lqos-table-tight", "lqos-circuit-traffic-table", "lqos-circuit-data-table");
-    const thead = document.createElement("thead", "small");
-    thead.style.fontSize = "0.8em";
+    table.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto", "lqos-circuit-traffic-table", "lqos-circuit-data-table");
+    const thead = document.createElement("thead");
 
     const createSortableHeader = (text, sortKey, colspan = 1) => {
         const th = theading(text, colspan);
@@ -2120,9 +2071,8 @@ function renderTrafficTab() {
     tableWrap.classList.add("lqos-table-wrap");
 
     let table = document.createElement("table");
-    table.classList.add("lqos-table", "lqos-table-tight", "lqos-circuit-traffic-table", "lqos-circuit-data-table");
-    let thead = document.createElement("thead", "small");
-    thead.style.fontSize = "0.8em";
+    table.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto", "lqos-circuit-traffic-table", "lqos-circuit-data-table");
+    let thead = document.createElement("thead");
 
     const createSortableHeader = (text, sortKey, colspan = 1) => {
         let th = theading(text, colspan);
@@ -2340,7 +2290,7 @@ function initialDevices(circuits) {
         infoTableWrap.classList.add("lqos-table-wrap");
 
         let infoTable = document.createElement("table");
-        infoTable.classList.add("lqos-table", "lqos-table-tight");
+        infoTable.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto");
         let tbody = document.createElement("tbody");
 
         // MAC Row
@@ -2380,7 +2330,7 @@ function initialDevices(circuits) {
         td.classList.add("table-value-cell");
         td.colSpan = 2;
         let ipv4Table = document.createElement("table");
-        ipv4Table.classList.add("lqos-table", "lqos-table-tight");
+        ipv4Table.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto");
         let ipv4Body = document.createElement("tbody");
         circuit.ipv4.forEach((ip) => {
             const ipStr = ipToString(ip[0]);
@@ -2420,7 +2370,7 @@ function initialDevices(circuits) {
         td.colSpan = 2;
 
         let ipv6 = document.createElement("table");
-        ipv6.classList.add("lqos-table", "lqos-table-tight");
+        ipv6.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto");
         let ipv6Body = document.createElement("tbody");
         circuit.ipv6.forEach((ip) => {
             const ipStr = ipToString(ip[0]);
@@ -2620,49 +2570,59 @@ function onTreeEvent(msg) {
     });
 }
 
-function subscribeToCake() {
-    let noDataTimeout = null;
-    let hasReceivedData = false;
-    
-    // Function to show "Queue not loaded" message
-    function showNoQueueMessage() {
-        if (!hasReceivedData) {
-            renderCakeStatusMessage(
-                '<div class="row"><div class="col-12 text-center mt-5"><h4>' + t("circuit.cake.not_loaded_title") +
-                '</h4><p class="text-muted">' + t("circuit.cake.not_loaded_body") + "</p></div></div>",
-            );
-        }
+function isCakeTabActive() {
+    return document.getElementById("cake-tab")?.classList.contains("active") ?? false;
+}
+
+function showCakeWaitingMessage() {
+    if (cakeHasReceivedData || !isCakeTabActive()) {
+        return;
     }
-    
-    // Set a timeout to show the message if no data arrives within 3 seconds
-    noDataTimeout = setTimeout(showNoQueueMessage, 3000);
-    
+    const root = document.getElementById("cakeMatrix");
+    if (root && !cakeMatrix && root.childElementCount === 0) {
+        root.innerHTML = `<div class="lqos-loading-block lqos-loading-block-sm"><i class="fa fa-spinner fa-spin"></i><span>${t("circuit.cake.waiting_samples")}</span></div>`;
+    }
+}
+
+function startCakeSubscription() {
+    if (cakeChannel) {
+        return;
+    }
+    cakeHasReceivedData = false;
+    cakeNoDataTimeout = setTimeout(showCakeWaitingMessage, 3000);
     cakeChannel = new DirectChannel({
         CakeWatcher: {
             circuit: circuit_id
         }
     }, (msg) => {
-        //console.log(msg);
         latestCakeMsg = msg;
         setQueueTypeDisplayFromKinds(msg?.kind_down, msg?.kind_up);
-        
-        // Clear the timeout and set flag that we've received data
-        if (noDataTimeout) {
-            clearTimeout(noDataTimeout);
-            noDataTimeout = null;
+        if (cakeNoDataTimeout) {
+            clearTimeout(cakeNoDataTimeout);
+            cakeNoDataTimeout = null;
         }
-        
-        // If this is the first data received, restore the original HTML structure
-        if (!hasReceivedData) {
-            hasReceivedData = true;
+        if (!cakeHasReceivedData) {
+            cakeHasReceivedData = true;
             if (!updateCakeTabAvailability(msg)) {
+                stopCakeSubscription();
                 return;
             }
         }
-
-        ensureCakeGraphs();
+        ensureCakeMatrix();
         applyCakeMessage(msg);
     });
+}
+
+function stopCakeSubscription() {
+    if (cakeNoDataTimeout) {
+        clearTimeout(cakeNoDataTimeout);
+        cakeNoDataTimeout = null;
+    }
+    if (cakeChannel) {
+        wsClient.send({ Private: { StopCakeWatcher: null } });
+        cakeChannel.close();
+        cakeChannel = null;
+    }
 }
 
 function wireupAnalysis(circuits) {
@@ -2671,7 +2631,7 @@ function wireupAnalysis(circuits) {
     let listBtn = document.createElement("button");
     listBtn.type = "button";
     listBtn.id = "CaptureTopBtn";
-    listBtn.classList.add("btn", "btn-secondary", "dropdown-toggle", "btn-sm");
+    listBtn.classList.add("btn", "btn-outline-secondary", "dropdown-toggle", "btn-sm");
     listBtn.setAttribute("data-bs-toggle", "dropdown");
     setIconText(listBtn, ["fa", "fa-search"], t("circuit.capture.title"));
     list.appendChild(listBtn);
@@ -3064,7 +3024,6 @@ function loadInitial() {
         updateQueuingActivityCards();
 
         connectCircuitSummaryChannel();
-        subscribeToCake();
         wireupAnalysis(circuits);
         startCircuitRateRefresh();
         initAdminActions();
@@ -3083,10 +3042,10 @@ function cleanupCircuitPage() {
         channelLink.close();
         channelLink = null;
     }
-    if (cakeChannel) {
-        wsClient.send({ Private: { StopCakeWatcher: null } });
-        cakeChannel.close();
-        cakeChannel = null;
+    stopCakeSubscription();
+    if (cakeMatrix) {
+        cakeMatrix.destroy();
+        cakeMatrix = null;
     }
     if (pinger) {
         stopPingMonitor();

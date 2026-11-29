@@ -5,6 +5,8 @@ first-run.js
 setup_runtime.js
 shaped-devices.js
 tree.js
+capacities.js
+poller.js
 topology_manager.js
 topology_probes.js
 bridge.js
@@ -21,6 +23,7 @@ asn_analysis.js
 lts_trial.js
 lts_trial_setup.js
 config_general.js
+config_maintenance.js
 config_ssl.js
 config_rtt.js
 config_tuning.js
@@ -33,6 +36,7 @@ config_flows.js
 config_dynamic_circuits.js
 config_radius_accounting.js
 config_integration.js
+config_integrations.js
 config_splynx.js
 config_netzur.js
 config_visp.js
@@ -40,6 +44,7 @@ config_uisp.js
 config_powercode.js
 config_sonar.js
 config_interface.js
+config_libreqos_network.js
 config_network.js
 config_devices.js
 config_users.js

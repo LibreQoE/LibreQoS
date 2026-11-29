@@ -141,6 +141,9 @@ mod tests {
                 down: bytes_down,
                 up: 111,
             },
+            sent_packets_per_second: DownUpOrder::zeroed(),
+            udp_packets_per_second: DownUpOrder::zeroed(),
+            icmp_packets_per_second: DownUpOrder::zeroed(),
             rtt_current_p50_nanos: DownUpOrder {
                 down: Some(1_000),
                 up: Some(1_000),

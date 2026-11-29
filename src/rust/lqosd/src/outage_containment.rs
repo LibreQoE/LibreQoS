@@ -66,6 +66,12 @@ const BLACKHOLE_GLOBAL_OWNER_SPREAD: usize = 3;
 /// owner (card v4: 60 s). Staggered starts inside it form one episode; a
 /// single 2 s scan is never enough on its own.
 const BLACKHOLE_WORKER_WINDOW: Duration = Duration::from_secs(60);
+/// `lqos-74t.204`: a bridge-refused alarm clears once the circuit's refused
+/// counter has stayed flat this long (the bridge stopped refusing it).
+const REFUSED_CLEAR_FLAT: Duration = Duration::from_secs(30);
+/// `lqos-74t.204`: more bridge-refused raises than this in ONE scan roll up
+/// into one summary alert (a stuck multi-circuit move must not storm).
+const REFUSED_ROLLUP_OVER: usize = 5;
 /// `lqos-74t.191` P0.3: the analytics snapshot must be continuously HEALTHY
 /// for this long before a worker alert fires (suppresses the 21:25 startup
 /// window; the 7 s/25 s samples never qualify).
@@ -143,6 +149,56 @@ struct ContainmentState {
     /// the detector is SILENTLY DISABLED. Warn ONCE so it is not mistaken for "no
     /// blackholes"; clears when QueueStats recovers.
     blackhole_queue_degraded: bool,
+    /// `lqos-74t.204`: per-candidate refused-counter tracking (cumulative
+    /// packets the bridge refused at admission), keyed by circuit id. Kept
+    /// only while the circuit is a zero-delivery candidate.
+    refused_track: HashMap<String, RefusedTrack>,
+    /// `lqos-74t.204`: circuits alarmed on direct bridge evidence (refusals),
+    /// separate from the sampled `blackhole_alarmed` path and its identity.
+    refused_alarmed: BTreeMap<String, RefusedEpisode>,
+    /// `lqos-74t.204`: the multi-circuit roll-up alert is active.
+    refused_rollup_active: bool,
+}
+
+/// `lqos-74t.204`: the refused counter's baseline (first value seen in this
+/// candidacy), its latest value, and when it last grew.
+struct RefusedTrack {
+    baseline: u64,
+    last: u64,
+    last_increase: Option<Instant>,
+}
+
+impl RefusedTrack {
+    fn new(value: u64) -> Self {
+        Self {
+            baseline: value,
+            last: value,
+            last_increase: None,
+        }
+    }
+
+    /// Folds one cumulative reading. A DECREASE is a counter reset (bridge
+    /// restart, counter epoch): reseed instead of reading it as negative.
+    fn observe(&mut self, value: u64, now: Instant) {
+        if value < self.last {
+            *self = Self::new(value);
+        } else if value > self.last {
+            self.last = value;
+            self.last_increase = Some(now);
+        }
+    }
+
+    /// TRUE when the bridge refused this circuit's packets during this
+    /// candidacy (the counter grew past its baseline).
+    fn refusing(&self) -> bool {
+        self.last > self.baseline
+    }
+}
+
+/// `lqos-74t.204`: a bridge-refused alarm's episode.
+struct RefusedEpisode {
+    raised_at: Instant,
+    last_increase: Instant,
 }
 
 /// An alarmed circuit's episode: when it was raised, and the start of its
@@ -218,6 +274,9 @@ struct ZeroDelivery {
     /// `Some(true)` queue non-empty, `Some(false)` queue empty, `None` stats
     /// unavailable.
     queue_nonempty: Option<bool>,
+    /// `lqos-74t.204`: the bridge refused this circuit's packets at admission
+    /// (parked or unowned) during this candidacy — direct evidence of a hold.
+    refusing: bool,
 }
 
 /// TRUE when a circuit is enqueueing traffic but delivering none: the
@@ -337,9 +396,22 @@ fn worker_alert_changes(
 
 fn scan_blackholes(state: &mut ContainmentState, now: Instant) {
     let snapshot = bridge_analytics::snapshot();
+    // `lqos-74t.204`: fetch queue evidence for every candidate that will be
+    // sustained this scan in ONE chunked request, not one connection each.
+    let candidates: Vec<String> = snapshot
+        .by_circuit_id
+        .iter()
+        .filter(|(id, row)| {
+            circuit_is_blackholed(row.bytes_per_second, row.shaped_bytes_per_second)
+                && state.blackhole_first_seen.get(*id).is_some_and(|first| {
+                    now.duration_since(*first) >= Duration::from_secs(BLACKHOLE_SECONDS)
+                })
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    let evidence = bridge_analytics::queue_evidence_for_circuits(&candidates);
     scan_blackholes_with(state, now, &snapshot, |circuit_id| {
-        bridge_analytics::queue_stats_for_circuit(circuit_id)
-            .map(|q| q.download.queue_depth_pkts != 0 || q.upload.queue_depth_pkts != 0)
+        evidence.get(circuit_id).copied()
     });
 }
 
@@ -350,7 +422,7 @@ fn scan_blackholes_with(
     state: &mut ContainmentState,
     now: Instant,
     snapshot: &bridge_analytics::BridgeStatsSnapshot,
-    queue_nonempty_of: impl Fn(&str) -> Option<bool>,
+    queue_evidence_of: impl Fn(&str) -> Option<bridge_analytics::QueueEvidence>,
 ) {
     // P0.3 health gate (see `snapshot_is_healthy`): track a continuous
     // healthy period; any unhealthy sample resets it.
@@ -382,10 +454,18 @@ fn scan_blackholes_with(
         // P0.3: collect the SUSTAINED candidate BEFORE the queue-depth gate.
         // The field's 22:15 5033 case was enqueued>0 with an EMPTY queue; the
         // old gate dropped exactly the shape a worker alert exists for.
-        let queue_nonempty = match queue_nonempty_of(circuit_id.as_str()) {
-            Some(nonempty) => {
+        let mut refusing = false;
+        let queue_nonempty = match queue_evidence_of(circuit_id.as_str()) {
+            Some(evidence) => {
                 queue_stats_available = true;
-                Some(nonempty)
+                // `lqos-74t.204`: fold the cumulative refused counter.
+                let track = state
+                    .refused_track
+                    .entry(circuit_id.clone())
+                    .or_insert_with(|| RefusedTrack::new(evidence.refused_pkts));
+                track.observe(evidence.refused_pkts, now);
+                refusing = track.refusing();
+                Some(evidence.queue_nonempty)
             }
             None => {
                 // QueueStats unavailable (actor inactive / socket / connect):
@@ -411,6 +491,7 @@ fn scan_blackholes_with(
                 .down
                 .saturating_add(row.bytes_per_second.up),
             queue_nonempty,
+            refusing,
         });
     }
     // DEGRADED latch (§4): if QueueStats is entirely unavailable, guard (a)
@@ -541,9 +622,21 @@ fn scan_blackholes_with(
         .flatten()
         .map(String::as_str)
         .collect();
+    // `lqos-74t.204`: a circuit the bridge is REFUSING is direct evidence —
+    // no queue precondition (a refused circuit's own queue is empty), no
+    // low-rate floor, and it is partitioned out of the sampled-window guard
+    // below so a mixed set can never suppress it.
+    let refused: Vec<&ZeroDelivery> = sustained
+        .iter()
+        .filter(|c| !clustered.contains(c.id.as_str()))
+        .filter(|c| c.refusing)
+        .collect();
+    raise_refused(state, now, snapshot, &refused);
+
     let isolated: Vec<&ZeroDelivery> = sustained
         .iter()
         .filter(|c| !clustered.contains(c.id.as_str()))
+        .filter(|c| !c.refusing)
         .filter(|c| {
             let Some(row) = snapshot.by_circuit_id.get(&c.id) else {
                 return false;
@@ -664,6 +757,10 @@ fn scan_blackholes_with(
     state
         .blackhole_first_seen
         .retain(|id, _| seen.contains(id));
+    // `lqos-74t.204`: a refused track lives only while its circuit is a
+    // zero-delivery candidate; the alarm keeps its own last-increase stamp.
+    state.refused_track.retain(|id, _| seen.contains(id));
+    clear_refused(state, now);
     for (id, duration_s, delivered_bps, raised_at_unix) in cleared {
         info!(
             circuit_id = %id,
@@ -673,6 +770,130 @@ fn scan_blackholes_with(
         );
         record_blackhole_recovered(&id, raised_at_unix, duration_s, delivered_bps);
         state.blackhole_alarmed.remove(&id);
+    }
+}
+
+/// `lqos-74t.204`: raise (once per circuit per episode) the bridge-refused
+/// alarms, rolling more than `REFUSED_ROLLUP_OVER` new ones in one scan into a
+/// single summary alert. Every refusing circuit's episode stamp is refreshed.
+fn raise_refused(
+    state: &mut ContainmentState,
+    now: Instant,
+    snapshot: &bridge_analytics::BridgeStatsSnapshot,
+    refused: &[&ZeroDelivery],
+) {
+    let mut new_ids: Vec<&ZeroDelivery> = Vec::new();
+    for candidate in refused {
+        let last_increase = state
+            .refused_track
+            .get(&candidate.id)
+            .and_then(|t| t.last_increase)
+            .unwrap_or(now);
+        match state.refused_alarmed.get_mut(&candidate.id) {
+            Some(episode) => episode.last_increase = episode.last_increase.max(last_increase),
+            None => {
+                state.refused_alarmed.insert(
+                    candidate.id.clone(),
+                    RefusedEpisode {
+                        raised_at: now,
+                        last_increase,
+                    },
+                );
+                new_ids.push(candidate);
+            }
+        }
+    }
+    if new_ids.is_empty() {
+        return;
+    }
+    let applied_generation = bridge_broker::convergence_snapshot()
+        .applied_generation
+        .unwrap_or_default();
+    if new_ids.len() > REFUSED_ROLLUP_OVER {
+        let ids: Vec<&str> = new_ids.iter().map(|c| c.id.as_str()).collect();
+        warn!(
+            count = ids.len(),
+            applied_generation = %applied_generation,
+            "CIRCUIT_BLACKHOLE raised (bridge refusing) for {} circuits in one scan: {:?}",
+            ids.len(),
+            &ids[..ids.len().min(32)]
+        );
+        state.refused_rollup_active = true;
+        urgent::submit(
+            UrgentSource::System,
+            UrgentSeverity::Error,
+            "CIRCUIT_BLACKHOLE".to_string(),
+            format!(
+                "The bridge is refusing traffic for {} circuits (parked or unowned) with nothing \
+                 delivered for at least {BLACKHOLE_SECONDS}s. First: {}.",
+                ids.len(),
+                ids[..ids.len().min(10)].join(", ")
+            ),
+            Some(format!("reason=bridge_refusing circuits={}", ids.len())),
+            Some("circuit-refused:rollup".to_string()),
+        );
+        return;
+    }
+    for candidate in new_ids {
+        let circuit_id = &candidate.id;
+        let row = snapshot.by_circuit_id.get(circuit_id);
+        warn!(
+            circuit_id = %circuit_id,
+            bridge_circuit_id = row.map_or(0, |r| r.bridge_circuit_id),
+            enqueued_bps = candidate.enqueued_bps,
+            owner = ?candidate.owner,
+            applied_generation = %applied_generation,
+            "CIRCUIT_BLACKHOLE raised (bridge refusing): the bridge is refusing this \
+             circuit's packets at admission (parked or unowned) and nothing is delivered \
+             for >= {BLACKHOLE_SECONDS}s"
+        );
+        urgent::submit(
+            UrgentSource::System,
+            UrgentSeverity::Error,
+            "CIRCUIT_BLACKHOLE".to_string(),
+            format!(
+                "Circuit '{circuit_id}': the bridge is refusing its traffic (parked or unowned) \
+                 and nothing has been delivered for at least {BLACKHOLE_SECONDS}s."
+            ),
+            Some(format!(
+                "reason=bridge_refusing bridge_circuit_id={} enqueued_bps={}",
+                row.map_or(0, |r| r.bridge_circuit_id),
+                candidate.enqueued_bps
+            )),
+            Some(format!("circuit-refused:{circuit_id}")),
+        );
+    }
+}
+
+/// `lqos-74t.204`: clear bridge-refused alarms whose refused counter has been
+/// flat for `REFUSED_CLEAR_FLAT` (the bridge stopped refusing the circuit).
+fn clear_refused(state: &mut ContainmentState, now: Instant) {
+    let cleared: Vec<(String, u64)> = state
+        .refused_alarmed
+        .iter()
+        .filter(|(_, episode)| {
+            now.saturating_duration_since(episode.last_increase) >= REFUSED_CLEAR_FLAT
+        })
+        .map(|(id, episode)| {
+            (
+                id.clone(),
+                now.saturating_duration_since(episode.raised_at).as_secs(),
+            )
+        })
+        .collect();
+    for (id, duration_s) in cleared {
+        info!(
+            circuit_id = %id,
+            duration_s,
+            "CIRCUIT_BLACKHOLE cleared (bridge refusing): no new refusals for {}s",
+            REFUSED_CLEAR_FLAT.as_secs()
+        );
+        urgent::clear_by_identity("CIRCUIT_BLACKHOLE", &format!("circuit-refused:{id}"));
+        state.refused_alarmed.remove(&id);
+    }
+    if state.refused_rollup_active && state.refused_alarmed.is_empty() {
+        urgent::clear_by_identity("CIRCUIT_BLACKHOLE", "circuit-refused:rollup");
+        state.refused_rollup_active = false;
     }
 }
 
@@ -889,6 +1110,7 @@ mod tests {
             owner,
             enqueued_bps: 20_000,
             queue_nonempty: Some(false),
+            refusing: false,
         }
     }
 
@@ -1208,7 +1430,12 @@ mod tests {
                 );
             }
             let before: BTreeSet<String> = state.blackhole_alarmed.keys().cloned().collect();
-            scan_blackholes_with(&mut state, now, &snap, |_| Some(true));
+            scan_blackholes_with(&mut state, now, &snap, |_| {
+                Some(bridge_analytics::QueueEvidence {
+                    queue_nonempty: true,
+                    refused_pkts: 0,
+                })
+            });
             let items = urgent::list();
             for id in before.iter().filter(|id| !state.blackhole_alarmed.contains_key(*id)) {
                 recoveries += 1;
@@ -1310,5 +1537,160 @@ mod tests {
         assert!(old.coverage < 0.5, "incumbent coverage {:.3}", old.coverage);
         assert!(old.visible < 0.5, "incumbent visible {:.3}", old.visible);
         assert!(old.trickle_gap_scans_cleared > 0);
+    }
+
+    // ── lqos-74t.204: bridge-refused detection ───────────────────────────────
+
+    /// One zero-delivery row (enqueued `bps`, delivered 0). Slot 0 ⇒ no
+    /// applied owner, so worker clustering never claims it.
+    fn refused_snapshot(ids: &[&str], bps: u64) -> bridge_analytics::BridgeStatsSnapshot {
+        let mut snap = bridge_analytics::BridgeStatsSnapshot::default();
+        for id in ids {
+            snap.by_circuit_id.insert(
+                id.to_string(),
+                bridge_analytics::translate::CircuitLiveRow {
+                    bytes_per_second: DownUpOrder::new(bps, 0),
+                    shaped_bytes_per_second: DownUpOrder::new(0, 0),
+                    ..Default::default()
+                },
+            );
+        }
+        snap
+    }
+
+    fn active_keys() -> BTreeSet<String> {
+        urgent::list()
+            .into_iter()
+            .filter(|i| i.code == "CIRCUIT_BLACKHOLE")
+            .filter_map(|i| i.dedupe_key)
+            .collect()
+    }
+
+    /// A circuit the bridge keeps refusing raises `circuit-refused:` with NO
+    /// queue precondition and NO low-rate floor (2 kbps, empty queue), and
+    /// clears once its refused counter has been flat for REFUSED_CLEAR_FLAT.
+    #[test]
+    fn refusing_circuit_raises_without_queue_or_floor_and_clears_when_flat() {
+        let _guard = urgent::test_lock();
+        urgent::clear_all();
+        let mut state = ContainmentState::default();
+        let base = Instant::now();
+        let snap = refused_snapshot(&["c1"], 2_000);
+        let mut refused = 0u64;
+        let mut raised_at = None;
+        for step in 0..30u64 {
+            let now = base + Duration::from_secs(step * 2);
+            if step < 10 {
+                refused += 10; // the bridge keeps refusing for 20 s
+            }
+            scan_blackholes_with(&mut state, now, &snap, |_| {
+                Some(bridge_analytics::QueueEvidence {
+                    queue_nonempty: false,
+                    refused_pkts: refused,
+                })
+            });
+            let keys = active_keys();
+            assert!(!keys.contains("circuit-blackhole:c1"), "the sampled path must not raise");
+            if raised_at.is_none() && keys.contains("circuit-refused:c1") {
+                raised_at = Some(step * 2);
+            }
+        }
+        let raised_at = raised_at.expect("a refusing circuit must raise");
+        assert!(raised_at <= 10, "raised by the second sustained scan (t={raised_at}s)");
+        assert!(
+            !active_keys().contains("circuit-refused:c1"),
+            "flat refusals for {}s must clear the alarm",
+            REFUSED_CLEAR_FLAT.as_secs()
+        );
+        urgent::clear_all();
+    }
+
+    /// A flat refused counter (refusals that predate the candidacy) and a
+    /// counter RESET (decrease) never raise.
+    #[test]
+    fn flat_or_reset_refused_counter_never_raises() {
+        let _guard = urgent::test_lock();
+        urgent::clear_all();
+        let mut state = ContainmentState::default();
+        let base = Instant::now();
+        let snap = refused_snapshot(&["c1"], 2_000);
+        for step in 0..15u64 {
+            let now = base + Duration::from_secs(step * 2);
+            // 100 flat, then a reset to 5, then flat again.
+            let refused = if step < 7 { 100 } else { 5 };
+            scan_blackholes_with(&mut state, now, &snap, |_| {
+                Some(bridge_analytics::QueueEvidence {
+                    queue_nonempty: false,
+                    refused_pkts: refused,
+                })
+            });
+            assert!(active_keys().is_empty(), "no alarm at step {step}");
+        }
+        urgent::clear_all();
+    }
+
+    /// Partition: three sampled candidates trip the sampled-window guard, but
+    /// a fourth circuit with bridge refusals is still raised.
+    #[test]
+    fn refused_circuit_is_not_suppressed_by_the_sampled_window_guard() {
+        let _guard = urgent::test_lock();
+        urgent::clear_all();
+        let mut state = ContainmentState::default();
+        let base = Instant::now();
+        let snap = refused_snapshot(&["s1", "s2", "s3", "r1"], 20_000);
+        let mut refused = 0u64;
+        for step in 0..8u64 {
+            let now = base + Duration::from_secs(step * 2);
+            refused += 10;
+            scan_blackholes_with(&mut state, now, &snap, |id| {
+                Some(if id == "r1" {
+                    bridge_analytics::QueueEvidence {
+                        queue_nonempty: false,
+                        refused_pkts: refused,
+                    }
+                } else {
+                    bridge_analytics::QueueEvidence {
+                        queue_nonempty: true,
+                        refused_pkts: 0,
+                    }
+                })
+            });
+        }
+        let keys = active_keys();
+        assert!(keys.contains("circuit-refused:r1"), "refused circuit raised: {keys:?}");
+        assert!(
+            !keys.iter().any(|k| k.starts_with("circuit-blackhole:")),
+            "the 3 sampled candidates stay suppressed: {keys:?}"
+        );
+        urgent::clear_all();
+    }
+
+    /// More than REFUSED_ROLLUP_OVER new refusing circuits in one scan raise
+    /// ONE roll-up alert, not one per circuit.
+    #[test]
+    fn many_refusing_circuits_roll_up_into_one_alert() {
+        let _guard = urgent::test_lock();
+        urgent::clear_all();
+        let mut state = ContainmentState::default();
+        let base = Instant::now();
+        let ids: Vec<String> = (0..8).map(|i| format!("r{i}")).collect();
+        let id_refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let snap = refused_snapshot(&id_refs, 2_000);
+        let mut refused = 0u64;
+        for step in 0..8u64 {
+            let now = base + Duration::from_secs(step * 2);
+            refused += 10;
+            scan_blackholes_with(&mut state, now, &snap, |_| {
+                Some(bridge_analytics::QueueEvidence {
+                    queue_nonempty: false,
+                    refused_pkts: refused,
+                })
+            });
+        }
+        let keys = active_keys();
+        assert!(keys.contains("circuit-refused:rollup"), "{keys:?}");
+        assert_eq!(keys.len(), 1, "one roll-up, no per-circuit storm: {keys:?}");
+        assert_eq!(state.refused_alarmed.len(), 8, "each circuit still tracked for clearing");
+        urgent::clear_all();
     }
 }

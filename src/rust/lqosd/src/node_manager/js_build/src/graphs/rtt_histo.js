@@ -40,13 +40,17 @@ export class RttHistogram extends DashboardGraph {
         this.max = 1;
         this.rawCounts = []; // Store raw sample counts
         this.option = {
+            grid: {
+                left: 44,
+                right: 10,
+                top: 12,
+                bottom: 24,
+                containLabel: true,
+            },
             tooltip: {
                 trigger: 'axis',
                 axisPointer: {
-                    type: 'cross',
-                    label: {
-                        backgroundColor: '#6a7985'
-                    }
+                    type: 'shadow',
                 },
                 formatter: (params) => {
                     if (params && params[0]) {
@@ -67,21 +71,29 @@ export class RttHistogram extends DashboardGraph {
             xAxis: {
                 type: 'category',
                 data: axis,
-                name: "RTT",
-                nameLocation: 'middle',
-                nameGap: 40,
+                axisLabel: {
+                    formatter: (val) => `${val}ms`,
+                },
             },
             yAxis: {
                 type: 'value',
                 name: t("graph.rtt_histo.percent_of_samples"),
                 nameLocation: 'middle',
-                nameGap: 40,
+                nameGap: 34,
+                nameTextStyle: { fontSize: 10 },
+                axisLabel: {
+                    formatter: (val) => `${val}%`,
+                },
                 min: () => 0,
                 max: () => this.max,
             },
             series: {
                 data: d,
                 type: 'bar',
+                barMaxWidth: 14,
+                itemStyle: {
+                    borderRadius: [3, 3, 0, 0],
+                },
             }
         };
         this.option && this.chart.setOption(this.option);

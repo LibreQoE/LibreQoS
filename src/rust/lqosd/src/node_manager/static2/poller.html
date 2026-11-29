@@ -1,0 +1,36 @@
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="poller.title"><i class="fa fa-satellite-dish"></i> Poller</h1>
+            <p class="lqos-page-subtitle" data-i18n="poller.subtitle">Latest AP-polling sweep: what answered, what failed, and what was deliberately skipped. SNMP failures are shown here only and raise no alert.</p>
+        </div>
+        <div class="lqos-page-actions">
+            <button type="button" class="btn btn-outline-secondary btn-sm" id="apPollingRefresh" data-i18n="poller.refresh">Refresh</button>
+        </div>
+    </header>
+
+    <div class="alert alert-warning d-none mb-0" id="apPollingUnavailable" role="alert"></div>
+    <div class="lqos-context-bar" id="apPollingStatusLine"></div>
+
+    <section class="lqos-panel lqos-panel-flush">
+        <div class="table-responsive">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0" id="apPollingTable">
+                <thead>
+                    <tr>
+                        <th scope="col" data-i18n="poller.column.device">Device</th>
+                        <th scope="col" data-i18n="poller.column.adapter">Adapter</th>
+                        <th scope="col" data-i18n="poller.column.capacity">Capacity (Mbps)</th>
+                        <th scope="col" data-i18n="poller.column.stations">Stations Observed</th>
+                        <th scope="col" data-i18n="poller.column.pinned">CRM-Pinned</th>
+                        <th scope="col" data-i18n="poller.column.drift">Drift</th>
+                        <th scope="col" data-i18n="poller.column.last_poll">Last Poll</th>
+                        <th scope="col" data-i18n="poller.column.state">Status</th>
+                    </tr>
+                </thead>
+                <tbody id="apPollingRows"></tbody>
+            </table>
+        </div>
+    </section>
+</div>
+
+<script src="poller.js%CACHEBUSTERS%"></script>

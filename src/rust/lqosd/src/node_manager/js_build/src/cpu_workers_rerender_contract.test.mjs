@@ -31,3 +31,14 @@ test("a row click re-renders with the retained utilization", async () => {
     assert.equal(coreRowKind(true, true), "worker");
     assert.equal(coreRowKind(true, false), "worker-pending");
 });
+
+test("the Busiest-first toggle defaults off, persists, and re-renders with the retained selection", async () => {
+    const source = await readFile(scriptPath, "utf8");
+    assert.match(source, /let busiestFirst = false;/, "default OFF");
+    assert.match(source, /localStorage\.getItem\(BUSIEST_FIRST_KEY\) === "1"/, "read the persisted choice");
+    assert.match(source, /localStorage\.setItem\(BUSIEST_FIRST_KEY/, "persist the choice");
+    assert.match(source, /sortCpuRows\(usage\.rows, busyFor, busiestFirst\)/, "the list uses the toggle");
+    // The selection is a CPU id (not a row index), so a re-order cannot move it.
+    assert.match(source, /selectedCpuId = cpuId;/);
+    assert.doesNotMatch(source, /selectedCpuId = index/);
+});

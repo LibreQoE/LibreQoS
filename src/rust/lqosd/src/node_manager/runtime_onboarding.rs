@@ -179,7 +179,9 @@ pub(crate) fn runtime_onboarding_state() -> RuntimeOnboardingState {
 
 #[cfg(test)]
 mod tests {
-    use super::{RuntimeTopologySourceKind, config_error_state, from_config};
+    use super::{
+        RuntimeTopologySourceKind, config_error_state, from_config,
+    };
     use lqos_config::Config;
     use std::fs;
     use std::path::PathBuf;
@@ -310,4 +312,5 @@ mod tests {
         assert_eq!(state.status_label, "Config Error");
         assert_eq!(state.status_severity, "danger");
     }
+
 }

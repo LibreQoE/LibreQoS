@@ -1,9 +1,16 @@
-<div class="card shadow-sm">
-    <div class="card-body">
-        <h5 class="card-title" data-i18n="executive.page.title.circuits_due_upgrade"><i class="fas fa-wave-square me-2"></i>Circuits Due for Upgrade</h5>
-        <p class="text-muted" data-i18n="executive.page.lede.circuits_due_upgrade">Circuits averaging 80%+ utilization over the last 15 minutes in both directions.</p>
-        <div id="executiveCircuitsDueTable"><div class="text-muted small" data-i18n="executive.page.waiting_data">Waiting for data…</div></div>
-    </div>
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="executive.page.title.circuits_due_upgrade"><i class="fas fa-wave-square"></i> Circuits Due for Upgrade</h1>
+            <p class="lqos-page-subtitle" data-i18n="executive.page.lede.circuits_due_upgrade">Circuits averaging 80%+ utilization over the last 15 minutes in both directions.</p>
+        </div>
+    </header>
+
+    <section class="lqos-panel">
+        <div class="lqos-panel-body">
+            <div id="executiveCircuitsDueTable"><div class="text-body-secondary small" data-i18n="executive.page.waiting_data">Waiting for data…</div></div>
+        </div>
+    </section>
 </div>
 
 <script src="executive_circuits_due_upgrade.js%CACHEBUSTERS%"></script>

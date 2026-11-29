@@ -162,6 +162,7 @@ pub fn start_libreqos_network_watcher() -> anyhow::Result<()> {
                 return;
             };
             let watch_path = libreqos_network_input_path(config.as_ref());
+            warn_if_retired_tunnel_circuits_present(config.as_ref());
             ingest_libreqos_network();
             let mut watcher = FileWatcher::new(LIBREQOS_NETWORK_FILENAME, watch_path);
             watcher.set_file_exists_callback(ingest_libreqos_network);
@@ -182,7 +183,8 @@ fn ingest_libreqos_network() {
     };
     match ingest_once(config.as_ref()) {
         Ok(LibreqosNetworkIngestOutcome::Accepted) => {
-            info!("libreqos_network.json accepted; topology outputs updated")
+            info!("libreqos_network.json accepted; topology outputs updated");
+            warn_if_tunnel_mode_without_bridge_classification(config.as_ref());
         }
         Ok(LibreqosNetworkIngestOutcome::Rejected) => {
             warn!("libreqos_network.json rejected; last-good topology retained")
@@ -190,6 +192,97 @@ fn ingest_libreqos_network() {
         Ok(_) => {}
         Err(error) => warn!("libreqos_network ingest failed: {error}"),
     }
+}
+
+/// lqos-74t.207.5: `tunnel_circuits.json` is retired. A box that still has
+/// one is told, once per start, how to move to `libreqos_network.json`.
+fn warn_if_retired_tunnel_circuits_present(config: &Config) {
+    let legacy = lqos_config::tunnel_circuits_input_path(config);
+    if !legacy.exists() {
+        return;
+    }
+    warn!(
+        "{} is no longer read (retired); convert it with lqos_convert_tunnel_circuits",
+        legacy.display()
+    );
+    urgent::submit(
+        UrgentSource::System,
+        UrgentSeverity::Warning,
+        "TUNNEL_CIRCUITS_RETIRED".to_string(),
+        format!(
+            "{} is no longer read. Its circuits now belong in libreqos_network.json \
+             (match mode \"vxlan+ip\"): run `/opt/libreqos/src/bin/lqos_convert_tunnel_circuits` \
+             to convert it, add each subscriber's prefixes, then select \"LibreQoS network\" \
+             as the topology source.",
+            legacy.display()
+        ),
+        None,
+        Some("tunnel-circuits:retired".to_string()),
+    );
+}
+
+/// Moved from the retired tunnel adapter (card #6/R8): a `vxlan*` world shapes
+/// nothing unless the BRIDGE classifies tunnels, so an accept with the flag off
+/// is a loud warning.
+fn warn_if_tunnel_mode_without_bridge_classification(config: &Config) {
+    let path = libreqos_network_input_path(config);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let tunnel_mode = serde_json::from_str::<serde_json::Value>(&raw)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("match")?
+                .get("mode")?
+                .as_str()
+                .map(|mode| mode.starts_with("vxlan"))
+        })
+        .unwrap_or(false);
+    if tunnel_mode && !bridge_tunnel_classification_enabled() {
+        warn!(
+            "libreqos_network.json uses a vxlan match mode, but the bridge's tunnel \
+             classification is OFF: these circuits will not shape traffic. Enable it with \
+             `LIBREQOS_DPDK_TUNNEL_CLASSIFICATION=1` in a /etc/libreqos/bridge.env.d/*.conf \
+             drop-in and restart libreqos-bridge."
+        );
+        urgent::submit(
+            UrgentSource::System,
+            UrgentSeverity::Warning,
+            "TUNNEL_CLASSIFICATION_OFF".to_string(),
+            "libreqos_network.json uses a vxlan match mode, but the bridge's tunnel \
+             classification is off, so these circuits will not shape traffic. Add \
+             LIBREQOS_DPDK_TUNNEL_CLASSIFICATION=1 to a /etc/libreqos/bridge.env.d/*.conf \
+             drop-in and restart libreqos-bridge."
+                .to_string(),
+            None,
+            Some("libreqos-network:tunnel-classification-off".to_string()),
+        );
+    }
+}
+
+/// Whether the BRIDGE will classify tunnels, read from the bridge's own
+/// sources, not lqosd's environment (lqosd's unit does not load
+/// `bridge.env.d`). The typed runtime config wins, then the env files, as in
+/// the bridge (`bridge_rs` `tunnel_classification_enabled`). Default off.
+fn bridge_tunnel_classification_enabled() -> bool {
+    use lqos_config::bridge_env::bridge_env_value;
+    let typed_json = bridge_env_value("LIBREQOS_DPDK_CONFIG_FILE")
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    tunnel_classification_from(
+        typed_json.as_deref(),
+        bridge_env_value("LIBREQOS_DPDK_TUNNEL_CLASSIFICATION").as_deref(),
+    )
+}
+
+/// The pure precedence: the typed JSON key when present, else the env value.
+fn tunnel_classification_from(typed_json: Option<&str>, env: Option<&str>) -> bool {
+    let typed = typed_json
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok())
+        .and_then(|value| value.get("tunnel_classification")?.as_bool());
+    typed.unwrap_or_else(|| env.is_some_and(lqos_config::bridge_env::env_truthy))
 }
 
 /// Runs one ingest pass against `config`.
@@ -383,6 +476,16 @@ fn now_unix() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tunnel_classification_precedence_typed_then_env() {
+        assert!(!tunnel_classification_from(None, None), "default off");
+        assert!(tunnel_classification_from(None, Some("1")));
+        assert!(!tunnel_classification_from(None, Some("0")));
+        assert!(!tunnel_classification_from(Some(r#"{"tunnel_classification": false}"#), Some("1")));
+        assert!(tunnel_classification_from(Some(r#"{"tunnel_classification": true}"#), None));
+        assert!(tunnel_classification_from(Some("not json"), Some("yes")));
+    }
     use lqos_config::{
         TOPOLOGY_CANONICAL_STATE_FILENAME, TOPOLOGY_COMPILED_SHAPING_FILENAME,
         TOPOLOGY_IMPORT_FILENAME,

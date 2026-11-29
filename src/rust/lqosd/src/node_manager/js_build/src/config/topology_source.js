@@ -144,3 +144,48 @@ export function buildTopologyConfigUpdate(config, source, compileMode) {
         compile_mode: compileMode,
     };
 }
+
+/**
+ * Where an operator goes from a locked topology editor: the editor that owns
+ * the topology now, then the source picker. Pure; the page renders it.
+ */
+export function topologyEditorsLockLinks(config) {
+    const source = topologySource(config);
+    const links = [];
+    if (source === "libreqos_network") {
+        links.push({
+            href: "config_libreqos_network.html",
+            text: t("config.common.topology_source.edit_in_libreqos_network"),
+        });
+    } else {
+        const definition = topologySourceDefinition(source);
+        if (definition?.integration) {
+            links.push({
+                href: `config_${definition.value}.html`,
+                text: t("config.common.topology_source.open_integration", {integration: definition.label}),
+            });
+        }
+    }
+    links.push({
+        href: "config_integration.html",
+        text: t("config.common.topology_source.change_source"),
+    });
+    return links;
+}
+
+/** Fill a lock banner with its message and its links, as text nodes. */
+export function fillTopologyLockBanner(element, message, links) {
+    if (!element) return;
+    element.textContent = "";
+    const text = document.createElement("span");
+    text.textContent = message;
+    element.appendChild(text);
+    for (const link of links || []) {
+        element.appendChild(document.createTextNode(" "));
+        const anchor = document.createElement("a");
+        anchor.href = link.href;
+        anchor.className = "alert-link ms-2";
+        anchor.textContent = link.text;
+        element.appendChild(anchor);
+    }
+}

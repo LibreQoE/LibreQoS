@@ -5,11 +5,12 @@ import {
     countShardedSites,
     formatCount,
     shardedSiteWorkerCounts,
+    sortCpuRows,
     formatPercent,
-    formatQueueIds,
     isAssembledCpuWorkersPayload,
     normalizeCpuWorkers,
     ownershipView,
+    queueRateSummary,
     reasonText,
     sectionSignatures,
     stateBadgeClass,
@@ -24,6 +25,7 @@ import {
     coreRowKind,
     retainLastGoodSections,
     stackedOccupancySegments,
+    workerRates,
 } from "./worker_occupancy_model.mjs";
 import {ONE_DECIMAL, formatNumber, formatTime} from "./i18n/format.js";
 import {t, tAttr, tn} from "./i18n/index.js";
@@ -64,6 +66,17 @@ let lastWorkers = null;
 let lastUtilization = null;
 let lastGoodData = null;
 let selectedCpuId = null;
+// Hot-core triage rank 1: the previous utilization read, for per-second rates.
+let previousUtilRead = null;
+let lastRates = null;
+// Compact list card change 2: "Busiest first" (default OFF, per-viewer).
+const BUSIEST_FIRST_KEY = "lqos.cpuWorkers.busiestFirst";
+let busiestFirst = false;
+try {
+    busiestFirst = window.localStorage.getItem(BUSIEST_FIRST_KEY) === "1";
+} catch (_) {
+    busiestFirst = false;
+}
 
 function text(id, value) {
     const element = document.getElementById(id);
@@ -137,8 +150,8 @@ function renderCpuUsage(usage, topology, workers, utilization = null) {
     if (fleetEl) {
         if (fleet && fleet.count > 0) {
             fleetEl.className = fleet.warning
-                ? "badge bg-warning text-dark"
-                : "badge bg-secondary";
+                ? "lqos-chip lqos-chip-warn"
+                : "lqos-chip lqos-chip-neutral";
             fleetEl.textContent = t("cpu_workers.fleet_max", {
                 label: t("cpu_workers.fleet_badge"),
                 max: formatNumber(fleet.max_pct, ONE_DECIMAL),
@@ -149,10 +162,10 @@ function renderCpuUsage(usage, topology, workers, utilization = null) {
         } else if (workers?.available) {
             // The affinity says these ARE DPDK workers; the utilization is
             // merely pending (the first bridge sample) — never "unavailable".
-            fleetEl.className = "badge bg-secondary";
+            fleetEl.className = "lqos-chip lqos-chip-neutral";
             fleetEl.textContent = t("cpu_workers.fleet_waiting", {label: t("cpu_workers.fleet_badge")});
         } else {
-            fleetEl.className = "badge bg-secondary";
+            fleetEl.className = "lqos-chip lqos-chip-neutral";
             fleetEl.textContent = t("cpu_workers.fleet_unavailable", {label: t("cpu_workers.fleet_badge")});
         }
     }
@@ -183,13 +196,18 @@ function renderCpuUsage(usage, topology, workers, utilization = null) {
     const showShapingBadge = shaping.size > 0 && shaping.size < usage.rows.length;
     container.setAttribute("role", "list");
     container.setAttribute("aria-label", t("cpu_workers.per_cpu_aria"));
-    container.innerHTML = usage.rows.map((row) => {
+    const busyFor = (row) => {
+        const worker = row.cpuId !== null ? workersByLcore.get(row.cpuId) : null;
+        if (worker) return utilByWorker.get(worker.workerId)?.busyPct ?? null;
+        return Number.isFinite(row.percent) ? row.percent : null;
+    };
+    container.innerHTML = sortCpuRows(usage.rows, busyFor, busiestFirst).map((row) => {
         const worker = row.cpuId !== null ? workersByLcore.get(row.cpuId) : null;
         const util = worker ? utilByWorker.get(worker.workerId) : null;
         const kind = coreRowKind(!!worker, !!util);
         const selected = row.cpuId === selectedCpuId ? " is-selected" : "";
         const shapingBadge = showShapingBadge && row.cpuId !== null && shaping.has(row.cpuId)
-            ? `<span class="badge bg-info text-dark ms-2">shaping</span>`
+            ? `<span class="lqos-chip lqos-chip-info ms-2">shaping</span>`
             : "";
         if (kind === "worker") {
             // 74t171 rework: a DPDK worker core — the stacked phase bar with a
@@ -198,8 +216,8 @@ function renderCpuUsage(usage, topology, workers, utilization = null) {
             const aria = t("cpu_workers.row_aria_busy", {label: row.label, value});
             return `<button type="button" class="cpu-meter-row${selected}" data-cpu="${row.cpuId ?? ""}" aria-pressed="${row.cpuId === selectedCpuId}" aria-label="${escapeHtml(aria)}">
                 <div class="cpu-meter-head">
-                    <span><strong>${escapeHtml(row.label)}</strong>${shapingBadge}<span class="badge bg-secondary ms-2">${t("common.worker")}</span></span>
-                    <span class="cpu-meter-value ${util.color === "warning" ? "text-warning fw-bold" : ""}">${escapeHtml(value)}</span>
+                    <span><strong>${escapeHtml(row.label)}</strong>${shapingBadge}<span class="lqos-chip lqos-chip-neutral ms-2">${t("common.worker")}</span></span>
+                    <span class="cpu-meter-value lqos-num ${util.color === "warning" ? "text-warning fw-bold" : ""}">${escapeHtml(value)}</span>
                 </div>
                 <div class="cpu-meter-track" style="display:flex;overflow:hidden">${occupancySegmentsHtml(util)}</div>
             </button>`;
@@ -209,8 +227,8 @@ function renderCpuUsage(usage, topology, workers, utilization = null) {
             // neutral waiting row, NEVER the OS/LB usage fallback.
             return `<button type="button" class="cpu-meter-row${selected}" data-cpu="${row.cpuId ?? ""}" aria-pressed="${row.cpuId === selectedCpuId}" aria-label="${escapeHtml(t("cpu_workers.row_aria_waiting", {label: row.label}))}">
                 <div class="cpu-meter-head">
-                    <span><strong>${escapeHtml(row.label)}</strong>${shapingBadge}<span class="badge bg-secondary ms-2">${t("common.worker")}</span></span>
-                    <span class="cpu-meter-value text-muted">—</span>
+                    <span><strong>${escapeHtml(row.label)}</strong>${shapingBadge}<span class="lqos-chip lqos-chip-neutral ms-2">${t("common.worker")}</span></span>
+                    <span class="cpu-meter-value text-body-secondary">—</span>
                 </div>
                 <div class="cpu-meter-track"><div class="cpu-meter-bar bg-secondary" style="width:0%"></div></div>
             </button>`;
@@ -225,8 +243,8 @@ function renderCpuUsage(usage, topology, workers, utilization = null) {
             : `${row.label}: ${value}`;
         return `<button type="button" class="cpu-meter-row${selected}" data-cpu="${row.cpuId ?? ""}" aria-pressed="${row.cpuId === selectedCpuId}" aria-label="${escapeHtml(aria)}">
             <div class="cpu-meter-head">
-                <span><strong>${escapeHtml(row.label)}</strong>${shapingBadge}<span class="badge bg-light text-dark ms-2">OS/LB</span></span>
-                <span class="cpu-meter-value">${escapeHtml(value)}</span>
+                <span><strong>${escapeHtml(row.label)}</strong>${shapingBadge}<span class="lqos-chip lqos-chip-neutral ms-2">OS/LB</span></span>
+                <span class="cpu-meter-value lqos-num">${escapeHtml(value)}</span>
             </div>
             <div class="cpu-meter-track">
                 <div class="cpu-meter-bar ${cpuTone(percent)}" style="width:${width}%"></div>
@@ -269,11 +287,11 @@ function renderSelectedCpu() {
     ].filter(Boolean).join(" ");
 
     const fact = (label, value) => `<div><span class="cpu-detail-fact-label">${label}</span><strong>${escapeHtml(value)}</strong></div>`;
+    const factHtml = (label, html) => `<div><span class="cpu-detail-fact-label">${label}</span>${html}</div>`;
     kpis.innerHTML = `<div class="cpu-detail-facts">${[
         fact(t("common.worker"), worker ? String(worker.workerId) : "—"),
         fact("LCore", worker ? formatCount(worker.lcoreId) : "—"),
         fact("NUMA", worker ? formatCount(worker.numaNode) : "—"),
-        fact("RX", worker ? formatQueueIds(worker.rxQueueIds) : "—"),
         fact("TX", worker ? formatCount(worker.txQueueId) : "—"),
         fact(t("common.table.circuits"), worker ? formatCount(worker.circuitCount) : "—"),
         fact(t("cpu_workers.sole_nodes"), worker ? formatCount(worker.solelyOwnedNodeCount) : "—"),
@@ -282,6 +300,37 @@ function renderSelectedCpu() {
         ? normalizeWorkerRows(lastUtilization?.available ? lastUtilization.rows : [])
             .find((candidate) => candidate.queueId === worker.workerId)
         : null;
+    if (utilRow) {
+        // Hot-core triage rank 1: the bridge's 1 s busy beside the OS CPU %,
+        // handoff in/out, backlog, active classes and a one-line RX-queue
+        // summary (per-queue rates expand on demand).
+        const rate = lastRates?.get(utilRow.queueId) ?? null;
+        const pps = (value) => (value === null || value === undefined
+            ? "—"
+            : t("cpu_workers.pps_value", {value: formatNumber(value, ONE_DECIMAL)}));
+        const queueRates = queueRateSummary(rate?.queues ?? []);
+        const queueSummary = rate?.queues?.length
+            ? (queueRates.allIdle
+                ? t("cpu_workers.queue_all_idle", {count: queueRates.count})
+                : t("cpu_workers.queue_summary", {count: queueRates.count, pps: pps(queueRates.totalPps)}))
+            : "—";
+        const queueRows = queueRates.rows
+            .map((row) => `q${escapeHtml(String(row.queueId))} ${escapeHtml(pps(row.pps))}`)
+            .join("<br>");
+        const queueCell = queueRows
+            ? `<details><summary>${escapeHtml(queueSummary)}</summary><div class="small">${queueRows}${queueRates.more ? `<br>${escapeHtml(t("cpu_workers.queue_more", {count: queueRates.more}))}` : ""}</div></details>`
+            : `<strong>${escapeHtml(queueSummary)}</strong>`;
+        kpis.innerHTML += `<div class="cpu-detail-facts">${[
+            fact(t("cpu_workers.busy_1s"), t("cpu_workers.percent_value", {percent: formatNumber(utilRow.busyPct, ONE_DECIMAL)})),
+            fact(t("cpu_workers.os_cpu"), value),
+            fact(t("cpu_workers.rx_rate"), pps(rate?.rxPps)),
+            fact(t("cpu_workers.handoff_in"), pps(rate?.handoffInPps)),
+            fact(t("cpu_workers.handoff_out"), pps(rate?.handoffOutPps)),
+            fact(t("cpu_workers.backlog_mean_max"), `${formatCount(utilRow.backlogMean)} / ${formatCount(utilRow.backlogMax)}`),
+            fact(t("cpu_workers.active_classes"), utilRow.activeClasses === null ? "—" : formatCount(utilRow.activeClasses)),
+            factHtml(t("cpu_workers.rx_queue_rates"), queueCell),
+        ].join("")}</div>`;
+    }
     if (utilRow) {
         usage.innerHTML = `<div class="cpu-meter-head"><span>${t("cpu_workers.fleet_badge")}</span><span class="cpu-meter-value ${utilRow.color === "warning" ? "text-warning fw-bold" : ""}">${t("cpu_workers.percent_value", {percent: formatNumber(utilRow.busyPct, ONE_DECIMAL)})}</span></div>
         <div class="cpu-meter-track" style="height:1rem;display:flex;overflow:hidden">${occupancySegmentsHtml(utilRow)}</div>
@@ -398,6 +447,11 @@ function render(data, raw) {
         lastSignatures.moves = signatures.moves;
     }
     if (signatures.utilization !== lastSignatures.utilization) {
+        if (view.utilization?.available === true) {
+            const read = {atMs: Date.now(), rows: normalizeWorkerRows(view.utilization.rows)};
+            lastRates = workerRates(previousUtilRead, read);
+            previousUtilRead = read;
+        }
         // The utilization feeds the SAME Cores rows (the stacked bars).
         renderCpuUsage(view.cpuUsage, view.topology, view.workers, view.utilization);
         lastSignatures.utilization = signatures.utilization;
@@ -488,6 +542,20 @@ function init() {
     if (button) {
         button.addEventListener("click", () => {
             refresh();
+        });
+    }
+    const busiest = document.getElementById("cpuWorkersBusiestFirst");
+    if (busiest) {
+        busiest.checked = busiestFirst;
+        busiest.addEventListener("change", () => {
+            busiestFirst = busiest.checked;
+            try {
+                window.localStorage.setItem(BUSIEST_FIRST_KEY, busiestFirst ? "1" : "0");
+            } catch (_) {
+                // per-viewer convenience only
+            }
+            // The selection is keyed by CPU id, so it survives the re-order.
+            renderCpuUsage(lastCpuUsage, lastTopology, lastWorkers, lastUtilization);
         });
     }
     const cpuList = document.getElementById("cpuWorkersCpuList");

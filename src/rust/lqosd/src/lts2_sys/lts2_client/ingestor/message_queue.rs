@@ -643,6 +643,27 @@ impl MessageQueue {
                 }
                 self.blackboard_fragments.extend(fragments);
             }
+            // `insight-g9` REV-C1: the policy emit runs once per submission,
+            // ABOVE both spike guards, so a suppressed submission would enqueue
+            // policy commands that nothing drains (`general_queue` is drained
+            // only by `build_sessions`, after `flush_lts_batch`). Collapse exact
+            // repeats at THIS enqueue too, so a refused submission cannot grow
+            // the queue. The message-build dedupe still covers items carried
+            // across batches.
+            IngestorCommand::AllowSubnet(subnet) => {
+                if !self.general_queue.iter().any(|queued| {
+                    matches!(queued, IngestorCommand::AllowSubnet(existing) if existing == &subnet)
+                }) {
+                    self.general_queue.push(IngestorCommand::AllowSubnet(subnet));
+                }
+            }
+            IngestorCommand::IgnoreSubnet(subnet) => {
+                if !self.general_queue.iter().any(|queued| {
+                    matches!(queued, IngestorCommand::IgnoreSubnet(existing) if existing == &subnet)
+                }) {
+                    self.general_queue.push(IngestorCommand::IgnoreSubnet(subnet));
+                }
+            }
             _ => self.general_queue.push(command),
         }
     }
@@ -1034,5 +1055,95 @@ mod tests {
         }
         let expected: Vec<u8> = latest.into_iter().flatten().collect();
         assert_eq!(rebuilt, expected, "only the last board is emitted");
+    }
+
+    /// `insight-g9`: the policy lists are re-emitted on every submission, so one
+    /// batch can carry the same subnets repeatedly. The general arms keep the
+    /// FIRST occurrence only (in the order they consume it), and a single emit
+    /// is unchanged.
+    ///
+    /// REV-T3: the order pinned below is DRAIN order — `add_general` drains with
+    /// `pop()`, so the fixture is written reversed. Production payload order is
+    /// therefore reverse-of-config, a PRE-EXISTING property of that drain; this
+    /// test neither changes nor endorses it.
+    #[test]
+    fn repeated_policy_commands_keep_one_entry_per_subnet() {
+        // Written in reverse of `expected_*` because the drain is `pop()`.
+        fn policy_queue() -> Vec<IngestorCommand> {
+            vec![
+                IngestorCommand::IgnoreSubnet("198.51.100.0/24".to_string()),
+                IngestorCommand::IgnoreSubnet("192.168.0.0/16".to_string()),
+                IngestorCommand::AllowSubnet("100.64.0.0/10".to_string()),
+                IngestorCommand::AllowSubnet("10.0.0.0/8".to_string()),
+            ]
+        }
+
+        let expected_allowed = Some(vec!["10.0.0.0/8".to_string(), "100.64.0.0/10".to_string()]);
+        let expected_ignored = Some(vec![
+            "192.168.0.0/16".to_string(),
+            "198.51.100.0/24".to_string(),
+        ]);
+
+        let mut message = IngestSession::default();
+        let mut first_tick = policy_queue();
+        super::general::add_general(&mut message, &mut first_tick);
+        assert_eq!(
+            message.allowed_ips, expected_allowed,
+            "a single emit is unchanged"
+        );
+        assert_eq!(
+            message.ignored_ips, expected_ignored,
+            "a single emit is unchanged"
+        );
+
+        let mut second_tick = policy_queue();
+        super::general::add_general(&mut message, &mut second_tick);
+        assert_eq!(
+            message.allowed_ips, expected_allowed,
+            "a repeated emit adds no entries and keeps first-seen order"
+        );
+        assert_eq!(
+            message.ignored_ips, expected_ignored,
+            "a repeated emit adds no entries and keeps first-seen order"
+        );
+    }
+
+    /// `insight-g9` REV-T2: `build_sessions` drains `general_queue` through
+    /// `add_general`, so the enqueue-level collapse is the bound the packer
+    /// actually sees. Two identical allow and two identical ignore commands
+    /// through `ingest` leave exactly one of each queued.
+    #[test]
+    fn ingest_collapses_repeated_policy_commands() {
+        let mut queue = MessageQueue::new();
+        for _ in 0..2 {
+            queue.ingest(IngestorCommand::AllowSubnet("10.0.0.0/8".to_string()));
+            queue.ingest(IngestorCommand::AllowSubnet("172.16.0.0/12".to_string()));
+            queue.ingest(IngestorCommand::IgnoreSubnet("192.168.0.0/16".to_string()));
+            queue.ingest(IngestorCommand::IgnoreSubnet("10.99.0.0/16".to_string()));
+            // The same CIDR on BOTH variants: an ignore must not suppress the
+            // allow of equal value, and vice versa.
+            queue.ingest(IngestorCommand::AllowSubnet("203.0.113.0/24".to_string()));
+            queue.ingest(IngestorCommand::IgnoreSubnet("203.0.113.0/24".to_string()));
+        }
+
+        let mut allowed = Vec::new();
+        let mut ignored = Vec::new();
+        for command in &queue.general_queue {
+            match command {
+                IngestorCommand::AllowSubnet(subnet) => allowed.push(subnet.as_str()),
+                IngestorCommand::IgnoreSubnet(subnet) => ignored.push(subnet.as_str()),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            allowed,
+            vec!["10.0.0.0/8", "172.16.0.0/12", "203.0.113.0/24"],
+            "one push per distinct allow VALUE, in push order"
+        );
+        assert_eq!(
+            ignored,
+            vec!["192.168.0.0/16", "10.99.0.0/16", "203.0.113.0/24"],
+            "one push per distinct ignore VALUE, in push order"
+        );
     }
 }

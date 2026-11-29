@@ -8,7 +8,6 @@ license = "GPL-2.0-only"
 cursive = "0.21.1"
 lqos_config = { path = "../lqos_config" }
 lqos_power = { path = "../lqos_power" }
-lqos_netplan_helper = { path = "../lqos_netplan_helper" }
 nix.workspace = true
 anyhow.workspace = true
 once_cell = { workspace = true}

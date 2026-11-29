@@ -196,6 +196,26 @@ pub struct TopologyCanonicalRateInput {
     /// Where the chosen canonical rate inputs came from.
     #[serde(default)]
     pub source: TopologyCanonicalRateInputSource,
+    /// lqos-74t.209: the rate is a value the INTEGRATION filled in (no
+    /// operator/CRM rate existed), marked `"rateSource": "integration_default"`
+    /// on the network.json node. Provenance only: shaping reads the rate
+    /// exactly as before; AP polling may replace a defaulted rate. A separate
+    /// flag (not a `source` variant) because `source` already drives shaping
+    /// (`network_bandwidth.rs` CompatibilityExport handling).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub integration_default: bool,
+}
+
+/// The network.json node marker for an integration-filled rate (lqos-74t.209).
+pub const RATE_SOURCE_INTEGRATION_DEFAULT: &str = "integration_default";
+
+/// True when a network.json node carries the integration-default rate marker.
+pub fn network_node_rate_is_integration_default(node: &Map<String, Value>) -> bool {
+    node.get("rateSource").and_then(Value::as_str) == Some(RATE_SOURCE_INTEGRATION_DEFAULT)
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Canonical topology metadata for one node.
@@ -298,6 +318,8 @@ struct NetworkNodeSnapshot {
     node_type: String,
     download_mbps: Option<u64>,
     upload_mbps: Option<u64>,
+    /// lqos-74t.209: the node's rate is an integration default.
+    rate_is_integration_default: bool,
     latitude: Option<f32>,
     longitude: Option<f32>,
 }
@@ -850,6 +872,7 @@ fn canonical_rate_input_from_network_snapshot(
             legacy_imported_upload_mbps: snapshot.and_then(|node| node.upload_mbps),
                 legacy_imported_download_mbps_min: None,
                 legacy_imported_upload_mbps_min: None,
+                integration_default: false,
             source: TopologyCanonicalRateInputSource::AttachmentMax,
         };
     }
@@ -861,6 +884,7 @@ fn canonical_rate_input_from_network_snapshot(
         legacy_imported_upload_mbps: snapshot.and_then(|node| node.upload_mbps),
                 legacy_imported_download_mbps_min: None,
                 legacy_imported_upload_mbps_min: None,
+                integration_default: snapshot.is_some_and(|node| node.rate_is_integration_default),
         source: if snapshot.is_some() {
             TopologyCanonicalRateInputSource::CompatibilityExport
         } else {
@@ -914,6 +938,7 @@ fn build_network_node_index(
                 .to_string(),
             download_mbps: read_u64_field(node, "downloadBandwidthMbps"),
             upload_mbps: read_u64_field(node, "uploadBandwidthMbps"),
+            rate_is_integration_default: network_node_rate_is_integration_default(node),
             latitude: read_f32_field(node, "latitude"),
             longitude: read_f32_field(node, "longitude"),
         };
@@ -1162,6 +1187,7 @@ fn import_legacy_network_children(
                 legacy_imported_upload_mbps: upload,
                 legacy_imported_download_mbps_min: download_min,
                 legacy_imported_upload_mbps_min: upload_min,
+                integration_default: network_node_rate_is_integration_default(node),
                 source: TopologyCanonicalRateInputSource::ImportedNetworkJson,
             },
         });
@@ -2639,6 +2665,7 @@ mod tests {
                     legacy_imported_upload_mbps: None,
                 legacy_imported_download_mbps_min: None,
                 legacy_imported_upload_mbps_min: None,
+                integration_default: false,
                     source: TopologyCanonicalRateInputSource::AttachmentMax,
                 },
             }],
@@ -2728,6 +2755,7 @@ mod tests {
                     legacy_imported_upload_mbps: Some(100),
                 legacy_imported_download_mbps_min: None,
                 legacy_imported_upload_mbps_min: None,
+                integration_default: false,
                     source: TopologyCanonicalRateInputSource::ImportedNetworkJson,
                 },
             }],
@@ -3796,5 +3824,76 @@ mod device_ref_tests {
                 strip_device_ref(child);
             }
         }
+    }
+}
+
+/// lqos-74t.209: the integration-default rate marker survives both canonical
+/// import paths, and never changes the rate or its `source`.
+#[cfg(test)]
+mod integration_default_rate_tests {
+    use super::*;
+    use crate::{TopologyEditorNode, TopologyEditorStateFile};
+    use serde_json::json;
+
+    fn tree(marked: bool) -> Value {
+        let mut ap = json!({
+            "id": "ap0", "name": "AP 0", "type": "AP",
+            "downloadBandwidthMbps": 10000, "uploadBandwidthMbps": 10000,
+            "children": {}
+        });
+        if marked {
+            ap["rateSource"] = json!(RATE_SOURCE_INTEGRATION_DEFAULT);
+        }
+        json!({ "AP 0": ap })
+    }
+
+    #[test]
+    fn the_legacy_import_carries_the_marker() {
+        for marked in [true, false] {
+            let canonical = TopologyCanonicalStateFile::from_legacy_network_json(&tree(marked));
+            let node = canonical.nodes.iter().find(|n| n.node_id == "ap0").expect("ap0");
+            assert_eq!(node.rate_input.integration_default, marked);
+            assert_eq!(node.rate_input.intrinsic_download_mbps, Some(10000));
+            assert_eq!(
+                node.rate_input.source,
+                TopologyCanonicalRateInputSource::ImportedNetworkJson
+            );
+        }
+    }
+
+    #[test]
+    fn the_editor_and_network_import_carries_the_marker() {
+        for marked in [true, false] {
+            let editor = TopologyEditorStateFile {
+                schema_version: 1,
+                source: "python/integration_common".to_string(),
+                generated_unix: None,
+                ingress_identity: None,
+                nodes: vec![TopologyEditorNode {
+                    node_id: "ap0".to_string(),
+                    node_name: "AP 0".to_string(),
+                    ..TopologyEditorNode::default()
+                }],
+            };
+            let canonical = TopologyCanonicalStateFile::from_editor_and_network(
+                &editor,
+                &tree(marked),
+                TopologyCanonicalIngressKind::NativeIntegration,
+            );
+            let node = canonical.nodes.iter().find(|n| n.node_id == "ap0").expect("ap0");
+            assert_eq!(node.rate_input.integration_default, marked);
+            assert_eq!(node.rate_input.intrinsic_download_mbps, Some(10000));
+            assert_eq!(
+                node.rate_input.source,
+                TopologyCanonicalRateInputSource::CompatibilityExport,
+                "provenance never changes the shaping source"
+            );
+        }
+    }
+
+    #[test]
+    fn the_flag_is_omitted_from_json_when_false() {
+        let text = serde_json::to_string(&TopologyCanonicalRateInput::default()).unwrap();
+        assert!(!text.contains("integration_default"));
     }
 }

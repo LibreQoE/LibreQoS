@@ -65,6 +65,13 @@ impl InstallIntegrityReport {
     }
 }
 
+/// True when any member of the integrity set exists. A fresh host has none:
+/// there is no v3 tree to judge, so the "NOT package-owned (a hand-rolled
+/// install)" warning must not fire before the first install.
+pub fn v3_tree_present(set: &[&str], exists: impl Fn(&str) -> bool) -> bool {
+    set.iter().any(|path| exists(path))
+}
+
 /// Assess install integrity (pure over the seam).
 pub fn assess(query: &impl DpkgQuery, set: &[&str]) -> InstallIntegrityReport {
     let Some(package) = set.iter().find_map(|path| query.owner_of(path)) else {
@@ -222,5 +229,13 @@ mod tests {
         );
         assert!(report.is_supported());
         assert_eq!(report.defined_set_intact, None);
+    }
+
+    /// A fresh host (no bridge binary, no bridge unit) has no v3 tree, so the
+    /// integrity check is skipped rather than calling it hand-rolled.
+    #[test]
+    fn a_fresh_host_has_no_v3_tree_to_judge() {
+        assert!(!v3_tree_present(INTEGRITY_SET, |_| false));
+        assert!(v3_tree_present(INTEGRITY_SET, |path| path == BRIDGE_BINARY));
     }
 }

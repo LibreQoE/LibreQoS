@@ -1,7 +1,8 @@
-import {clearDiv, simpleRow, theading} from "./helpers/builders";
+import {clearDiv, simpleRow} from "./helpers/builders";
 import {formatMbps} from "./helpers/scaling";
 import {t, tn} from "./i18n/index.js";
 import {get_ws_client} from "./pubsub/ws";
+import {pageWindow} from "./ui/pagination.mjs";
 
 const wsClient = get_ws_client();
 const params = new Proxy(new URLSearchParams(window.location.search), {
@@ -79,7 +80,6 @@ function setRequestError(message = "") {
 
 function tableRow(row) {
     const tr = document.createElement("tr");
-    tr.classList.add("small");
 
     const circuitCell = document.createElement("td");
     const link = document.createElement("a");
@@ -109,32 +109,53 @@ function renderTable(rows) {
     if (!target) return;
     clearDiv(target);
 
-    if (!Array.isArray(rows) || rows.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "text-muted small";
-        empty.textContent = t("ethernet_caps.empty_filter");
-        target.appendChild(empty);
-        return;
-    }
-
     const wrap = document.createElement("div");
     wrap.classList.add("lqos-table-wrap");
     const table = document.createElement("table");
-    table.classList.add("lqos-table", "lqos-table-tight");
+    table.classList.add("lqos-table", "lqos-table-dense");
 
+    const widths = ["26%", "8%", "14%", "8%", "12%", "12%", "12%", "8%"];
+    const colgroup = document.createElement("colgroup");
+    widths.forEach((width) => {
+        const col = document.createElement("col");
+        col.style.width = width;
+        colgroup.appendChild(col);
+    });
+    table.appendChild(colgroup);
+
+    const headers = [
+        t("ethernet_caps.column.target"),
+        t("ethernet_caps.column.type"),
+        t("common.table.parent"),
+        t("ethernet_caps.column.ethernet"),
+        t("ethernet_caps.column.requested"),
+        t("ethernet_caps.column.applied"),
+        t("ethernet_caps.column.limiting_device"),
+        t("ethernet_caps.column.interface"),
+    ];
     const thead = document.createElement("thead");
-    thead.appendChild(theading(t("ethernet_caps.column.target")));
-    thead.appendChild(theading(t("ethernet_caps.column.type")));
-    thead.appendChild(theading(t("common.table.parent")));
-    thead.appendChild(theading(t("ethernet_caps.column.ethernet")));
-    thead.appendChild(theading(t("ethernet_caps.column.requested")));
-    thead.appendChild(theading(t("ethernet_caps.column.applied")));
-    thead.appendChild(theading(t("ethernet_caps.column.limiting_device")));
-    thead.appendChild(theading(t("ethernet_caps.column.interface")));
+    const headRow = document.createElement("tr");
+    headers.forEach((label) => {
+        const th = document.createElement("th");
+        th.scope = "col";
+        th.textContent = label;
+        headRow.appendChild(th);
+    });
+    thead.appendChild(headRow);
     table.appendChild(thead);
 
     const tbody = document.createElement("tbody");
-    rows.forEach((row) => tbody.appendChild(tableRow(row)));
+    if (!Array.isArray(rows) || rows.length === 0) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = headers.length;
+        td.className = "lqos-table-empty";
+        td.textContent = t("ethernet_caps.empty_filter");
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+    } else {
+        rows.forEach((row) => tbody.appendChild(tableRow(row)));
+    }
     table.appendChild(tbody);
     wrap.appendChild(table);
     target.appendChild(wrap);
@@ -147,10 +168,7 @@ function updateSummary(query, rows, requestFailed = false) {
     const next = document.getElementById("ethernetCapsNext");
     if (!summary || !pager || !prev || !next) return;
 
-    const totalPages = Math.max(1, Math.ceil(totalRows / pageSize));
-    const currentPage = (query?.page ?? 0) + 1;
-    const start = totalRows === 0 ? 0 : (currentPage - 1) * pageSize + 1;
-    const end = totalRows === 0 ? 0 : start + Math.max(0, rows.length - 1);
+    const view = pageWindow(totalRows, pageSize, query?.page ?? page);
 
     if (requestFailed) {
         summary.textContent = t("ethernet_caps.unavailable");
@@ -160,14 +178,26 @@ function updateSummary(query, rows, requestFailed = false) {
         return;
     }
 
+    if (view.page !== page) {
+        page = view.page;
+        requestPage();
+        return;
+    }
+
     summary.textContent = totalRows === 0
         ? t("ethernet_caps.none_active")
         : tn("ethernet_caps.targets_count", totalRows);
     pager.textContent = totalRows === 0
         ? t("common.page.position", {page: 1, pages: 1})
-        : t("ethernet_caps.showing", {start, end, total: totalRows, page: currentPage, pages: totalPages});
-    prev.disabled = currentPage <= 1;
-    next.disabled = currentPage >= totalPages;
+        : t("ethernet_caps.showing", {
+            start: view.start,
+            end: view.end,
+            total: totalRows,
+            page: view.page + 1,
+            pages: view.pages,
+        });
+    prev.disabled = view.page <= 0;
+    next.disabled = view.page >= view.pages - 1;
 }
 
 async function requestPage() {

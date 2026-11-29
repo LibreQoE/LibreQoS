@@ -1,18 +1,36 @@
-<div class="row">
-    <div class="col-12">
-        <h5 data-i18n="unknown_ips.title"><i class="fa fa-question"></i> Unrecognized IP Addresses</h5>
-        <p data-i18n="unknown_ips.intro">These are the IP addresses that have been seen on the network, but have not been assigned to a device.</p>
-        <div class="mb-2">
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="unknown_ips.title"><i class="fa fa-address-card"></i> Unrecognized IP Addresses</h1>
+            <p class="lqos-page-subtitle" data-i18n="unknown_ips.intro">These are the IP addresses that have been seen on the network, but have not been assigned to a device.</p>
+        </div>
+        <div class="lqos-page-actions">
             <button class="btn btn-primary" type="button" id="btnCsv" data-i18n="unknown_ips.download_csv">
                 <i class="fa fa-table"></i> Download as CSV
             </button>
-            <button class="btn btn-outline-danger ms-2" type="button" id="btnClear" data-i18n="unknown_ips.clear">
+            <button class="btn btn-outline-danger" type="button" id="btnClear" data-i18n="unknown_ips.clear">
                 <i class="fa fa-trash"></i> Clear Unknowns
             </button>
         </div>
-        <div id="unknown" data-i18n="common.state.loading_wait">
-            <i class="fa fa-spinner fa-spin"></i> Loading, Please Wait...
-        </div>
+    </header>
+    <div class="lqos-toolbar">
+        <select id="unknownPageSize" class="form-select" aria-label="Per page" data-i18n-aria-label="common.toolbar.per_page">
+            <option value="50">50</option>
+            <option value="100" selected>100</option>
+            <option value="250">250</option>
+        </select>
+    </div>
+    <div id="unknown" data-i18n="common.state.loading_wait">
+        <i class="fa fa-spinner fa-spin"></i> Loading, Please Wait...
+    </div>
+    <div class="lqos-pagination">
+        <span class="lqos-pagination-info" id="unknownPager"></span>
+        <button id="unknownPrev" type="button" class="btn btn-outline-secondary" aria-label="Previous page" data-i18n-aria-label="common.toolbar.previous_page">
+            <i class="fa fa-arrow-left" aria-hidden="true"></i>
+        </button>
+        <button id="unknownNext" type="button" class="btn btn-outline-secondary" aria-label="Next page" data-i18n-aria-label="common.toolbar.next_page">
+            <i class="fa fa-arrow-right" aria-hidden="true"></i>
+        </button>
     </div>
 </div>
 

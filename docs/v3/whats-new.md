@@ -30,7 +30,9 @@
 - **Your SQM setting still applies.** `[queues] default_sqm` (default
   `cake diffserv4`, as in v2.0) and per-circuit `sqm_override` pick each leaf
   queue. CAKE runs as the bridge's own CakeCore. `fq_codel` has no v3
-  implementation, and such circuits get a FIFO leaf. See
+  implementation: per-circuit `fq_codel` overrides are rewritten to `cake` and
+  a v2 `default_sqm = "fq_codel"` is migrated to `cake`, while `none` or other
+  non-CAKE values get a FIFO leaf. See
   [Known limitations](known-limitations.md).
 - **Dynamic CAKE allocation is available but off by default.** With
   `LIBREQOS_DPDK_DYNAMIC_CAKE=1` on an all-CAKE tree, idle circuits run a
@@ -41,8 +43,9 @@
   the heatmap and the live views.
 - **Unknown-IP tracking** shows traffic from hosts that match no circuit. See
   [Known limitations](known-limitations.md) for how it differs from v2.
-- **The heatmap** uses exact per-minute values instead of medians. Site and
-  global percentages are relative to the summed capacity of their members.
+- **The heatmap** uses exact per-minute values over a rolling 15-minute window
+  instead of medians. Site and global percentages are relative to the summed
+  capacity of their members.
 
 ## Configuration
 

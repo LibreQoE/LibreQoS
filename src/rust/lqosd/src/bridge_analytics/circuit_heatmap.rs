@@ -666,6 +666,10 @@ mod tests {
             tcp_sent_packets_up: 0,
             sent_pkts_down: 0,
             sent_pkts_up: 0,
+            udp_sent_packets_down: 0,
+            udp_sent_packets_up: 0,
+            icmp_sent_packets_down: 0,
+            icmp_sent_packets_up: 0,
         }
     }
 

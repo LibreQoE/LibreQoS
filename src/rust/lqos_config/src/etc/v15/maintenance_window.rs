@@ -55,11 +55,10 @@ pub struct MaintenanceWindowConfig {
     #[serde(default)]
     pub timezone: String,
     /// Decision 1: only shapes whose PREDICTED pause exceeds this (ms) are
-    /// gated. **RESERVED — a NO-OP today**: the static (predicted) class table
-    /// treats EVERY pause class as over the bound, so this knob changes nothing
-    /// (a reviewer nit). It is the calibration bound the Q1
-    /// *measured* refinement will filter on once a per-class predicted pause (ms)
-    /// exists. Resolved + logged at broker start (`MAINTENANCE_WINDOW_RESOLVED`).
+    /// gated. Enforced for `FullWorld`/`Baseline` with the conservative
+    /// install+drain hard caps (180 s); the other classes have no measured bound
+    /// and stay gated. A measured base+marginal can relax the full-world bound
+    /// later. Resolved + logged at broker start (`MAINTENANCE_WINDOW_RESOLVED`).
     #[serde(default = "default_max_pause_ms")]
     pub max_pause_ms: u64,
     /// Decision 6 / Q6: a deferred change older than this is FORCED (emitted

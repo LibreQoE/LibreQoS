@@ -19,7 +19,8 @@ use lqos_config::{Config, DeviceRef};
 use serde_json::json;
 use tracing::{debug, warn};
 
-use crate::ap_polling::{DeviceObservation, PollContext, PollFuture, Poller};
+use crate::ap_polling::{DeviceObservation, PollContext, PollFuture, PollOutcome, Poller};
+use crate::ap_polling_state::NotPolledReason;
 
 /// The shipped adapter documents, compiled into the daemon. The generic
 /// default is included for parse coverage but is never selected here: an
@@ -28,6 +29,10 @@ const BUILTIN_ADAPTERS: &[(&str, &str)] = &[
     (
         "airos.json",
         include_str!("../../dudarchy_poller/adapters/airos.json"),
+    ),
+    (
+        "aviat_wtm.json",
+        include_str!("../../dudarchy_poller/adapters/aviat_wtm.json"),
     ),
     (
         "cambium_epmp.json",
@@ -52,6 +57,10 @@ const BUILTIN_ADAPTERS: &[(&str, &str)] = &[
     (
         "procurve.json",
         include_str!("../../dudarchy_poller/adapters/procurve.json"),
+    ),
+    (
+        "racom_ray3.json",
+        include_str!("../../dudarchy_poller/adapters/racom_ray3.json"),
     ),
     (
         "routeros.json",
@@ -110,10 +119,10 @@ impl DudarchyPoller {
         device: &DeviceRef,
         timeout: Duration,
         context: PollContext<'_>,
-    ) -> Option<DeviceObservation> {
+    ) -> PollOutcome {
         let Some(mgmt_ip) = device.mgmt_ip else {
             debug!(node = %device.node_id, "AP poll skipped: no management IP");
-            return None;
+            return PollOutcome::NotPollable(NotPolledReason::NoManagementIp);
         };
         let config = context.config;
         let version = config.ap_polling.snmp_version;
@@ -122,7 +131,7 @@ impl DudarchyPoller {
                 node = %device.node_id,
                 "AP poll skipped: SNMPv3 is not supported by the vendored engine"
             );
-            return None;
+            return PollOutcome::NotPollable(NotPolledReason::Snmpv3Unsupported);
         }
         let community = Community::new(config.ap_polling_community().to_owned());
         let address = mgmt_ip.to_string();
@@ -145,7 +154,7 @@ impl DudarchyPoller {
                     adapter = %device_pin(config, device).unwrap_or(""),
                     "AP poll skipped: pinned adapter is not loaded"
                 );
-                return None;
+                return PollOutcome::NotPollable(NotPolledReason::UnsupportedModel);
             };
             let access = SnmpAccess {
                 community: community.clone(),
@@ -155,7 +164,7 @@ impl DudarchyPoller {
             if let Some(observation) =
                 observe_document(document, &mut reader, observed_at, &policy).await
             {
-                return Some(observation);
+                return PollOutcome::Observed(observation);
             }
             if preferred == SnmpVersion::V2c {
                 let access = SnmpAccess {
@@ -163,9 +172,11 @@ impl DudarchyPoller {
                     version: SnmpVersion::V1,
                 };
                 let mut reader = SnmpReader::new(address, &access, timeout, &cancel);
-                return observe_document(document, &mut reader, observed_at, &policy).await;
+                return observe_document(document, &mut reader, observed_at, &policy)
+                    .await
+                    .map_or(PollOutcome::Failed, PollOutcome::Observed);
             }
-            return None;
+            return PollOutcome::Failed;
         }
 
         {
@@ -174,8 +185,16 @@ impl DudarchyPoller {
                 version: preferred,
             };
             let mut reader = SnmpReader::new(address.clone(), &access, timeout, &cancel);
-            if let Some(document) = detect_document(&self.documents, &mut reader).await {
-                return observe_document(document, &mut reader, observed_at, &policy).await;
+            match detect_document(&self.documents, &mut reader).await {
+                Detection::Selected(document) => {
+                    return observe_document(document, &mut reader, observed_at, &policy)
+                        .await
+                        .map_or(PollOutcome::Failed, PollOutcome::Observed);
+                }
+                Detection::Unsupported => {
+                    return PollOutcome::NotPollable(NotPolledReason::UnsupportedModel);
+                }
+                Detection::NoResponse => {}
             }
         }
 
@@ -188,11 +207,40 @@ impl DudarchyPoller {
                 version: SnmpVersion::V1,
             };
             let mut reader = SnmpReader::new(address, &access, timeout, &cancel);
-            let document = detect_document(&self.documents, &mut reader).await?;
-            return observe_document(document, &mut reader, observed_at, &policy).await;
+            return match detect_document(&self.documents, &mut reader).await {
+                Detection::Selected(document) => {
+                    observe_document(document, &mut reader, observed_at, &policy)
+                        .await
+                        .map_or(PollOutcome::Failed, PollOutcome::Observed)
+                }
+                Detection::Unsupported => {
+                    PollOutcome::NotPollable(NotPolledReason::UnsupportedModel)
+                }
+                Detection::NoResponse => PollOutcome::Failed,
+            };
         }
 
-        None
+        PollOutcome::Failed
+    }
+}
+
+/// What the identity read proved. The distinction matters: an agent that
+/// answered but names no supported family is `NotPolled — unsupported model`,
+/// while an agent that never answered is a failed poll.
+enum Detection<'a> {
+    /// A non-default family document matched.
+    Selected(&'a Document),
+    /// The agent answered, but no supported family matched.
+    Unsupported,
+    /// Neither identity probe produced a value (timeout/error).
+    NoResponse,
+}
+
+fn classify_detection<'a>(selected: Option<&'a Document>, answered: bool) -> Detection<'a> {
+    match (selected, answered) {
+        (Some(document), _) => Detection::Selected(document),
+        (None, true) => Detection::Unsupported,
+        (None, false) => Detection::NoResponse,
     }
 }
 
@@ -245,11 +293,11 @@ fn pinned_document<'a>(
     Some(documents.iter().find(|document| document.id == pin))
 }
 
-/// Reads `sysDescr.0`/`sysObjectID.0` and selects a non-default adapter.
+/// Reads `sysDescr.0`/`sysObjectID.0` and classifies the family match.
 async fn detect_document<'a>(
     documents: &'a [Document],
     reader: &mut (dyn Reader + Send),
-) -> Option<&'a Document> {
+) -> Detection<'a> {
     let sys_descr = read_scalar(reader, &SYS_DESCR)
         .await
         .and_then(|value| match value {
@@ -262,7 +310,9 @@ async fn detect_document<'a>(
             WalkValue::Oid(text) => Some(text),
             _ => None,
         });
-    select_document(documents, sys_object_id.as_deref(), sys_descr.as_deref())
+    let answered = sys_descr.is_some() || sys_object_id.is_some();
+    let selected = select_document(documents, sys_object_id.as_deref(), sys_descr.as_deref());
+    classify_detection(selected, answered)
 }
 
 /// Selects the family document by fingerprint. The registry's generic
@@ -375,6 +425,8 @@ fn build_device_observation(
             "station_count": rows.len(),
             "stations": rows,
             "capacity_mbps": capacity.mbps,
+            "download_capacity_mbps": capacity.download_mbps,
+            "upload_capacity_mbps": capacity.upload_mbps,
             "capacity_source": capacity.source.to_string(),
         }),
     }
@@ -598,6 +650,23 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_without_a_family_is_unsupported_but_silence_is_failed() {
+        assert!(matches!(
+            classify_detection(None, true),
+            Detection::Unsupported
+        ));
+        assert!(matches!(
+            classify_detection(None, false),
+            Detection::NoResponse
+        ));
+        let document = airos_document();
+        assert!(matches!(
+            classify_detection(Some(&document), true),
+            Detection::Selected(_)
+        ));
+    }
+
+    #[test]
     fn an_exact_sys_object_id_beats_a_broader_prefix() {
         let poller = DudarchyPoller::new();
         // Wave reports exactly 41112; airOS and EdgeOS sit under it.
@@ -701,5 +770,128 @@ mod tests {
             .await
             .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn aviat_wtm_replay_yields_asymmetric_phy_capacity() {
+        let poller = DudarchyPoller::new();
+        let document = select_document(
+            &poller.documents,
+            Some("1.3.6.1.4.1.2509.11.1.1.13"),
+            Some("Aviat Networks WTM4800"),
+        )
+        .expect("aviat_wtm selects on WTM4800 sysObjectID");
+        assert_eq!(document.id, "aviat_wtm");
+
+        let transcript = serde_json::json!({
+            "steps": [
+                {
+                    "op": "get",
+                    "oid": "1.3.6.1.2.1.1.5.0",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.2.1.1.5.0", "value": {"type": "octet_string", "text": "aviat_westredd"}}]
+                },
+                {
+                    "op": "get",
+                    "oid": "1.3.6.1.2.1.1.1.0",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.2.1.1.1.0", "value": {"type": "octet_string", "text": "Aviat Networks WTM4800"}}]
+                },
+                {
+                    "op": "walk",
+                    "root": "1.3.6.1.4.1.2509.9.3.2.1.1.11",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.4.1.2509.9.3.2.1.1.11.63", "value": {"type": "integer", "value": 9902343}}]
+                },
+                {
+                    "op": "walk",
+                    "root": "1.3.6.1.4.1.2509.9.3.2.1.1.12",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.4.1.2509.9.3.2.1.1.12.63", "value": {"type": "integer", "value": 4950000}}]
+                }
+            ]
+        });
+        let mut reader = ReplayReader::new(&transcript.to_string());
+        let observation = observe_document(
+            document,
+            &mut reader,
+            SystemTime::UNIX_EPOCH,
+            &CapacityPolicy::default(),
+        )
+        .await
+        .expect("aviat_wtm yields an observation");
+
+        assert_eq!(observation.fields["adapter_id"].as_str(), Some("aviat_wtm"));
+        assert_eq!(observation.fields["station_count"].as_u64(), Some(0));
+        assert_eq!(observation.fields["capacity_source"].as_str(), Some("phy"));
+        assert_eq!(
+            observation.fields["download_capacity_mbps"].as_f64(),
+            Some(9902.0)
+        );
+        assert_eq!(
+            observation.fields["upload_capacity_mbps"].as_f64(),
+            Some(4950.0)
+        );
+        assert_eq!(observation.fields["capacity_mbps"].as_f64(), Some(4950.0));
+    }
+
+    #[tokio::test]
+    async fn racom_ray3_replay_yields_phy_capacity() {
+        let poller = DudarchyPoller::new();
+        let document = select_document(
+            &poller.documents,
+            Some("1.3.6.1.4.1.33555.4.1"),
+            Some("Microwave Link"),
+        )
+        .expect("racom_ray3 selects on RAy3-11 sysObjectID");
+        assert_eq!(document.id, "racom_ray3");
+
+        let transcript = serde_json::json!({
+            "steps": [
+                {
+                    "op": "get",
+                    "oid": "1.3.6.1.2.1.1.5.0",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.2.1.1.5.0", "value": {"type": "octet_string", "text": "ray3-mre"}}]
+                },
+                {
+                    "op": "get",
+                    "oid": "1.3.6.1.4.1.33555.4.2.1.13.0",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.4.1.33555.4.2.1.13.0", "value": {"type": "integer", "value": 1025855}}]
+                },
+                {
+                    "op": "get",
+                    "oid": "1.3.6.1.4.1.33555.4.2.1.17.0",
+                    "outcome": "present",
+                    "varbinds": [{"oid": "1.3.6.1.4.1.33555.4.2.1.17.0", "value": {"type": "integer", "value": 18}}]
+                }
+            ]
+        });
+        let mut reader = ReplayReader::new(&transcript.to_string());
+        let observation = observe_document(
+            document,
+            &mut reader,
+            SystemTime::UNIX_EPOCH,
+            &CapacityPolicy::default(),
+        )
+        .await
+        .expect("racom_ray3 yields an observation");
+
+        assert_eq!(
+            observation.fields["adapter_id"].as_str(),
+            Some("racom_ray3")
+        );
+        assert_eq!(observation.fields["station_count"].as_u64(), Some(0));
+        assert_eq!(observation.fields["capacity_source"].as_str(), Some("phy"));
+        assert_eq!(
+            observation.fields["download_capacity_mbps"].as_f64(),
+            Some(1026.0)
+        );
+        assert_eq!(
+            observation.fields["upload_capacity_mbps"].as_f64(),
+            Some(1026.0)
+        );
+        assert_eq!(observation.fields["capacity_mbps"].as_f64(), Some(1026.0));
     }
 }

@@ -16,8 +16,8 @@ Use esta integración cuando UISP sea su fuente de verdad CRM/NMS.
 
 Use esta guía para evitar confusión con opciones:
 
-1. Si está empezando, use `strategy = "ap_only"`.
-2. Cambie a `ap_site` cuando necesite agregación explícita por sitio.
+1. Si está empezando, use `topology.compile_mode = "ap_site"` (valor predeterminado recomendado; la clave heredada `strategy` se mantiene solo por compatibilidad).
+2. Use `ap_only` si prefiere una jerarquía plana por AP sin agregación por sitio.
 3. Use `full` cuando necesite jerarquía/backhaul completo, tenga margen de CPU y ya haya validado topología/overrides.
 4. Use `flat` solo si la jerarquía no es necesaria y prioriza rendimiento máximo.
 

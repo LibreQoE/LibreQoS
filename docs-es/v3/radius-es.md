@@ -126,7 +126,7 @@ habilitada, LibreQoS normaliza los formatos MAC de `Calling-Station-Id`. Con la
 coincidencia por usuario habilitada, compara `User-Name` de RADIUS literalmente
 con el mismo campo. No agregue una columna de usuario separada a archivos nuevos.
 
-```csv
+```text
 Circuit ID,Circuit Name,Device ID,Device Name,Parent Node,Parent Node ID,Anchor Node ID,MAC,IPv4,IPv6,Download Min Mbps,Upload Min Mbps,Download Max Mbps,Upload Max Mbps,Comment
 pppoe-42,Cliente 42,pppoe-42,Cliente 42,BNG Access,bng-access,core,customer42@example.net,,,10,5,60,20,Identidad de usuario PPPoE
 ```
@@ -148,7 +148,7 @@ a un proxy RADIUS. El proxy reenvía el tráfico Access-Request a AAA y los
 paquetes Accounting a LibreQoS. Configure LibreQoS para confiar en la dirección
 de origen estable del proxy, no en la dirección del BNG.
 
-```routeros
+```text
 /ip pool add name=pppoe-subscribers ranges=100.64.0.2-100.64.255.254
 /ppp profile add name=pppoe-radius local-address=100.64.0.1 remote-address=pppoe-subscribers use-encryption=no
 /interface pppoe-server server add interface=ether3 service-name=internet default-profile=pppoe-radius authentication=pap one-session-per-host=yes disabled=no
@@ -179,7 +179,7 @@ Mbps de subida.
 
 ## Validar antes de producción
 
-Use el [arnés PPPoE RADIUS](../../radius-harness/README.md) incluido en un host
+Use el arnés PPPoE RADIUS (`radius-harness/README.md` en el repositorio) incluido en un host
 libvirt/KVM para probar un checkout de LibreQoS sin instalar los artefactos Rust
 en el huésped. Crea VMs descartables de RouterOS, FreeRADIUS, LibreQoS y cliente
 PPPoE, y las elimina con `down`.

@@ -767,6 +767,7 @@ async fn build_imported_full2_bundle_from_data(
                             mapping: &graph[node],
                             download: config.queues.generated_pn_download_mbps,
                             upload: config.queues.generated_pn_upload_mbps,
+                            rate_is_default: true,
                         },
                     );
                 } else {
@@ -790,8 +791,15 @@ async fn build_imported_full2_bundle_from_data(
                     let mut upload_capacity =
                         min_capacity_along_route(&graph, &route_from_node_to_root);
 
+                    // lqos-74t.209: whether the rate below is the generated-PN
+                    // DEFAULT (or inherited only from upstream route because the
+                    // AP itself has no UISP capacity telemetry, e.g. Cambium ePMP
+                    // blackBox devices) rather than a UISP AP capacity or an override.
+                    let mut rate_is_default = false;
+
                     // Apply AP capacities
                     if let GraphMapping::AccessPoint {
+                        id,
                         download_mbps,
                         upload_mbps,
                         ..
@@ -801,20 +809,34 @@ async fn build_imported_full2_bundle_from_data(
                         download_capacity = u64::min(download_capacity, *download_mbps);
                         upload_capacity = u64::min(upload_capacity, *upload_mbps);
                         //println!("Now: {download_capacity}/{upload_capacity}");
+                        if let Some(raw_device) = uisp_data.find_device_by_id(id) {
+                            let has_uisp_capacity = raw_device.overview.as_ref().is_some_and(|o| {
+                                o.downlinkCapacity.is_some()
+                                    || o.uplinkCapacity.is_some()
+                                    || o.totalCapacity.is_some()
+                                    || o.theoreticalTotalCapacity.is_some()
+                            });
+                            if !has_uisp_capacity {
+                                rate_is_default = true;
+                            }
+                        }
                     }
 
                     // 0 isn't possible
                     if download_capacity < 1 {
                         download_capacity = config.queues.generated_pn_download_mbps;
+                        rate_is_default = true;
                     }
                     if upload_capacity < 1 {
                         upload_capacity = config.queues.generated_pn_upload_mbps;
+                        rate_is_default = true;
                     }
 
                     // Ignore option
                     if config.uisp_integration.ignore_calculated_capacity {
                         download_capacity = config.queues.generated_pn_download_mbps;
                         upload_capacity = config.queues.generated_pn_upload_mbps;
+                        rate_is_default = true;
                     }
 
                     // Overrides
@@ -829,9 +851,11 @@ async fn build_imported_full2_bundle_from_data(
                         debug!("Capacity was: {} / {}", download_capacity, upload_capacity);
                         if let Some(down) = bw_override.download_bandwidth_mbps {
                             download_capacity = down as u64;
+                            rate_is_default = false;
                         }
                         if let Some(up) = bw_override.upload_bandwidth_mbps {
                             upload_capacity = up as u64;
+                            rate_is_default = false;
                         }
                         debug!(
                             "Capacity is now: {} / {}",
@@ -1045,6 +1069,7 @@ async fn build_imported_full2_bundle_from_data(
                                     mapping: &graph[node],
                                     download: download_capacity,
                                     upload: upload_capacity,
+                                    rate_is_default,
                                 },
                             );
                         }
@@ -1106,6 +1131,7 @@ async fn build_imported_full2_bundle_from_data(
             mapping: &graph[orphans],
             download: config.queues.generated_pn_download_mbps,
             upload: config.queues.generated_pn_upload_mbps,
+            rate_is_default: true,
         },
     );
     // §`lqos-74t.11` G2: record each present SITE's current (non-orphan) parent so
@@ -5000,6 +5026,7 @@ mod tests {
                 mapping,
                 download: 1000,
                 upload: 1000,
+                rate_is_default: false,
             },
         );
         let device = test_uisp_device("device-present", "Present AP");

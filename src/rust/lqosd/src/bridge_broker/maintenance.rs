@@ -12,9 +12,10 @@
 //!
 //! ## The PRUNED pause set (§14 pin 3)
 //! `lpm_delta` (G3) and the same-owner reparent (G1-L2) are PAUSE-FREE and are
-//! NOT in the set. The current class set: full-world bulk/reload · `Baseline` ·
-//! capacity regrow · kind flip (G2) · the shard-set change (`>4G` add /
-//! boundary-crossing re-rate).
+//! NOT in the set. A pure rate refresh over the full-world op bound is also
+//! PAUSE-FREE (the rate-only guard; class-producing checks still win). The
+//! current class set: full-world bulk/reload · `Baseline` · capacity regrow ·
+//! kind flip (G2) · the shard-set change (`>4G` add / boundary-crossing re-rate).
 //!
 //! ## Q10 hole (§14 pin 4) — DOCUMENTED
 //! A span-changing reparent is pause-class but the broker has NO ownership input
@@ -32,6 +33,13 @@ use std::collections::{BTreeMap, HashMap};
 /// The engine's shard-tin ceil gate (`shard_tin::shard_eligible`): a circuit at
 /// or above this rate is SHARDED. In kbps (the leaf op's rate unit).
 pub const SHARD_CEILING_KBPS: u32 = 4_000_000;
+
+/// The conservative full-world install+drain pause upper bound (the R3 path sets
+/// both deadlines; `bridge_rs/config.rs` hard caps: 120 s install + 60 s drain).
+/// Used for `max_pause_ms` until a shared/measured base+marginal exists.
+pub const FULL_WORLD_INSTALL_MAX_MS: u64 = 120_000;
+pub const FULL_WORLD_DRAIN_MAX_MS: u64 = 60_000;
+pub const FULL_WORLD_PAUSE_UPPER_MS: u64 = FULL_WORLD_INSTALL_MAX_MS + FULL_WORLD_DRAIN_MAX_MS;
 
 /// The DERIVED pause class of an emitted delta. A shape NOT in this set is
 /// PAUSE-FREE and is never deferred (§14 pin 1).
@@ -66,6 +74,16 @@ impl PauseClass {
             PauseClass::KindFlip => "queue-kind flip",
             PauseClass::ShardSetChange => "shard-set change",
             PauseClass::Reparent => "span-changing reparent",
+        }
+    }
+
+    /// The conservative predicted pause upper bound, or `None` when there is no
+    /// measured bound (the class stays gated). Only the full-world paths have a
+    /// conservative install+drain cap today; the other classes remain held.
+    pub fn predicted_pause_ms(self) -> Option<u64> {
+        match self {
+            PauseClass::FullWorld | PauseClass::Baseline => Some(FULL_WORLD_PAUSE_UPPER_MS),
+            _ => None,
         }
     }
 }
@@ -188,6 +206,82 @@ fn applied_leaf<'a>(
     })
 }
 
+fn applied_inner<'a>(
+    applied: Option<&'a DataplaneTransaction>,
+    node_id: &str,
+) -> Option<&'a DataplaneInnerOp> {
+    applied?.inner_ops.iter().find(|op| match op {
+        DataplaneInnerOp::Upsert { node_id: id, .. }
+        | DataplaneInnerOp::Remove { node_id: id }
+        | DataplaneInnerOp::Move { node_id: id, .. } => id == node_id,
+    })
+}
+
+/// True when `delta` changes only the RATE pairs of existing leaves/inners and
+/// every structural field is unchanged. The caller runs the class-producing
+/// checks first; this is the full-world op-count bypass, not a new pause class.
+fn rate_only_delta(delta: &DataplaneTransaction, applied: &DataplaneTransaction) -> bool {
+    // An absent capacity on the applied base is an older-schema LKG, not a
+    // change; the regrow check in `pause_class` already needs BOTH sides.
+    let capacity_changed = match (delta.circuit_capacity, applied.circuit_capacity) {
+        (Some(d), Some(a)) => d != a,
+        _ => false,
+    };
+    if capacity_changed
+        || delta.schema_version != applied.schema_version
+        || !delta.mapping_ops.is_empty()
+        || !delta.lpm_delta.is_empty()
+        || !delta.steering_vlans.is_empty()
+    {
+        return false;
+    }
+    for op in &delta.leaf_ops {
+        let DataplaneLeafOp::Upsert {
+            circuit_id,
+            parent_node_id,
+            aqm,
+            admin_up,
+            ..
+        } = op
+        else {
+            return false;
+        };
+        let Some(DataplaneLeafOp::Upsert {
+            parent_node_id: base_parent,
+            aqm: base_aqm,
+            admin_up: base_admin,
+            ..
+        }) = applied_leaf(Some(applied), circuit_id)
+        else {
+            return false;
+        };
+        if parent_node_id != base_parent || aqm != base_aqm || *admin_up != *base_admin {
+            return false;
+        }
+    }
+    for op in &delta.inner_ops {
+        let DataplaneInnerOp::Upsert {
+            node_id,
+            parent_node_id,
+            ..
+        } = op
+        else {
+            return false;
+        };
+        let Some(DataplaneInnerOp::Upsert {
+            parent_node_id: base_parent,
+            ..
+        }) = applied_inner(Some(applied), node_id)
+        else {
+            return false;
+        };
+        if parent_node_id != base_parent {
+            return false;
+        }
+    }
+    true
+}
+
 fn leaf_ceil_kbps(op: &DataplaneLeafOp) -> u32 {
     match op {
         DataplaneLeafOp::Upsert { download, .. } => download.ceil_kbps,
@@ -262,6 +356,14 @@ pub fn pause_class(
         && reparent_spans_owners(applied, owners, delta)
     {
         return Some(PauseClass::Reparent);
+    }
+    // A pure rate refresh is PAUSE-FREE even over the full-world op bound. The
+    // class-producing checks above still win (kind/shard/reparent/capacity), so
+    // this guard never bypasses a structural pause.
+    if let Some(applied) = applied
+        && rate_only_delta(delta, applied)
+    {
+        return None;
     }
     // Full-world bulk / full reload: the op count exceeds the SHARED threshold.
     let ops = delta.inner_ops.len() + delta.leaf_ops.len() + delta.mapping_ops.len();
@@ -548,5 +650,116 @@ mod tests {
         });
         // (an inner Move — a reparent — is the documented Q10 hole; not deferred)
         assert_eq!(pause_class(&d, None, 50_000, None, &BTreeMap::new()), None);
+    }
+
+    fn inner_rate(node: &str, parent: &str, ceil_kbps: u32) -> DataplaneInnerOp {
+        DataplaneInnerOp::Upsert {
+            node_id: node.to_string(),
+            parent_node_id: parent.to_string(),
+            download: DataplaneRatePair {
+                commit_kbps: ceil_kbps / 4,
+                ceil_kbps,
+            },
+            upload: DataplaneRatePair {
+                commit_kbps: ceil_kbps / 4,
+                ceil_kbps,
+            },
+        }
+    }
+
+    fn rate_only_world(n: usize) -> (DataplaneTransaction, DataplaneTransaction) {
+        let mut base = tx(ApplyMode::Incremental);
+        let mut delta = tx(ApplyMode::Incremental);
+        for i in 0..n {
+            base.leaf_ops.push(leaf(&format!("c-{i}"), 100_000, "cake"));
+            delta.leaf_ops.push(leaf(&format!("c-{i}"), 100_001, "cake"));
+        }
+        base.inner_ops.push(inner("site", "root"));
+        delta.inner_ops.push(inner_rate("site", "root", 2));
+        (base, delta)
+    }
+
+    #[test]
+    fn a_full_world_rate_only_delta_is_pause_free() {
+        let (base, delta) = rate_only_world(500);
+        assert_eq!(
+            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn an_inner_only_rate_delta_is_pause_free() {
+        // AP/site rate refresh: existing inner nodes, same parent, rates only.
+        let mut base = tx(ApplyMode::Incremental);
+        let mut delta = tx(ApplyMode::Incremental);
+        for i in 0..500 {
+            base.inner_ops
+                .push(inner_rate(&format!("n-{i}"), "root", 1));
+            delta.inner_ops
+                .push(inner_rate(&format!("n-{i}"), "root", 2));
+        }
+        assert_eq!(
+            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_rate_only_delta_with_an_old_base_capacity_is_pause_free() {
+        let (base, mut delta) = rate_only_world(500);
+        delta.circuit_capacity = Some(2048);
+        assert_eq!(
+            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_full_world_admin_change_still_holds() {
+        let (base, mut delta) = rate_only_world(500);
+        if let Some(DataplaneLeafOp::Upsert { admin_up, .. }) = delta.leaf_ops.first_mut() {
+            *admin_up = false;
+        }
+        assert_eq!(
+            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            Some(PauseClass::FullWorld)
+        );
+    }
+
+    #[test]
+    fn a_small_cake_parameter_change_is_pause_free() {
+        let mut base = tx(ApplyMode::Incremental);
+        base.leaf_ops.push(leaf("c-1", 100_000, "cake"));
+        let mut delta = tx(ApplyMode::Incremental);
+        let mut op = leaf("c-1", 100_000, "cake");
+        if let DataplaneLeafOp::Upsert { aqm, .. } = &mut op {
+            *aqm = DataplaneLeafAqm::Cake {
+                diffserv4: false,
+                rtt_ms: None,
+            };
+        }
+        delta.leaf_ops.push(op);
+        assert_eq!(
+            pause_class(&delta, Some(&base), 50_000, None, &BTreeMap::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn a_schema_change_is_not_rate_only() {
+        let (base, mut delta) = rate_only_world(500);
+        delta.schema_version = Some(7);
+        assert_eq!(
+            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            Some(PauseClass::FullWorld)
+        );
+    }
+
+    #[test]
+    fn the_full_world_predicted_pause_is_the_install_plus_drain_cap() {
+        assert_eq!(PauseClass::FullWorld.predicted_pause_ms(), Some(180_000));
+        assert_eq!(PauseClass::Baseline.predicted_pause_ms(), Some(180_000));
+        assert_eq!(PauseClass::KindFlip.predicted_pause_ms(), None);
     }
 }

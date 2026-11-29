@@ -1,4 +1,5 @@
 import {ThroughputRingBufferGraph} from "../graphs/throughput_ring_graph";
+import {pulsePalette} from "../graphs/live_traffic_pulse_canvas";
 import {ThroughputRingBufferGraphTimescale} from "../graphs/throughput_ring_graph_timescale";
 import {DashletBaseInsight} from "./insight_dashlet_base";
 import {t, tn} from "../i18n/index.js";
@@ -110,9 +111,9 @@ export class ThroughputRingDash extends DashletBaseInsight{
     }
 
     legendKeyHtml() {
-        const palette = window.graphPalette || [];
+        const p = pulsePalette();
         const dot = (color) => `<span class="dashbox-legend-dot" style="background:${color}"></span>`;
-        return `${dot(palette[0])}<span>${t("graph.pie.mapped")}</span> ${dot(palette[1])}<span>${t("graph.pie.unmapped")}</span>`;
+        return `${dot(p.mapped)}<span>${t("graph.pie.mapped")}</span> ${dot(p.unmapped)}<span>${t("graph.pie.unmapped")}</span>`;
     }
 
     // `.64.2.3`: re-render the handle key from the CURRENT palette (the dots were

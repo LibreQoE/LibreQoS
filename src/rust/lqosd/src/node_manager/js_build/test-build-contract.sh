@@ -253,7 +253,7 @@ if (globalThis.LQOS_I18N?.locale !== "es") {
 }
 delete globalThis.LQOS_I18N.messages[key];
 const withEnglish = runtime.t(key);
-if (withEnglish !== "Tree") {
+if (withEnglish !== "Site / AP / OLT") {
   problems.push(`${key} must fall back to the English text, rendered ${JSON.stringify(withEnglish)}`);
 }
 delete globalThis.LQOS_I18N_EN;

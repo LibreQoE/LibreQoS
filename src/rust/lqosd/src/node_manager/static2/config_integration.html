@@ -107,8 +107,9 @@
             <div class="lqos-config-panel-header">
                 <div>
                     <h5 class="lqos-config-panel-title" data-i18n="config.integration.ap_polling.title">AP Polling</h5>
-                    <div class="lqos-config-panel-subtitle" data-i18n="config.integration.ap_polling.subtitle">Poll access points over SNMP for station inventory and capacity. Polling is diagnostic: it never changes shaping by itself.</div>
+                    <div class="lqos-config-panel-subtitle" data-i18n="config.integration.ap_polling.subtitle">Poll access points over SNMP for station inventory and capacity. A measured capacity replaces an AP rate the integration filled in by default; a rate you set yourself always wins.</div>
                 </div>
+                <a class="btn btn-outline-secondary btn-sm" href="capacities.html" data-i18n="config.integration.ap_polling.view_poller">View Poller</a>
             </div>
 
             <div class="row g-3">
@@ -120,7 +121,7 @@
                         <div class="mb-3 form-check">
                             <input type="checkbox" class="form-check-input" id="apPollingEnabled">
                             <label class="form-check-label" for="apPollingEnabled" data-i18n="config.integration.ap_polling.enabled">Enable AP Polling</label>
-                            <div class="form-text" data-i18n="config.integration.ap_polling.enabled_help">A failed poll raises an alert after the configured number of consecutive failures.</div>
+                            <div class="form-text" data-i18n="config.integration.ap_polling.enabled_help">SNMP failures appear on the Poller page only; they do not raise an alert.</div>
                         </div>
 
                         <div class="mb-0">
@@ -136,8 +137,8 @@
                         <h6 class="lqos-config-section-title" data-i18n="config.integration.ap_polling.factors.title">Per-Model Capacity Factors</h6>
                         <div class="lqos-config-section-subtitle" data-i18n="config.integration.ap_polling.factors.subtitle">Scale polled capacity per model. 1.0 uses the reported value as-is; higher values are rejected.</div>
 
-                        <div class="table-responsive">
-                            <table class="table table-sm align-middle mb-2">
+                        <div class="table-responsive lqos-table-wrap">
+                            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-2">
                                 <thead>
                                     <tr>
                                         <th scope="col" data-i18n="config.integration.ap_polling.factors.model">Model</th>
@@ -157,32 +158,62 @@
 
                 <div class="col-12">
                     <div class="lqos-config-section">
-                        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
-                            <h6 class="lqos-config-section-title mb-0" data-i18n="config.integration.ap_polling.status.title">Observed Devices</h6>
-                            <button type="button" class="btn btn-outline-secondary btn-sm" id="apPollingRefresh" data-i18n="config.integration.ap_polling.status.refresh">Refresh</button>
-                        </div>
-                        <div class="alert alert-warning d-none" id="apPollingUnavailable" role="alert"></div>
-                        <div class="form-text mb-2" id="apPollingStatusLine"></div>
-                        <div class="table-responsive">
-                            <table class="table table-sm align-middle" id="apPollingTable">
-                                <thead>
-                                    <tr>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.device">Device</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.adapter">Adapter</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.capacity">Capacity (Mbps)</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.stations">Stations Observed</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.pinned">CRM-Pinned</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.drift">Drift</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.last_poll">Last Poll</th>
-                                        <th scope="col" data-i18n="config.integration.ap_polling.status.state">Status</th>
-                                    </tr>
-                                </thead>
-                                <tbody id="apPollingRows"></tbody>
-                            </table>
+                        <h6 class="lqos-config-section-title" data-i18n="config.integration.ap_polling.snmp.title">SNMP Access</h6>
+                        <div class="lqos-config-section-subtitle" data-i18n="config.integration.ap_polling.snmp.subtitle">LibreQoS reads each AP over SNMP v2c at its management IP (UDP 161).</div>
+                        <div class="alert alert-warning d-none" id="apPollingV3Warning" role="alert" data-i18n="config.integration.ap_polling.snmp.v3_unsupported">lqos.conf selects SNMPv3, which the poller does not support yet: every AP is skipped. Save here to switch back to SNMP v2c.</div>
+                        <div class="row g-3">
+                            <div class="col-12 col-lg-6">
+                                <label for="apPollingCommunity" class="form-label" data-i18n="config.integration.ap_polling.snmp.community">SNMP Community</label>
+                                <div class="input-group">
+                                    <input type="password" class="form-control" id="apPollingCommunity" autocomplete="new-password">
+                                    <button type="button" class="btn btn-outline-secondary" id="clearApPollingCommunity" data-i18n="common.action.clear">Clear</button>
+                                </div>
+                                <div class="form-text" id="apPollingCommunityStatus"></div>
+                                <div class="form-text" data-i18n="config.integration.ap_polling.snmp.community_help">Leave empty to use the Sonar SNMP community.</div>
+                            </div>
+                            <div class="col-6 col-lg-3">
+                                <label for="apPollingTimeout" class="form-label" data-i18n="config.integration.ap_polling.snmp.timeout">Timeout (ms)</label>
+                                <input type="number" class="form-control" id="apPollingTimeout" min="100" step="100">
+                            </div>
                         </div>
                     </div>
                 </div>
             </div>
+        </section>
+
+        <section class="lqos-config-panel">
+            <details>
+                <summary class="lqos-config-panel-title" data-i18n="config.integration.health.title">Advanced: upstream link health</summary>
+                <div class="lqos-config-panel-subtitle mt-2" data-i18n="config.integration.health.subtitle">LibreQoS checks each link between sites. A link that stops answering is taken out of the shaping tree until it recovers. Most networks never need to change these.</div>
+                <div class="lqos-config-section mt-3">
+                    <div class="mb-3 form-check">
+                        <input type="checkbox" class="form-check-input" id="healthEnabled">
+                        <label class="form-check-label" for="healthEnabled" data-i18n="config.integration.health.enabled">Check upstream links</label>
+                    </div>
+                    <div class="row g-3">
+                        <div class="col-6 col-lg-4">
+                            <label for="healthProbeInterval" class="form-label" data-i18n="config.integration.health.probe_interval">Check every (seconds)</label>
+                            <input type="number" class="form-control" id="healthProbeInterval" min="1" step="1">
+                        </div>
+                        <div class="col-6 col-lg-4">
+                            <label for="healthFailAfter" class="form-label" data-i18n="config.integration.health.fail_after">Mark a link down after (missed checks)</label>
+                            <input type="number" class="form-control" id="healthFailAfter" min="1" step="1">
+                        </div>
+                        <div class="col-6 col-lg-4">
+                            <label for="healthHoldDown" class="form-label" data-i18n="config.integration.health.hold_down">Keep it down at least (seconds)</label>
+                            <input type="number" class="form-control" id="healthHoldDown" min="0" step="1">
+                        </div>
+                        <div class="col-6 col-lg-4">
+                            <label for="healthClearAfter" class="form-label" data-i18n="config.integration.health.clear_after">Bring it back after (good checks)</label>
+                            <input type="number" class="form-control" id="healthClearAfter" min="1" step="1">
+                        </div>
+                        <div class="col-6 col-lg-4">
+                            <label for="healthDebounce" class="form-label" data-i18n="config.integration.health.debounce">Wait before re-shaping (seconds)</label>
+                            <input type="number" class="form-control" id="healthDebounce" min="0" step="1">
+                        </div>
+                    </div>
+                </div>
+            </details>
         </section>
 
         <div class="lqos-config-actions">

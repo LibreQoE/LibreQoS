@@ -1,0 +1,79 @@
+<div class="lqos-config-page">
+    <div id="configMenuContainer"></div>
+
+    <form class="lqos-config-grid">
+        <section class="lqos-config-panel">
+            <div class="lqos-config-panel-header">
+                <div>
+                    <h5 class="lqos-config-panel-title" data-i18n="config.maintenance.title">Maintenance Window</h5>
+                    <div class="lqos-config-panel-subtitle" data-i18n="config.maintenance.subtitle">Topology changes that briefly pause shaping, such as a full reload or a source switch, wait for this window. Small changes apply immediately.</div>
+                </div>
+            </div>
+
+            <div class="row g-3">
+                <div class="col-12 col-xl-6">
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.maintenance.schedule.title">Schedule</h6>
+
+                        <div class="mb-3 form-check">
+                            <input type="checkbox" class="form-check-input" id="mwEnabled">
+                            <label class="form-check-label" for="mwEnabled" data-i18n="config.maintenance.enabled">Hold disruptive changes for the maintenance window</label>
+                            <div class="form-text" data-i18n="config.maintenance.enabled_help">When off, every change applies as soon as it is ready.</div>
+                        </div>
+
+                        <div class="row g-2 mb-1">
+                            <div class="col-6">
+                                <label for="mwStart" class="form-label" data-i18n="config.maintenance.start">Opens at</label>
+                                <input type="time" class="form-control" id="mwStart" step="60">
+                            </div>
+                            <div class="col-6">
+                                <label for="mwEnd" class="form-label" data-i18n="config.maintenance.end">Closes at</label>
+                                <input type="time" class="form-control" id="mwEnd" step="60">
+                            </div>
+                        </div>
+                        <div class="form-text mb-3" id="mwScheduleNote"></div>
+
+                        <div class="mb-3">
+                            <label for="mwTimezone" class="form-label" data-i18n="config.maintenance.timezone">Timezone</label>
+                            <select class="form-select" id="mwTimezone"></select>
+                        </div>
+
+                        <div class="mb-0">
+                            <label for="mwForceHours" class="form-label" data-i18n="config.maintenance.force_hours">Apply anyway after (hours)</label>
+                            <input type="number" class="form-control" id="mwForceHours" min="1" step="1">
+                            <div class="form-text" data-i18n="config.maintenance.force_hours_help">A change held longer than this applies even outside the window, so nothing waits forever.</div>
+                        </div>
+
+                        <div class="alert alert-info mt-3 mb-0" data-i18n="config.maintenance.restart_note">Schedule changes take effect after restarting the libreqos-lqosd service.</div>
+                    </div>
+                </div>
+
+                <div class="col-12 col-xl-6">
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.maintenance.status.title">Right now</h6>
+                        <div class="mb-2" id="mwOpenState"></div>
+                        <div class="mb-3" id="mwHeldState"></div>
+
+                        <h6 class="lqos-config-section-title" data-i18n="config.maintenance.actions.title">Apply without waiting</h6>
+                        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+                            <button type="button" class="btn btn-outline-warning btn-sm" id="mwApplyNow" data-i18n="config.maintenance.actions.apply_now">Apply held change now</button>
+                        </div>
+                        <div class="d-flex flex-wrap gap-2 align-items-center mb-2">
+                            <label for="mwBreakGlassMinutes" class="form-label mb-0" data-i18n="config.maintenance.actions.open_for">Open the window for</label>
+                            <input type="number" class="form-control form-control-sm w-auto" id="mwBreakGlassMinutes" min="1" max="1440" step="1" value="60">
+                            <span data-i18n="config.maintenance.actions.minutes">minutes</span>
+                            <button type="button" class="btn btn-outline-warning btn-sm" id="mwBreakGlass" data-i18n="config.maintenance.actions.open">Open</button>
+                        </div>
+                        <div class="form-text" data-i18n="config.maintenance.actions.help">Applying a held change can pause shaping for a moment. Both actions are logged.</div>
+                        <div class="form-text" id="mwActionResult"></div>
+                    </div>
+                </div>
+            </div>
+        </section>
+
+        <div class="lqos-config-actions">
+            <button type="button" id="saveButton" class="btn btn-outline-primary" data-i18n="config.maintenance.save">Save Changes</button>
+        </div>
+    </form>
+</div>
+<script src="config_maintenance.js%CACHEBUSTERS%"></script>

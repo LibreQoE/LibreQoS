@@ -1,7 +1,9 @@
 # Web UI language
 
+**Version: LibreQoS v3.**
+
 The `lqosd` dashboard at `http://your_shaper_ip:9123` can show its frame in
-English or Spanish.
+English (`en`), Spanish (`es`), or Brazilian Portuguese (`pt-BR`).
 
 ## Choosing a language
 

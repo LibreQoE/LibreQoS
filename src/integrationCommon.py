@@ -241,6 +241,15 @@ class DeviceRef:
 		return payload
 
 
+# The generated-PN default node rate, read once at import (as the former
+# default-argument values were).
+_DEFAULT_NODE_DOWNLOAD_MBPS = generated_pn_download_mbps()
+_DEFAULT_NODE_UPLOAD_MBPS = generated_pn_upload_mbps()
+
+# lqos-74t.209: the network.json marker for a rate the integration filled in.
+RATE_SOURCE_INTEGRATION_DEFAULT = "integration_default"
+
+
 class NetworkNode:
 	# Defines a node on a LibreQoS network graph.
 	# Nodes default to being disconnected, and
@@ -263,7 +272,7 @@ class NetworkNode:
 	longitude: float
 	device_ref: Optional[DeviceRef]
 
-	def __init__(self, id: str, displayName: str = "", parentId: str = "", type: NodeType = NodeType.site, download: int = generated_pn_download_mbps(), upload: int = generated_pn_upload_mbps(), ipv4: List = [], ipv6: List = [], address: str = "", mac: str = "", customerName: str = "", networkJsonId: str = "", latitude = None, longitude = None, device_ref: Optional[DeviceRef] = None) -> None:
+	def __init__(self, id: str, displayName: str = "", parentId: str = "", type: NodeType = NodeType.site, download: Optional[int] = None, upload: Optional[int] = None, ipv4: List = [], ipv6: List = [], address: str = "", mac: str = "", customerName: str = "", networkJsonId: str = "", latitude = None, longitude = None, device_ref: Optional[DeviceRef] = None, rateIsDefault: Optional[bool] = None) -> None:
 		self.id = id
 		self.parentIndex = 0
 		self.type = type
@@ -272,8 +281,17 @@ class NetworkNode:
 			self.displayName = id
 		else:
 			self.displayName = displayName
-		self.downloadMbps = download
-		self.uploadMbps = upload
+		# lqos-74t.209: a rate the integration did not get from the operator/CRM
+		# is a DEFAULT, not an intrinsic rate. It is exported with
+		# `"rateSource": "integration_default"` so AP polling may replace it
+		# (an operator rate, even a genuine 10G one, still wins). Callers that
+		# fill their own fallback pass `rateIsDefault=True`; omitting both
+		# rates means the generated-PN default and is marked automatically.
+		if rateIsDefault is None:
+			rateIsDefault = download is None and upload is None
+		self.rateIsDefault = bool(rateIsDefault)
+		self.downloadMbps = _DEFAULT_NODE_DOWNLOAD_MBPS if download is None else download
+		self.uploadMbps = _DEFAULT_NODE_UPLOAD_MBPS if upload is None else upload
 		self.ipv4 = ipv4
 		self.ipv6 = ipv6
 		self.address = address
@@ -747,6 +765,8 @@ class NetworkGraph:
 		}
 		if self.nodes[idx].networkJsonId:
 			node["id"] = self.nodes[idx].networkJsonId
+		if getattr(self.nodes[idx], "rateIsDefault", False):
+			node["rateSource"] = RATE_SOURCE_INTEGRATION_DEFAULT
 		if self.nodes[idx].latitude is not None and self.nodes[idx].longitude is not None:
 			node["latitude"] = self.nodes[idx].latitude
 			node["longitude"] = self.nodes[idx].longitude

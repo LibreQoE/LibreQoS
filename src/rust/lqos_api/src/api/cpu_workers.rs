@@ -182,8 +182,8 @@ pub struct DeferredMaintenanceSection {
 pub struct AutobalanceSection {
     /// The CONFIGURED posture from `bridge.env` (`None` = absent/unreadable).
     pub configured: Option<bool>,
-    /// The EFFECTIVE posture: `configured`, else the bridge default (OFF since
-    /// docs/autobalance_default_off_card.md). `None` only when unavailable.
+    /// The EFFECTIVE posture: `configured`, else the bridge default (ON since
+    /// the 2026-11-24 driver call). `None` only when unavailable.
     #[serde(default)]
     pub effective: Option<bool>,
     /// Runtime ACTIVE/INACTIVE is log-only in v1; always `null`.

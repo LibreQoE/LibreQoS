@@ -14,9 +14,9 @@ export class PacketsPerSecondBar extends DashboardGraph {
             .withSequenceAxis(0, 300)
             .withScaledAbsYAxis(t("graph.axis.packets"), 40)
             .withEmptySeries()
-            .withLeftGridSize("18%")
             .build();
-        this.option.legend = { data: [] };
+        this.option.grid = { left: 52, right: 10, top: 26, bottom: 8, containLabel: true };
+        this.option.legend = { data: [], top: 0, right: 8 };
 
         // Enable axisPointer and custom tooltip
         this.option.tooltip = {
@@ -24,9 +24,6 @@ export class PacketsPerSecondBar extends DashboardGraph {
             axisPointer: {
                 type: 'cross',
                 link: { xAxisIndex: 'all' },
-                label: {
-                    backgroundColor: '#6a7985'
-                }
             },
             formatter: (params) => {
                 // params is an array of series data at the hovered index
@@ -49,27 +46,25 @@ export class PacketsPerSecondBar extends DashboardGraph {
             }
         };
 
-        let n = 1;
+        let n = 0;
         let seriesTcpDown = {
             type: 'line',
             data: [],
             name: "TCP",
-            smooth: true,
-            itemStyle: {
-                color: window.graphPalette[n]
-            },
-            areaStyle: { color: window.graphPalette[n] },
+            symbol: 'none',
+            lineStyle: { width: 1.5, color: window.graphPalette[n] },
+            itemStyle: { color: window.graphPalette[n] },
+            areaStyle: { color: window.graphPalette[n], opacity: 0.28 },
             stack: 'down',
         };
         let SeriesTcpUp = {
             type: 'line',
             data: [],
             name: "TCP",
-            smooth: true,
-            itemStyle: {
-                color: window.graphPalette[n]
-            },
-            areaStyle: { color: window.graphPalette[n] },
+            symbol: 'none',
+            lineStyle: { width: 1.5, color: window.graphPalette[n] },
+            itemStyle: { color: window.graphPalette[n] },
+            areaStyle: { color: window.graphPalette[n], opacity: 0.28 },
             stack: 'up',
         };
 
@@ -79,22 +74,20 @@ export class PacketsPerSecondBar extends DashboardGraph {
             type: 'line',
             data: [],
             name: "ICMP",
-            smooth: true,
-            itemStyle: {
-                color: window.graphPalette[n]
-            },
-            areaStyle: { color: window.graphPalette[n] },
+            symbol: 'none',
+            lineStyle: { width: 1.5, color: window.graphPalette[n] },
+            itemStyle: { color: window.graphPalette[n] },
+            areaStyle: { color: window.graphPalette[n], opacity: 0.28 },
             stack: 'down',
         };
         let SeriesIcmpUp = {
             type: 'line',
             data: [],
             name: "ICMP",
-            smooth: true,
-            itemStyle: {
-                color: window.graphPalette[n]
-            },
-            areaStyle: { color: window.graphPalette[n] },
+            symbol: 'none',
+            lineStyle: { width: 1.5, color: window.graphPalette[n] },
+            itemStyle: { color: window.graphPalette[n] },
+            areaStyle: { color: window.graphPalette[n], opacity: 0.28 },
             stack: 'up',
         };
 
@@ -104,22 +97,20 @@ export class PacketsPerSecondBar extends DashboardGraph {
             type: 'line',
             data: [],
             name: "UDP",
-            smooth: true,
-            itemStyle: {
-                color: window.graphPalette[n]
-            },
-            areaStyle: { color: window.graphPalette[n] },
+            symbol: 'none',
+            lineStyle: { width: 1.5, color: window.graphPalette[n] },
+            itemStyle: { color: window.graphPalette[n] },
+            areaStyle: { color: window.graphPalette[n], opacity: 0.28 },
             stack: 'down',
         };
         let SeriesUdpUp = {
             type: 'line',
             data: [],
             name: "UDP",
-            smooth: true,
-            itemStyle: {
-                color: window.graphPalette[n]
-            },
-            areaStyle: { color: window.graphPalette[n] },
+            symbol: 'none',
+            lineStyle: { width: 1.5, color: window.graphPalette[n] },
+            itemStyle: { color: window.graphPalette[n] },
+            areaStyle: { color: window.graphPalette[n], opacity: 0.28 },
             stack: 'up',
         };
 

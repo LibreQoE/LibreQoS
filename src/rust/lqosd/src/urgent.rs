@@ -30,6 +30,56 @@ fn now_unix() -> u64 {
     unix_now().unwrap_or_default()
 }
 
+/// Diagnostics item b: the urgent list mirrored to the journal — a NEW raise,
+/// a real clear, and a recovered conversion; never a dedupe refresh. Bounded
+/// by a token bucket of [`MIRROR_PER_MIN`] lines per minute; suppressed lines
+/// are counted and reported on the next allowed line (budget: autobalance
+/// gate + diagnostics card, <= 10 lines/min total).
+const MIRROR_PER_MIN: u64 = 3;
+
+struct MirrorBucket {
+    tokens: u64,
+    refilled_at: u64,
+    suppressed: u64,
+}
+
+static MIRROR: Mutex<MirrorBucket> = Mutex::new(MirrorBucket {
+    tokens: MIRROR_PER_MIN,
+    refilled_at: 0,
+    suppressed: 0,
+});
+
+/// Admits one mirror line at `now` (unix seconds). `Some(suppressed)` = log
+/// now, reporting how many were suppressed since the last line; `None` =
+/// over budget (counted).
+fn mirror_admit(bucket: &mut MirrorBucket, now: u64) -> Option<u64> {
+    if now.saturating_sub(bucket.refilled_at) >= 60 {
+        bucket.tokens = MIRROR_PER_MIN;
+        bucket.refilled_at = now;
+    }
+    if bucket.tokens == 0 {
+        bucket.suppressed = bucket.suppressed.saturating_add(1);
+        return None;
+    }
+    bucket.tokens -= 1;
+    Some(std::mem::take(&mut bucket.suppressed))
+}
+
+fn mirror(event: &str, code: &str, key: &str, message: &str) {
+    let Some(suppressed) = mirror_admit(&mut MIRROR.lock(), now_unix()) else {
+        return;
+    };
+    let short: String = message.chars().take(160).collect();
+    tracing::warn!(
+        event = "URGENT-MIRROR",
+        action = event,
+        code,
+        key,
+        suppressed_since_last = suppressed,
+        "urgent {event}: {short}"
+    );
+}
+
 fn urgent_identity_key(code: &str, dedupe_key: Option<&str>) -> String {
     dedupe_key.unwrap_or(code).to_string()
 }
@@ -84,8 +134,11 @@ pub fn submit(
         context,
         dedupe_key: Some(key),
     };
+    let (code, key, message) = (issue.code.clone(), issue.dedupe_key.clone(), issue.message.clone());
     guard.push_back(issue);
     prune_expired(&mut guard);
+    drop(guard);
+    mirror("raise", &code, key.as_deref().unwrap_or(""), &message);
 }
 
 pub fn list() -> Vec<UrgentIssue> {
@@ -115,7 +168,12 @@ pub fn clear_by_identity(code: &str, dedupe_key: &str) -> usize {
     guard.retain(|issue| {
         issue.code != code || issue.dedupe_key.as_deref().unwrap_or("") != key.as_str()
     });
-    before.saturating_sub(guard.len())
+    let cleared = before.saturating_sub(guard.len());
+    drop(guard);
+    if cleared > 0 {
+        mirror("clear", code, &key, "cleared");
+    }
+    cleared
 }
 
 /// The code a recovered issue is retained under (see
@@ -165,9 +223,11 @@ pub fn mark_recovered_by_identity(
         code: recovered,
         message,
         context,
-        dedupe_key: Some(key),
+        dedupe_key: Some(key.clone()),
     });
     prune_expired(&mut guard);
+    drop(guard);
+    mirror("recovered", code, &key, "recovered");
     active
 }
 
@@ -178,6 +238,16 @@ pub fn clear_all() {
 
 #[cfg(test)]
 mod tests {
+    /// Diagnostics item b: the mirror is bounded at MIRROR_PER_MIN per minute;
+    /// the overflow is counted and reported on the next allowed line.
+    #[test]
+    fn urgent_mirror_is_rate_bounded_and_reports_suppressed() {
+        let mut bucket = super::MirrorBucket { tokens: super::MIRROR_PER_MIN, refilled_at: 0, suppressed: 0 };
+        let admitted: Vec<Option<u64>> = (0..5).map(|_| super::mirror_admit(&mut bucket, 10)).collect();
+        assert_eq!(admitted, vec![Some(0), Some(0), Some(0), None, None]);
+        assert_eq!(super::mirror_admit(&mut bucket, 70), Some(2), "next minute reports 2 suppressed");
+    }
+
     use super::*;
 
     #[test]

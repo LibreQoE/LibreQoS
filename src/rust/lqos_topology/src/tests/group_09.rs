@@ -1,7 +1,6 @@
-// T-arc tunnel-circuits ingestion adapter (spec v1.1): the device-less
-// tunnel circuits flow from the last-good snapshot into shaping_inputs, the
-// site node (written to canonical state by the adapter) is kept, and the
-// compiler emits a leaf + MapTunnel with no IP maps.
+// Shared tunnel-world test helpers (used by groups 08/13), plus the
+// `vxlan+ip` compiler pin. lqos-74t.207.5 retired `tunnel_circuits.json`; its
+// ingestion tests went with it (VNI circuits now ride libreqos_network.json).
 
 fn tunnel_test_config(prefix: &str) -> Config {
     let lqos_directory = unique_temp_dir(prefix);
@@ -25,19 +24,6 @@ fn tunnel_canonical(sites: &[&str]) -> TopologyCanonicalStateFile {
     canonical
 }
 
-fn tunnel_entry(vni: u32, vlan: u16, subscriber: &str, site: &str) -> TunnelCircuitEntry {
-    TunnelCircuitEntry {
-        vni,
-        vlan,
-        subscriber_id: subscriber.to_string(),
-        display_name: None,
-        parent_site: site.to_string(),
-        site_display_name: None,
-        plan_down_mbps: 500,
-        plan_up_mbps: 500,
-    }
-}
-
 fn tunnel_artifacts(config: &Config, canonical: &TopologyCanonicalStateFile) -> EffectiveTopologyArtifacts {
     build_effective_topology_artifacts_from_canonical(
         config,
@@ -48,261 +34,71 @@ fn tunnel_artifacts(config: &Config, canonical: &TopologyCanonicalStateFile) -> 
     .expect("tunnel effective artifacts should build")
 }
 
+/// lqos-74t.207.3 (`vxlan+ip`): a circuit's VNI-scoped prefixes compile to
+/// `MapTunnelPrefix` ops ONLY — never a global `Map` (where two MDUs' reused
+/// /24 would collide).
 #[test]
-fn tunnel_circuits_build_device_less_and_emit_map_tunnel() {
-    let config = tunnel_test_config("lqos-topology-tunnel-happy");
-    let canonical = tunnel_canonical(&["Riverside_MDU_7"]);
-    TunnelCircuitsFile {
+fn vxlan_ip_prefixes_compile_to_map_tunnel_prefix_only() {
+    let shaping_inputs = lqos_config::TopologyShapingInputsFile {
         schema_version: 1,
-        allow_empty: false,
-        generated_at: None,
-        circuits: vec![tunnel_entry(1010, 64, "SUB-1", "Riverside_MDU_7")],
-    }
-    .save_snapshot(&config)
-    .expect("tunnel snapshot should write");
-
-    let artifacts = tunnel_artifacts(&config, &canonical);
-    let inputs = build_shaping_inputs(&config, &artifacts)
-        .expect("tunnel shaping inputs should build")
-        .expect("tunnel shaping inputs should be present");
-
-    let circuit = inputs
-        .circuits
+        shaping_generation: String::new(),
+        circuits: vec![lqos_config::TopologyShapingCircuitInput {
+            circuit_id: "unit-1000".to_string(),
+            circuit_name: "Unit 1000".to_string(),
+            effective_parent_node_id: "mdu-a".to_string(),
+            effective_parent_node_name: "MDU A".to_string(),
+            download_min_mbps: 10.0,
+            upload_min_mbps: 5.0,
+            download_max_mbps: 100.0,
+            upload_max_mbps: 50.0,
+            tunnel_prefixes: Some(lqos_config::TunnelPrefixScope {
+                vni: 14400,
+                prefixes: vec!["10.1.1.0/24".to_string(), "2001:db8:100::/56".to_string()],
+            }),
+            devices: vec![lqos_config::TopologyShapingDeviceInput {
+                device_id: "unit-1000".to_string(),
+                device_name: "Unit 1000".to_string(),
+                ..lqos_config::TopologyShapingDeviceInput::default()
+            }],
+            ..lqos_config::TopologyShapingCircuitInput::default()
+        }],
+        ..lqos_config::TopologyShapingInputsFile::default()
+    };
+    let network = serde_json::json!({
+        "MDU A": {
+            "id": "mdu-a",
+            "name": "MDU A",
+            "type": "Site",
+            "downloadBandwidthMbps": 1_000u64,
+            "uploadBandwidthMbps": 1_000u64,
+            "children": {}
+        }
+    });
+    let tx = compile_dataplane_transaction(&network, &shaping_inputs);
+    let prefixes: Vec<_> = tx
+        .mapping_ops
         .iter()
-        .find(|circuit| circuit.circuit_id == "tunnel-circuits:circuit:SUB-1")
-        .expect("the tunnel circuit must be present");
-    assert!(circuit.devices.is_empty(), "tunnel circuits are device-less");
+        .filter_map(|op| match op {
+            DataplaneMappingOp::MapTunnelPrefix {
+                vni,
+                prefix_len,
+                ip,
+                circuit,
+            } => Some((*vni, *prefix_len, ip.to_string(), circuit.clone())),
+            _ => None,
+        })
+        .collect();
     assert_eq!(
-        circuit.tunnel_identity,
-        Some(TunnelIdentity { vni: 1010, vlan: 64 })
+        prefixes,
+        vec![
+            (14400, 24, "10.1.1.0".to_string(), "unit-1000".to_string()),
+            (14400, 56, "2001:db8:100::".to_string(), "unit-1000".to_string()),
+        ]
     );
-    assert_eq!(
-        circuit.effective_parent_node_id,
-        "tunnel-circuits:site:Riverside_MDU_7"
-    );
-
-    let network = artifacts
-        .effective_network
-        .clone()
-        .expect("effective network should exist");
-    let tx = compile_dataplane_transaction(&network, &inputs);
-    assert!(
-        tx.inner_ops.iter().any(|op| matches!(
-            op,
-            DataplaneInnerOp::Upsert { node_id, .. }
-                if node_id == "tunnel-circuits:site:Riverside_MDU_7"
-        )),
-        "the site node must be kept: {:?}",
-        tx.inner_ops
-    );
-    assert!(
-        tx.leaf_ops.iter().any(|op| matches!(
-            op,
-            DataplaneLeafOp::Upsert { circuit_id, .. }
-                if circuit_id == "tunnel-circuits:circuit:SUB-1"
-        )),
-        "the tunnel circuit must emit a leaf: {:?}",
-        tx.leaf_ops
-    );
-    assert!(
-        tx.mapping_ops.iter().any(|op| matches!(
-            op,
-            DataplaneMappingOp::MapTunnel { vni: 1010, vlan: 64, circuit }
-                if circuit == "tunnel-circuits:circuit:SUB-1"
-        )),
-        "the tunnel circuit must emit a MapTunnel: {:?}",
-        tx.mapping_ops
-    );
-    assert!(
-        tx.mapping_ops
-            .iter()
-            .all(|op| !matches!(op, DataplaneMappingOp::Map { .. })),
-        "a device-less tunnel circuit must emit no IP maps: {:?}",
-        tx.mapping_ops
-    );
-}
-
-#[test]
-fn tunnel_circuits_removal_drops_the_map_tunnel() {
-    let config = tunnel_test_config("lqos-topology-tunnel-removal");
-    let canonical = tunnel_canonical(&["Riverside_MDU_7"]);
-    let artifacts = tunnel_artifacts(&config, &canonical);
-    let network = artifacts
-        .effective_network
-        .clone()
-        .expect("effective network should exist");
-
-    TunnelCircuitsFile {
-        schema_version: 1,
-        allow_empty: false,
-        generated_at: None,
-        circuits: vec![tunnel_entry(1010, 64, "SUB-1", "Riverside_MDU_7")],
-    }
-    .save_snapshot(&config)
-    .expect("initial tunnel snapshot should write");
-    let before = build_shaping_inputs(&config, &artifacts)
-        .expect("initial shaping inputs should build")
-        .expect("initial shaping inputs should be present");
-    assert!(
-        compile_dataplane_transaction(&network, &before)
-            .mapping_ops
-            .iter()
-            .any(|op| matches!(op, DataplaneMappingOp::MapTunnel { .. }))
-    );
-
-    // The entry is absent from the new snapshot (an explicit empty wipe).
-    TunnelCircuitsFile {
-        schema_version: 1,
-        allow_empty: true,
-        generated_at: None,
-        circuits: vec![],
-    }
-    .save_snapshot(&config)
-    .expect("empty tunnel snapshot should write");
-    let after = build_shaping_inputs(&config, &artifacts)
-        .expect("post-removal shaping inputs should build")
-        .expect("post-removal shaping inputs should be present");
-    assert!(
-        !after
-            .circuits
-            .iter()
-            .any(|circuit| circuit.circuit_id == "tunnel-circuits:circuit:SUB-1"),
-        "the removed circuit must be gone from shaping inputs"
-    );
-    let tx = compile_dataplane_transaction(&network, &after);
     assert!(
         !tx.mapping_ops
             .iter()
-            .any(|op| matches!(op, DataplaneMappingOp::MapTunnel { .. })),
-        "the removed circuit must no longer emit a MapTunnel: {:?}",
-        tx.mapping_ops
-    );
-    assert!(
-        !tx.leaf_ops.iter().any(|op| matches!(
-            op,
-            DataplaneLeafOp::Upsert { circuit_id, .. }
-                if circuit_id == "tunnel-circuits:circuit:SUB-1"
-        )),
-        "the removed circuit must no longer emit a leaf"
-    );
-}
-
-#[test]
-fn tunnel_circuits_alone_without_shaped_devices_csv() {
-    let config = tunnel_test_config("lqos-topology-tunnel-no-csv");
-    let canonical = tunnel_canonical(&["Lakeside_MDU_2"]);
-    TunnelCircuitsFile {
-        schema_version: 1,
-        allow_empty: false,
-        generated_at: None,
-        circuits: vec![tunnel_entry(2020, 66, "SUB-9", "Lakeside_MDU_2")],
-    }
-    .save_snapshot(&config)
-    .expect("tunnel snapshot should write");
-
-    let artifacts = tunnel_artifacts(&config, &canonical);
-    let inputs = build_shaping_inputs(&config, &artifacts)
-        .expect("device-less tunnel shaping inputs should build")
-        .expect("a tunnel snapshot alone must yield shaping inputs");
-    assert_eq!(inputs.circuits.len(), 1);
-    assert_eq!(
-        inputs.circuits[0].circuit_id,
-        "tunnel-circuits:circuit:SUB-9"
-    );
-}
-
-// U4 (v2-parity Ignored Subnets): device IPs in `ip_ranges.ignore_subnets`
-/// (`192.168.0.0/16` by v2 default) are pruned at the topology choke BEFORE the
-/// compiler emits `mapping_ops`. The prune is scoped to SHAPED-DEVICE circuits
-/// (before the tunnel fold) so device-less tunnel circuits survive. Requires:
-/// (a) an all-ignored device's circuit is dropped; (b) a device keeping a WAN
-/// `/32` survives minus the ignored address; (c) the tunnel circuit survives;
-/// (4) ZERO duplicate mapping identities in the emitted transaction.
-#[test]
-fn ignored_subnets_prune_shaped_devices_and_keep_tunnel_circuits() {
-    let config = tunnel_test_config("lqos-topology-ignored-subnets");
-    let canonical = tunnel_canonical(&["Riverside_MDU_7"]);
-    TunnelCircuitsFile {
-        schema_version: 1,
-        allow_empty: false,
-        generated_at: None,
-        circuits: vec![tunnel_entry(1010, 64, "SUB-1", "Riverside_MDU_7")],
-    }
-    .save_snapshot(&config)
-    .expect("tunnel snapshot should write");
-
-    fs::write(
-        PathBuf::from(&config.lqos_directory).join("ShapedDevices.csv"),
-        concat!(
-            "Circuit ID,Circuit Name,Device ID,Device Name,Parent Node,Parent Node ID,Anchor Node ID,MAC,IPv4,IPv6,Download Min Mbps,Upload Min Mbps,Download Max Mbps,Upload Max Mbps,Comment\n",
-            "\"circuit-wan\",\"WAN\",\"device-wan\",\"Device WAN\",\"Riverside_MDU_7\",\"tunnel-circuits:site:Riverside_MDU_7\",\"\",\"\",\"192.168.1.1/32,100.64.0.5/32\",\"\",\"10\",\"10\",\"100\",\"100\",\"\"\n",
-            "\"circuit-ignored\",\"Ignored\",\"device-ignored\",\"Device Ignored\",\"Riverside_MDU_7\",\"tunnel-circuits:site:Riverside_MDU_7\",\"\",\"\",\"192.168.1.1/32\",\"\",\"10\",\"10\",\"100\",\"100\",\"\"\n",
-        ),
-    )
-    .expect("ShapedDevices.csv should write");
-
-    let artifacts = tunnel_artifacts(&config, &canonical);
-    let inputs = build_shaping_inputs(&config, &artifacts)
-        .expect("shaping inputs should build")
-        .expect("shaping inputs should exist");
-
-    // (c) the device-less tunnel circuit survives the prune.
-    assert!(
-        inputs
-            .circuits
-            .iter()
-            .any(|c| c.circuit_id == "tunnel-circuits:circuit:SUB-1"),
-        "the device-less tunnel circuit must survive the ignored-subnet prune"
-    );
-    // (a) the all-ignored circuit is dropped.
-    assert!(
-        !inputs
-            .circuits
-            .iter()
-            .any(|c| c.circuit_id == "circuit-ignored"),
-        "a circuit whose only device IPs are ignored must be pruned"
-    );
-    // (b) the WAN survivor keeps only the permitted address.
-    let wan = inputs
-        .circuits
-        .iter()
-        .find(|c| c.circuit_id == "circuit-wan")
-        .expect("the WAN circuit must survive");
-    assert_eq!(
-        wan.devices[0].ipv4,
-        vec!["100.64.0.5".to_string()],
-        "only the non-ignored address remains"
-    );
-
-    // (4) ZERO duplicate mapping identities in the emitted transaction.
-    let network = artifacts
-        .effective_network
-        .clone()
-        .expect("effective network present");
-    let tx = compile_dataplane_transaction(&network, &inputs);
-    let mut seen: HashSet<String> = HashSet::new();
-    for op in &tx.mapping_ops {
-        let identity = match op {
-            DataplaneMappingOp::Map { prefix_len, ip, .. } => format!("prefix:{prefix_len}:{ip}"),
-            DataplaneMappingOp::MapTunnel { vni, vlan, .. } => format!("tunnel:{vni}:{vlan}"),
-            DataplaneMappingOp::MapVlan { vlan, .. } => format!("vlan:{vlan}"),
-            DataplaneMappingOp::MapMpls { label, .. } => format!("mpls:{label}"),
-            DataplaneMappingOp::Del { .. }
-            | DataplaneMappingOp::DelTunnel { .. }
-            | DataplaneMappingOp::DelVlan { .. }
-            | DataplaneMappingOp::DelMpls { .. }
-            | DataplaneMappingOp::Clear => continue,
-        };
-        assert!(
-            seen.insert(identity.clone()),
-            "duplicate mapping identity in the emitted transaction: {identity}"
-        );
-    }
-    assert!(
-        !tx.mapping_ops.iter().any(|op| matches!(
-            op,
-            DataplaneMappingOp::Map { ip, .. } if ip.to_string() == "192.168.1.1"
-        )),
-        "the ignored 192.168.1.1 must not reach the compiler's mapping_ops"
+            .any(|op| matches!(op, DataplaneMappingOp::Map { .. })),
+        "VNI-scoped prefixes must never become global Maps"
     );
 }

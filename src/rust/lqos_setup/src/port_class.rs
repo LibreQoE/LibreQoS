@@ -825,9 +825,17 @@ pub fn write_plan_from_setup(
     cfg: &lqos_config::Config,
 ) -> Result<(ManagedPlanOutcome, String), String> {
     use crate::bootstrap::bridge_env_value;
-    let wan = bridge_env_value("LQOS_DPDK_WAN_BDF").filter(|v| !v.trim().is_empty());
-    let lan = bridge_env_value("LQOS_DPDK_LAN_BDF").filter(|v| !v.trim().is_empty());
-    let (wan, lan) = plan_bdf_pair(wan, lan)?;
+    // Card R5: the pair the operator just selected (netdevs present) wins. The
+    // effective env pair is read only post-bind; reading it first let an OLD
+    // `50-ports.conf` pair shadow a new selection, so a re-selection never took.
+    let (wan, lan) = match crate::bootstrap::derive_bridge_bdf_pair(cfg) {
+        Some(pair) => (pair.wan, pair.lan),
+        None => {
+            let wan = bridge_env_value("LQOS_DPDK_WAN_BDF").filter(|v| !v.trim().is_empty());
+            let lan = bridge_env_value("LQOS_DPDK_LAN_BDF").filter(|v| !v.trim().is_empty());
+            plan_bdf_pair(wan, lan)?
+        }
+    };
     let wan_bdf = wan.clone();
     let facts = gather_facts(cfg, &wan_bdf, None, true)?;
     // Post-bind the netdev is gone and `driver_of_bdf` reports uio/vfio. The
@@ -836,6 +844,12 @@ pub fn write_plan_from_setup(
     // mlx5.
     let driver = driver_of_bdf(&wan)
         .filter(|driver| !crate::nic_bind::is_dpdk_driver(driver))
+        // Card R4: the device's own recorded driver first; the role-keyed
+        // records go stale when WAN moves to another NIC family.
+        .or_else(|| crate::bootstrap::state_original_driver_for_bdf(&wan))
+        .or_else(|| {
+            crate::nic_bind::kernel_driver_for(&crate::nic_bind::PciSysfs::system(), &wan)
+        })
         .or_else(|| bridge_env_value("LQOS_DPDK_ORIG_WAN_DRIVER"))
         .or_else(|| crate::bootstrap::state_original_driver("WAN"))
         .unwrap_or_else(|| "mlx5_core".into());

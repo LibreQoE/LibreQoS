@@ -171,6 +171,8 @@ mod tests {
             drop_pkts: drops,
             drop_pkts_queue_full: 0,
             aqm_marks: marks,
+            refused_pkts: 0,
+            refused_bytes: 0,
         }
     }
 
@@ -233,6 +235,8 @@ mod tests {
             drop_pkts: 0,
             drop_pkts_queue_full: 0,
             aqm_marks: 0,
+            refused_pkts: 0,
+            refused_bytes: 0,
         };
         let (diff, seed) = direction_diff(&fifo, None);
         assert!(diff.tins.is_empty());

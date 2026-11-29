@@ -42,7 +42,10 @@ pub struct HelperPaths {
 impl Default for HelperPaths {
     fn default() -> Self {
         Self {
-            config_path: PathBuf::from("/etc/lqos.conf"),
+            // The v3 runtime config (`/etc/libreqos/lqos.conf`, or `LQOS_CONFIG`).
+            // Writing the legacy `/etc/lqos.conf` here left DPDK/Linux setups
+            // without the file lqosd and the bridge read (field 2026-11-24).
+            config_path: PathBuf::from(lqos_config::config_path()),
             netplan_dir: PathBuf::from("/etc/netplan"),
             managed_netplan_path: PathBuf::from("/etc/netplan/libreqos.yaml"),
             backup_dir: PathBuf::from("/var/lib/libreqos/netplan-backups"),
@@ -1353,5 +1356,21 @@ esac
         assert!(message.contains("systemd-networkd could not read generated files"));
 
         let _ = fs::remove_dir_all(root);
+    }
+
+    /// Field 2026-11-24: the helper wrote the legacy `/etc/lqos.conf` while lqosd
+    /// and the bridge read the v3 path. The default must be the one path every
+    /// runtime reader resolves.
+    #[test]
+    fn default_config_path_is_the_runtime_config_path() {
+        assert_eq!(
+            HelperPaths::default().config_path,
+            PathBuf::from(lqos_config::config_path())
+        );
+        assert_ne!(
+            HelperPaths::default().config_path,
+            PathBuf::from("/etc/lqos.conf"),
+            "the legacy path is never the write target"
+        );
     }
 }

@@ -16,39 +16,37 @@
                         <h6 class="lqos-config-section-title" data-i18n="config.lts.status.title">Effective Status</h6>
                         <div class="lqos-config-section-subtitle" data-i18n="config.lts.status.subtitle">This reflects the current license authority in use, not just what is configured locally.</div>
 
-                        <div class="card border-0 bg-body-tertiary mb-3">
-                            <div class="card-body p-3">
-                                <div class="d-flex align-items-start justify-content-between gap-3 mb-3">
-                                    <div>
-                                        <div class="text-secondary small text-uppercase" data-i18n="config.lts.status.license_state">License State</div>
-                                        <div class="fs-5 fw-semibold" id="licenseStateLabel" data-i18n="config.lts.status.loading_label">Loading...</div>
-                                    </div>
-                                    <span class="badge text-bg-secondary" id="licenseAuthorityBadge" data-i18n="config.lts.status.loading_badge">Loading</span>
+                        <div class="lqos-config-note mb-3">
+                            <div class="d-flex align-items-start justify-content-between gap-3 mb-3">
+                                <div>
+                                    <div class="text-body-secondary small text-uppercase" data-i18n="config.lts.status.license_state">License State</div>
+                                    <div class="fs-5 fw-semibold" id="licenseStateLabel" data-i18n="config.lts.status.loading_label">Loading...</div>
                                 </div>
-                                <div class="row g-3">
-                                    <div class="col-12 col-md-6">
-                                        <div class="small text-secondary" data-i18n="config.lts.status.control_service">Control Service</div>
-                                        <div class="fw-semibold" id="controlServiceStatus" data-i18n="config.lts.status.checking">Checking...</div>
-                                    </div>
-                                    <div class="col-12 col-md-6">
-                                        <div class="small text-secondary" data-i18n="config.lts.status.mapped_circuits">Mapped Circuits</div>
-                                        <div class="fw-semibold" id="mappedCircuitLimit" data-i18n="config.lts.status.checking">Checking...</div>
-                                    </div>
-                                </div>
-                                <p class="small text-body-tertiary mb-0 mt-2" data-cancel-cap-notice></p>
-                                <div class="mt-3">
-                                    <div class="small text-secondary" data-i18n="config.lts.status.capabilities">Capabilities</div>
-                                    <div class="d-flex flex-wrap gap-2 mt-2" id="licenseCapabilityBadges"></div>
-                                </div>
-                                <div class="alert alert-warning d-none mt-3 mb-0" id="licenseAvailabilityAlert" role="alert"></div>
+                                <span class="badge text-bg-secondary" id="licenseAuthorityBadge" data-i18n="config.lts.status.loading_badge">Loading</span>
                             </div>
+                            <div class="row g-3">
+                                <div class="col-12 col-md-6">
+                                    <div class="small text-body-secondary" data-i18n="config.lts.status.control_service">Control Service</div>
+                                    <div class="fw-semibold" id="controlServiceStatus" data-i18n="config.lts.status.checking">Checking...</div>
+                                </div>
+                                <div class="col-12 col-md-6">
+                                    <div class="small text-body-secondary" data-i18n="config.lts.status.mapped_circuits">Mapped Circuits</div>
+                                    <div class="fw-semibold" id="mappedCircuitLimit" data-i18n="config.lts.status.checking">Checking...</div>
+                                </div>
+                            </div>
+                            <p class="small text-body-tertiary mb-0 mt-2" data-cancel-cap-notice></p>
+                            <div class="mt-3">
+                                <div class="small text-body-secondary" data-i18n="config.lts.status.capabilities">Capabilities</div>
+                                <div class="d-flex flex-wrap gap-2 mt-2" id="licenseCapabilityBadges"></div>
+                            </div>
+                            <div class="alert alert-warning d-none mt-3 mb-0" id="licenseAvailabilityAlert" role="alert"></div>
                         </div>
 
                         <div class="d-flex flex-wrap gap-2">
                             <button type="button" id="retryLicenseCheck" class="btn btn-outline-secondary" data-i18n="config.lts.status.retry">
                                 <i class="fa fa-rotate-right me-1"></i> Retry License Check
                             </button>
-                            <span class="text-secondary small align-self-center" id="retryLicenseHint" data-i18n="config.lts.status.retry_hint">
+                            <span class="text-body-secondary small align-self-center" id="retryLicenseHint" data-i18n="config.lts.status.retry_hint">
                                 Use this after correcting a key or when you want to force a fresh control-channel attempt.
                             </span>
                         </div>
@@ -116,18 +114,18 @@
                                 <i class="fa fa-key me-1"></i> Generate API Key
                             </button>
                         </div>
-                        <div class="table-responsive">
-                            <table class="table table-sm align-middle mb-2" aria-describedby="localApiKeysHelp">
+                        <div class="table-responsive lqos-table-wrap">
+                            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-2" aria-describedby="localApiKeysHelp">
                                 <thead><tr><th scope="col" data-i18n="config.lts.api_keys.table.name">Name</th><th scope="col" data-i18n="config.lts.api_keys.table.created">Created</th><th scope="col" data-i18n="config.lts.api_keys.table.id">Key ID</th><th scope="col" class="text-end" data-i18n="config.lts.api_keys.table.action">Action</th></tr></thead>
                                 <tbody id="localApiKeysTableBody"></tbody>
                             </table>
                         </div>
-                        <div id="localApiKeysEmpty" class="text-secondary small py-2" data-i18n="config.lts.api_keys.empty">No named local API keys are configured.</div>
+                        <div id="localApiKeysEmpty" class="text-body-secondary small py-2" data-i18n="config.lts.api_keys.empty">No named local API keys are configured.</div>
                         <div class="form-text" id="localApiKeysHelp"><span id="localApiKeyCount"></span>. <span data-i18n="config.lts.api_keys.raw_help">Raw keys are displayed only once and cannot be recovered.</span></div>
                         <div class="visually-hidden" id="localApiKeysStatus" aria-live="polite"></div>
                         <div id="legacyLocalApiKey" class="border rounded p-3 mt-4 d-none">
                             <div class="d-flex flex-column flex-md-row align-items-md-center justify-content-between gap-3">
-                                <div><div class="fw-semibold" data-i18n="config.lts.api_keys.legacy_title">Legacy local API key</div><div class="small text-secondary" id="legacyLocalApiKeyHelp"></div></div>
+                                <div><div class="fw-semibold" data-i18n="config.lts.api_keys.legacy_title">Legacy local API key</div><div class="small text-body-secondary" id="legacyLocalApiKeyHelp"></div></div>
                                 <button type="button" id="removeLegacyLocalApiKey" class="btn btn-outline-danger flex-shrink-0" data-i18n="config.lts.api_keys.legacy_remove"><i class="fa fa-trash me-1"></i> Remove Legacy Key</button>
                             </div>
                         </div>
@@ -151,7 +149,7 @@
                 <input type="text" class="form-control" id="localApiKeyName" maxlength="64" autocomplete="off" aria-describedby="localApiKeyNameHelp localApiKeyNameError">
                 <div class="form-text" id="localApiKeyNameHelp" data-i18n="config.lts.modal.name_help">Use a unique name of no more than 64 characters that identifies the application or operator.</div>
                 <div class="invalid-feedback" id="localApiKeyNameError"></div>
-                <div class="small text-secondary mt-3" id="localApiKeyOperationStatus" role="status" aria-live="polite" tabindex="-1"></div>
+                <div class="small text-body-secondary mt-3" id="localApiKeyOperationStatus" role="status" aria-live="polite" tabindex="-1"></div>
             </div>
             <div id="localApiKeyResultStep" class="d-none">
                 <div class="alert alert-warning" role="alert" data-i18n="config.lts.api_keys.modal_warning">Copy this key now. It cannot be recovered after this dialog closes.</div>

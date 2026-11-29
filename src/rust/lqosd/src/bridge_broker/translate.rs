@@ -311,6 +311,8 @@ fn mapping_identity(op: &DataplaneMappingOp) -> Option<((u8, String), &Dataplane
         DataplaneMappingOp::Del { .. }
         | DataplaneMappingOp::MapTunnel { .. }
         | DataplaneMappingOp::DelTunnel { .. }
+        | DataplaneMappingOp::MapTunnelPrefix { .. }
+        | DataplaneMappingOp::DelTunnelPrefix { .. }
         | DataplaneMappingOp::MapVlan { .. }
         | DataplaneMappingOp::DelVlan { .. }
         | DataplaneMappingOp::MapMpls { .. }
@@ -325,10 +327,12 @@ fn mapping_circuit(op: &DataplaneMappingOp) -> Option<&str> {
     match op {
         DataplaneMappingOp::Map { circuit_id, .. } => Some(circuit_id),
         DataplaneMappingOp::MapTunnel { circuit, .. }
+        | DataplaneMappingOp::MapTunnelPrefix { circuit, .. }
         | DataplaneMappingOp::MapVlan { circuit, .. }
         | DataplaneMappingOp::MapMpls { circuit, .. } => Some(circuit),
         DataplaneMappingOp::Del { .. }
         | DataplaneMappingOp::DelTunnel { .. }
+        | DataplaneMappingOp::DelTunnelPrefix { .. }
         | DataplaneMappingOp::DelVlan { .. }
         | DataplaneMappingOp::DelMpls { .. }
         | DataplaneMappingOp::Clear => None,
@@ -343,6 +347,30 @@ fn tunnel_identity(op: &DataplaneMappingOp) -> Option<((u32, u16), &DataplaneMap
         DataplaneMappingOp::Map { .. }
         | DataplaneMappingOp::Del { .. }
         | DataplaneMappingOp::DelTunnel { .. }
+        | DataplaneMappingOp::MapTunnelPrefix { .. }
+        | DataplaneMappingOp::DelTunnelPrefix { .. }
+        | DataplaneMappingOp::MapVlan { .. }
+        | DataplaneMappingOp::DelVlan { .. }
+        | DataplaneMappingOp::MapMpls { .. }
+        | DataplaneMappingOp::DelMpls { .. }
+        | DataplaneMappingOp::Clear => None,
+    }
+}
+
+/// lqos-74t.207.3: the `vxlan+ip` mapping key `(VNI, prefix_len, ip)`.
+/// Explicit arms (no `_`) so a new variant cannot be silently dropped.
+fn tunnel_prefix_identity(
+    op: &DataplaneMappingOp,
+) -> Option<((u32, u8, String), &DataplaneMappingOp)> {
+    match op {
+        DataplaneMappingOp::MapTunnelPrefix {
+            vni, prefix_len, ip, ..
+        } => Some(((*vni, *prefix_len, ip.to_string()), op)),
+        DataplaneMappingOp::Map { .. }
+        | DataplaneMappingOp::Del { .. }
+        | DataplaneMappingOp::MapTunnel { .. }
+        | DataplaneMappingOp::DelTunnel { .. }
+        | DataplaneMappingOp::DelTunnelPrefix { .. }
         | DataplaneMappingOp::MapVlan { .. }
         | DataplaneMappingOp::DelVlan { .. }
         | DataplaneMappingOp::MapMpls { .. }
@@ -359,6 +387,8 @@ fn vlan_identity(op: &DataplaneMappingOp) -> Option<(u16, &DataplaneMappingOp)> 
         | DataplaneMappingOp::Del { .. }
         | DataplaneMappingOp::MapTunnel { .. }
         | DataplaneMappingOp::DelTunnel { .. }
+        | DataplaneMappingOp::MapTunnelPrefix { .. }
+        | DataplaneMappingOp::DelTunnelPrefix { .. }
         | DataplaneMappingOp::DelVlan { .. }
         | DataplaneMappingOp::MapMpls { .. }
         | DataplaneMappingOp::DelMpls { .. }
@@ -374,6 +404,8 @@ fn mpls_identity(op: &DataplaneMappingOp) -> Option<(u32, &DataplaneMappingOp)> 
         | DataplaneMappingOp::Del { .. }
         | DataplaneMappingOp::MapTunnel { .. }
         | DataplaneMappingOp::DelTunnel { .. }
+        | DataplaneMappingOp::MapTunnelPrefix { .. }
+        | DataplaneMappingOp::DelTunnelPrefix { .. }
         | DataplaneMappingOp::MapVlan { .. }
         | DataplaneMappingOp::DelVlan { .. }
         | DataplaneMappingOp::DelMpls { .. }
@@ -900,6 +932,12 @@ pub(crate) fn duplicate_mapping_identities(
             DataplaneMappingOp::MapTunnel { vni, vlan, circuit } => {
                 (format!("tunnel:{vni}:{vlan}"), circuit.clone())
             }
+            DataplaneMappingOp::MapTunnelPrefix {
+                vni,
+                prefix_len,
+                ip,
+                circuit,
+            } => (format!("tunnel_prefix:{vni}:{prefix_len}:{ip}"), circuit.clone()),
             DataplaneMappingOp::MapVlan { vlan, circuit } => {
                 (format!("vlan:{vlan}"), circuit.clone())
             }
@@ -908,6 +946,7 @@ pub(crate) fn duplicate_mapping_identities(
             }
             DataplaneMappingOp::Del { .. }
             | DataplaneMappingOp::DelTunnel { .. }
+            | DataplaneMappingOp::DelTunnelPrefix { .. }
             | DataplaneMappingOp::DelVlan { .. }
             | DataplaneMappingOp::DelMpls { .. }
             | DataplaneMappingOp::Clear => continue,
@@ -991,6 +1030,16 @@ pub(crate) fn semantic_diff(
         .mapping_ops
         .iter()
         .filter_map(tunnel_identity)
+        .collect();
+    let base_tunnel_prefixes: BTreeMap<(u32, u8, String), &DataplaneMappingOp> = base
+        .mapping_ops
+        .iter()
+        .filter_map(tunnel_prefix_identity)
+        .collect();
+    let desired_tunnel_prefixes: BTreeMap<(u32, u8, String), &DataplaneMappingOp> = desired
+        .mapping_ops
+        .iter()
+        .filter_map(tunnel_prefix_identity)
         .collect();
     let base_vlans: BTreeMap<u16, &DataplaneMappingOp> =
         base.mapping_ops.iter().filter_map(vlan_identity).collect();
@@ -1144,6 +1193,43 @@ pub(crate) fn semantic_diff(
             mapping_ops.push(DataplaneMappingOp::DelTunnel {
                 vni: *vni,
                 vlan: *vlan,
+            });
+        }
+    }
+    // lqos-74t.207.3: the `vxlan+ip` table follows the same discipline.
+    for (key, op) in &desired_tunnel_prefixes {
+        if base_tunnel_prefixes
+            .get(key)
+            .is_none_or(|base_op| base_op != op)
+            && let DataplaneMappingOp::MapTunnelPrefix { circuit, .. } = op
+        {
+            if add_ops.contains_key(circuit) {
+                continue;
+            }
+            if !touched_circuits.contains(circuit) {
+                if let Some(leaf) = desired_leaves.get(circuit) {
+                    rate_leaf_ops.push((*leaf).clone());
+                    touched_circuits.insert(circuit.clone());
+                }
+            }
+            mapping_ops.push((*op).clone());
+        }
+    }
+    for (key, op) in &base_tunnel_prefixes {
+        if !desired_tunnel_prefixes.contains_key(key)
+            && let DataplaneMappingOp::MapTunnelPrefix {
+                vni,
+                prefix_len,
+                ip,
+                circuit,
+            } = op
+            && !removed_circuits.contains(circuit)
+            && (touched_circuits.contains(circuit) || !desired_leaves.contains_key(circuit))
+        {
+            mapping_ops.push(DataplaneMappingOp::DelTunnelPrefix {
+                vni: *vni,
+                prefix_len: *prefix_len,
+                ip: *ip,
             });
         }
     }
@@ -1406,6 +1492,22 @@ pub(crate) fn semantic_diff(
                 mapping_ops.push(DataplaneMappingOp::DelTunnel {
                     vni: tkey.0,
                     vlan: tkey.1,
+                });
+            }
+        }
+        for m in base_tunnel_prefixes.values() {
+            if let DataplaneMappingOp::MapTunnelPrefix {
+                vni,
+                prefix_len,
+                ip,
+                circuit,
+            } = m
+                && circuit == key
+            {
+                mapping_ops.push(DataplaneMappingOp::DelTunnelPrefix {
+                    vni: *vni,
+                    prefix_len: *prefix_len,
+                    ip: *ip,
                 });
             }
         }
@@ -2210,6 +2312,8 @@ mod tests {
                 DataplaneMappingOp::Del { .. }
                 | DataplaneMappingOp::MapTunnel { .. }
                 | DataplaneMappingOp::DelTunnel { .. }
+                | DataplaneMappingOp::MapTunnelPrefix { .. }
+                | DataplaneMappingOp::DelTunnelPrefix { .. }
                 | DataplaneMappingOp::MapVlan { .. }
                 | DataplaneMappingOp::DelVlan { .. }
                 | DataplaneMappingOp::MapMpls { .. }

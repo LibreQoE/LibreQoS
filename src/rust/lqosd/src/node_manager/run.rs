@@ -198,6 +198,7 @@ fn build_router(
         .route("/login.html", get(auth::login_page))
         .route("/first-run.html", get(auth::first_run_page))
         .route("/doLogin", post(auth::try_login))
+        .route("/doLogout", post(auth::logout))
         .route("/firstLogin", post(auth::first_user))
         .route("/health", get(health_check))
         .route("/template.html", get(not_found))

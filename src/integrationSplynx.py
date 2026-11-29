@@ -125,10 +125,23 @@ def bandwidth_for_node_name(siteBandwidth, display_name, fallback_name=None):
 	"""
 	Return bandwidth settings for the displayed node name or its original Splynx name.
 	"""
+	download, upload, _is_default = bandwidth_for_node_name_with_source(
+		siteBandwidth, display_name, fallback_name
+	)
+	return download, upload
+
+
+def bandwidth_for_node_name_with_source(siteBandwidth, display_name, fallback_name=None):
+	"""
+	Like bandwidth_for_node_name, plus whether the value is the 10000/10000
+	FALLBACK (no operator override). lqos-74t.209: a fallback is exported as an
+	integration default, so AP polling may replace it; an override - even a
+	genuine 10000 - is an operator rate.
+	"""
 	for name in (display_name, fallback_name):
 		if name in siteBandwidth:
-			return siteBandwidth[name]["download"], siteBandwidth[name]["upload"]
-	return 10000, 10000
+			return siteBandwidth[name]["download"], siteBandwidth[name]["upload"], False
+	return 10000, 10000, True
 
 
 def supplement_existing_devices_with_online_ips(net, allServices, service_ids_handled, customersOnline, cust_id_to_name, allocated_ipv4s, allocated_ipv6s, device_by_service_id=None):
@@ -409,13 +422,13 @@ def run_splynx_pipeline(strategy_name: str):
 			for site_id, node_id in site_id_to_node_id.items():
 				nodeName = site_id_to_name.get(site_id, str(site_id))
 				address = site_id_to_address.get(site_id, nodeName)
-				download, upload = bandwidth_for_node_name(
+				download, upload, rate_is_default = bandwidth_for_node_name_with_source(
 					siteBandwidth,
 					nodeName,
 					site_id_to_bandwidth_name.get(site_id),
 				)
 				node = NetworkNode(id=node_id, displayName=nodeName, type=NodeType.site,
-					parentId=None, download=download, upload=upload, address=address,
+					parentId=None, download=download, upload=upload, rateIsDefault=rate_is_default, address=address,
 					networkJsonId=f"splynx:network_site:{site_id}",
 					latitude=site_id_to_coords.get(site_id, (None, None))[0],
 					longitude=site_id_to_coords.get(site_id, (None, None))[1])
@@ -423,7 +436,7 @@ def run_splynx_pipeline(strategy_name: str):
 			created_ap = 0
 			for ap_id, ap_device in ap_nodes.items():
 				nodeName = hardware_name_extended.get(ap_id, hardware_name.get(ap_id, str(ap_id)))
-				download, upload = bandwidth_for_node_name(
+				download, upload, rate_is_default = bandwidth_for_node_name_with_source(
 					siteBandwidth,
 					nodeName,
 					hardware_bandwidth_names.get(ap_id),
@@ -434,7 +447,7 @@ def run_splynx_pipeline(strategy_name: str):
 					parent_id = site_id_to_node_id[site_id]
 				latitude, longitude = parse_gps_pair(ap_device.get('gps'))
 				node = NetworkNode(id=ap_node_id(ap_id), displayName=nodeName, type=NodeType.ap,
-					parentId=parent_id, download=download, upload=upload, address=None,
+					parentId=parent_id, download=download, upload=upload, rateIsDefault=rate_is_default, address=None,
 					networkJsonId=f"splynx:ap:{ap_id}",
 					latitude=latitude, longitude=longitude)
 				net.addRawNode(node)
@@ -446,13 +459,13 @@ def run_splynx_pipeline(strategy_name: str):
 			print(f"Creating {len(ap_nodes)} AP nodes")
 			for ap_id, ap_device in ap_nodes.items():
 				nodeName = hardware_name_extended.get(ap_id, hardware_name.get(ap_id, str(ap_id)))
-				download, upload = bandwidth_for_node_name(
+				download, upload, rate_is_default = bandwidth_for_node_name_with_source(
 					siteBandwidth,
 					nodeName,
 					hardware_bandwidth_names.get(ap_id),
 				)
 				latitude, longitude = parse_gps_pair(ap_device.get('gps'))
-				node = NetworkNode(id=ap_id, displayName=nodeName, type=NodeType.ap, parentId=None, download=download, upload=upload, address=None, networkJsonId=f"splynx:ap:{ap_id}", latitude=latitude, longitude=longitude)
+				node = NetworkNode(id=ap_id, displayName=nodeName, type=NodeType.ap, parentId=None, download=download, upload=upload, rateIsDefault=rate_is_default, address=None, networkJsonId=f"splynx:ap:{ap_id}", latitude=latitude, longitude=longitude)
 				net.addRawNode(node)
 				attachSplynxDeviceRef(net, node, ap_device.get('ip'))
 			return
@@ -818,7 +831,7 @@ def createInfrastructureNodes(net, monitoring, hardware_name, hardware_parent, h
 		if device_num in hardware_parent.keys():
 			parent_id = normalize_splynx_graph_id(hardware_parent[device_num])
 		nodeName = hardware_name_extended[device_num]
-		download, upload = bandwidth_for_node_name(
+		download, upload, rate_is_default = bandwidth_for_node_name_with_source(
 			siteBandwidth,
 			nodeName,
 			(hardware_bandwidth_names or {}).get(device_num),
@@ -827,11 +840,11 @@ def createInfrastructureNodes(net, monitoring, hardware_name, hardware_parent, h
 		latitude, longitude = monitoring_gps.get(device_num, (None, None))
 		if nodeType == 'AP':
 			node = NetworkNode(id=device_num, displayName=nodeName, type=NodeType.ap,
-				parentId=parent_id, download=download, upload=upload, address=None,
+				parentId=parent_id, download=download, upload=upload, rateIsDefault=rate_is_default, address=None,
 				networkJsonId=f"splynx:ap:{device_num}", latitude=latitude, longitude=longitude)
 		else:
 			node = NetworkNode(id=device_num, displayName=nodeName, type=NodeType.site,
-				parentId=parent_id, download=download, upload=upload, address=None,
+				parentId=parent_id, download=download, upload=upload, rateIsDefault=rate_is_default, address=None,
 				networkJsonId=f"splynx:site:{device_num}", latitude=latitude, longitude=longitude)
 		net.addRawNode(node)
 		if nodeType == 'AP':

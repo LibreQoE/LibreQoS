@@ -1,0 +1,39 @@
+{
+  "schema_version": 2,
+  "id": "racom_ray3",
+  "detect": {
+    "sys_object_id_prefixes": ["1.3.6.1.4.1.33555.4"]
+  },
+  "surfaces": [
+    { "id": "snmp", "transport": "snmp_v2c", "credential_ref": "snmp" }
+  ],
+  "probes": [
+    {
+      "id": "identity",
+      "surface": "snmp",
+      "on_absent": "optional",
+      "read": {
+        "kind": "scalars",
+        "scalars": [
+          { "name": "sys_name", "oid": "1.3.6.1.2.1.1.5.0", "parser": "utf8" },
+          { "name": "phy_mbps", "oid": "1.3.6.1.4.1.33555.4.2.1.13.0", "parser": "kbps_to_mbps" },
+          { "name": "tx_power_dbm", "oid": "1.3.6.1.4.1.33555.4.2.1.17.0", "parser": "i64" }
+        ]
+      }
+    }
+  ],
+  "maps": {
+    "claims": [
+      { "kind": "name", "fields": ["identity.sys_name"] }
+    ],
+    "details": {
+      "radio": "identity"
+    }
+  },
+  "budget": {
+    "max_requests": 16,
+    "max_rows": 16,
+    "max_bytes": 16384,
+    "deadline_ms": 8000
+  }
+}

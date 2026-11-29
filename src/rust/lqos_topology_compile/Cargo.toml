@@ -10,3 +10,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 lqos_config = { path = "../lqos_config" }
+
+[[bin]]
+name = "lqos_convert_tunnel_circuits"
+path = "src/bin/lqos_convert_tunnel_circuits.rs"

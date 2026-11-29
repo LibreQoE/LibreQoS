@@ -1,0 +1,78 @@
+<div class="lqos-page capacities-page">
+  <header class="lqos-page-header">
+    <div class="lqos-page-heading">
+      <h1 data-i18n="capacities.title"><i class="fa fa-layer-group"></i> Capacities</h1>
+      <p class="lqos-page-subtitle" data-i18n="capacities.subtitle">Hierarchy first: sites can contain sites; AP/OLT/backhaul rows sit under their site.</p>
+    </div>
+    <div class="lqos-page-actions cap-actions">
+      <button type="button" class="cap-btn" id="capRefresh" data-i18n="capacities.action.refresh">Refresh</button>
+      <a class="cap-btn" href="config_integration.html" data-i18n="capacities.action.polling">Polling settings</a>
+      <button type="button" class="cap-btn" id="capHow" data-i18n="capacities.action.how">How capacity is chosen</button>
+    </div>
+  </header>
+
+  <div class="lqos-summary-strip cap-strip">
+    <span><b id="capStatAttention">—</b> <span data-i18n="capacities.summary.attention">attention</span></span>
+    <span><b id="capStatSites">—</b> <span data-i18n="capacities.summary.sites">sites</span></span>
+    <span><b id="capStatNodes">—</b> <span data-i18n="capacities.summary.nodes">nodes</span></span>
+    <span><b id="capStatLinks">—</b> <span data-i18n="capacities.summary.links">backhaul links</span></span>
+    <span><b id="capStatPolled">—</b> <span data-i18n="capacities.summary.polled">polled</span></span>
+    <span><b id="capStatCircuits">—</b> <span data-i18n="capacities.summary.circuits">circuits</span></span>
+    <span class="cap-faint" id="capSweep"></span>
+  </div>
+
+  <div class="cap-unavailable" id="capUnavailable" role="alert"></div>
+
+  <div class="cap-toolbar">
+    <input id="capSearch" class="cap-search" type="search" data-i18n-placeholder="capacities.search_placeholder" placeholder="Search site, node, IP, or path…" autocomplete="off">
+    <select id="capSource" aria-label="Source filter" data-i18n-aria-label="capacities.filter.source_aria"></select>
+    <select id="capStatus" aria-label="Status filter" data-i18n-aria-label="capacities.filter.status_aria"></select>
+    <select id="capAttention" aria-label="Attention filter" data-i18n-aria-label="capacities.filter.attention_aria"></select>
+    <button type="button" class="cap-textbtn" id="capExpand" data-i18n="capacities.filter.expand_all">Expand all</button>
+    <button type="button" class="cap-textbtn" id="capCollapse" data-i18n="capacities.filter.collapse_all">Collapse all</button>
+  </div>
+
+  <div class="cap-content">
+    <div class="cap-table-pane">
+      <table class="lqos-table lqos-table-dense capacities-table">
+        <colgroup>
+          <col style="width:28.6%">
+          <col style="width:13%">
+          <col style="width:13%">
+          <col style="width:11.7%">
+          <col style="width:13%">
+          <col style="width:13%">
+          <col style="width:7.7%">
+        </colgroup>
+        <thead>
+          <tr>
+            <th scope="col" data-i18n="capacities.column.node">Node</th>
+            <th scope="col" data-i18n="capacities.column.effective">Effective</th>
+            <th scope="col" data-i18n="capacities.column.configured">Configured</th>
+            <th scope="col" data-i18n="capacities.column.measured">Measured</th>
+            <th scope="col" data-i18n="capacities.column.source">Source</th>
+            <th scope="col" data-i18n="capacities.column.status">Status</th>
+            <th scope="col" data-i18n="capacities.column.circuits">Circuits</th>
+          </tr>
+        </thead>
+        <tbody id="capRows"></tbody>
+      </table>
+      <div class="cap-empty" id="capEmpty" hidden data-i18n="capacities.empty">No capacity nodes in the compiled topology yet.</div>
+    </div>
+    <aside class="cap-inspector" id="capInspector"></aside>
+  </div>
+
+<div class="cap-modal-overlay" id="capModal" onclick="if(event.target===this)closeHow()">
+  <div class="cap-modal">
+    <button type="button" class="cap-close" id="capModalClose" aria-label="Close" data-i18n-aria-label="common.action.close">×</button>
+    <h3 data-i18n="capacities.how.title">How capacity is chosen</h3>
+    <div class="cap-callout" data-i18n="capacities.how.intro">Effective is what shapes. It is not always the configured rate.</div>
+    <div class="cap-kv" id="capHowList"></div>
+    <div class="cap-callout" data-i18n="capacities.how.not_polled">Not polled is not a failure.</div>
+  </div>
+</div>
+</div>
+
+<div class="cap-toast" id="capToast"></div>
+
+<script src="capacities.js%CACHEBUSTERS%"></script>

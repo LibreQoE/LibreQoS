@@ -24,7 +24,7 @@ pub fn preflight() {
                 .title("No Compatible Network Interfaces Found")
                 .content(LinearLayout::vertical()
                     .child(TextView::new("LQOS requires at least one compatible network interface."))
-                    .child(TextView::new("Please ensure that your system has network interfaces that support XDP and multiple queues."))
+                    .child(TextView::new("Please ensure that your system has network interfaces with multiple RX and TX queues."))
                     .child(TextView::new("For more information, please refer to the documentation."))
                     .child(TextView::new("https://libreqos.readthedocs.io/en/latest/docs/v2.0/requirements.html."))
                 )

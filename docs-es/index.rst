@@ -4,16 +4,10 @@ Bienvenido a la documentación de LibreQoS
 ==========================================
 
 .. toctree::
-   :maxdepth: 1
-   :caption: LibreQoS v3
+   :maxdepth: 2
+   :caption: LibreQoS v3 (actual)
 
-   v3/requirements-es
-   v3/ubuntu-server-es
-   v3/power-es
-   v3/integrations-es
-   v3/radius-es
-   v3/https-caddy-es
-   v3/node-manager-i18n-es
+   Documentación de LibreQoS v3 <v3/index-es>
 
 .. toctree::
    :maxdepth: 1

@@ -1029,6 +1029,8 @@ def apply_network_adjustments_to_canonical_state(canonical_state: dict, adjustme
                     nodes_changed = True
                 if download is not None or upload is not None:
                     rate_input['source'] = 'operator_override'
+                    # lqos-74t.209: an operator rate is never an integration default.
+                    rate_input.pop('integration_default', None)
 
     return compatibility_changed or nodes_changed
 

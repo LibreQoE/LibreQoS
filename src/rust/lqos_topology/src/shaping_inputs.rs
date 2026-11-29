@@ -992,24 +992,36 @@ fn fallback_identity_resolves(
 
 /// Phase C S3b: applies one circuit's resolved match identity (from the
 /// standard integration format, carried in the compiled-shaping map) to the
-/// three circuit-input identity slots. Absent entries leave all three `None`
+/// circuit-input identity slots. Absent entries leave all of them `None`
 /// (the legacy and `ip`-mode behavior).
 fn resolve_circuit_match_identity(
     index: &lqos_config::TopologyCircuitMatchIndex,
     circuit_id: &str,
-) -> (
-    Option<lqos_config::TunnelIdentity>,
-    Option<u16>,
-    Option<u32>,
-) {
-    match index.get(circuit_id).copied() {
+) -> ResolvedMatchIdentity {
+    let mut resolved = ResolvedMatchIdentity::default();
+    match index.get(circuit_id) {
         Some(lqos_config::TopologyCircuitMatchIdentity::Tunnel(identity)) => {
-            (Some(identity), None, None)
+            resolved.tunnel = Some(*identity);
         }
-        Some(lqos_config::TopologyCircuitMatchIdentity::Vlan(vlan)) => (None, Some(vlan), None),
-        Some(lqos_config::TopologyCircuitMatchIdentity::Mpls(label)) => (None, None, Some(label)),
-        None => (None, None, None),
+        Some(lqos_config::TopologyCircuitMatchIdentity::TunnelPrefixes(scope)) => {
+            resolved.tunnel_prefixes = Some(scope.clone());
+        }
+        Some(lqos_config::TopologyCircuitMatchIdentity::Vlan(vlan)) => resolved.vlan = Some(*vlan),
+        Some(lqos_config::TopologyCircuitMatchIdentity::Mpls(label)) => {
+            resolved.mpls = Some(*label);
+        }
+        None => {}
     }
+    resolved
+}
+
+/// The circuit-input identity slots one match identity fills (at most one).
+#[derive(Default)]
+struct ResolvedMatchIdentity {
+    tunnel: Option<lqos_config::TunnelIdentity>,
+    tunnel_prefixes: Option<lqos_config::TunnelPrefixScope>,
+    vlan: Option<u16>,
+    mpls: Option<u32>,
 }
 
 fn build_shaping_inputs(
@@ -1024,15 +1036,9 @@ fn build_shaping_inputs_with(
     artifacts: &EffectiveTopologyArtifacts,
     read_only: bool,
 ) -> Result<Option<TopologyShapingInputsFile>> {
-    // T-arc: the validated tunnel-circuits snapshot is an additional,
-    // device-less circuit source (spec v1.1 §4). It is read in BOTH ingress
-    // modes and can stand alone when no ShapedDevices.csv exists.
-    let tunnel_circuits = TunnelCircuitsFile::load_snapshot(config)
-        .with_context(|| "Unable to load the tunnel_circuits snapshot while building shaping_inputs.json")?;
-    // An accepted snapshot (even an explicit empty wipe) is a live source: it
-    // must yield a transaction so removals emit DelTunnel. Only the total
-    // absence of a snapshot lets shaping inputs collapse to None.
-    let tunnel_snapshot_present = tunnel_circuits.is_some();
+    // lqos-74t.207.5: `tunnel_circuits.json` is RETIRED (its VNI-keyed circuits
+    // now ride `libreqos_network.json`'s `vxlan*` match modes through the one
+    // import contract below); its snapshot is no longer a shaping source.
     // K1: a non-empty dynamic store is a live shaping source on its own.
     let dynamic_store_present =
         !lqos_config::DynamicCircuitsFile::load(config).circuits.is_empty();
@@ -1056,7 +1062,7 @@ fn build_shaping_inputs_with(
             (shaped_devices, circuit_anchors, circuit_matches)
         }
         None
-            if !tunnel_snapshot_present && !dynamic_store_present && !range_rules_present =>
+            if !dynamic_store_present && !range_rules_present =>
         {
             return Ok(None);
         }
@@ -1404,8 +1410,12 @@ fn build_shaping_inputs_with(
 
         let logical_parent_node_name = optional_non_empty(&device.parent_node);
         let logical_parent_node_id = optional_non_empty_owned(device.parent_node_id.clone());
-        let (tunnel_identity, vlan_identity, mpls_identity) =
-            resolve_circuit_match_identity(&circuit_matches, &device.circuit_id);
+        let ResolvedMatchIdentity {
+            tunnel: tunnel_identity,
+            tunnel_prefixes,
+            vlan: vlan_identity,
+            mpls: mpls_identity,
+        } = resolve_circuit_match_identity(&circuit_matches, &device.circuit_id);
         let circuit_index = if let Some(index) = circuits_by_id.get(&device.circuit_id).copied() {
             let circuit = &mut circuits[index];
             if circuit.anchor_node_id != anchor_node_id {
@@ -1456,6 +1466,7 @@ fn build_shaping_inputs_with(
                 tunnel_identity,
                 vlan_identity,
                 mpls_identity,
+                tunnel_prefixes,
                 devices: Vec::new(),
             });
             index
@@ -1472,30 +1483,6 @@ fn build_shaping_inputs_with(
                 comment: device.comment.clone(),
                 dynamic: dynamic_origin_rows.contains_row(&device.circuit_id, &device.device_id),
             });
-    }
-
-    // T-arc §4: fold the device-less tunnel circuits in. They are keyed by
-    // (vni, vlan) at the bridge, so they carry no devices; the site node is
-    // written to canonical state by the ingestion adapter and must already be
-    // an exported effective node.
-    if let Some(tunnel) = tunnel_circuits.as_ref() {
-        for circuit in tunnel.to_shaping_circuits() {
-            if circuits_by_id.contains_key(&circuit.circuit_id) {
-                warnings.push(format!(
-                    "Tunnel circuit '{}' collides with a ShapedDevices-derived circuit id; the device-derived circuit is kept and the tunnel entry is ignored.",
-                    circuit.circuit_id
-                ));
-                continue;
-            }
-            if !exported_effective_nodes.contains_key(&circuit.effective_parent_node_id) {
-                warnings.push(format!(
-                    "Tunnel circuit '{}' references site '{}' which is not present in the effective topology; the circuit will not attach to a shaping node.",
-                    circuit.circuit_id, circuit.effective_parent_node_id
-                ));
-            }
-            circuits_by_id.insert(circuit.circuit_id.clone(), circuits.len());
-            circuits.push(circuit);
-        }
     }
 
     // K1b ph2: circuit-level SQM fallbacks (StormGuard `CircuitAdjustAqm`)
@@ -1538,6 +1525,16 @@ fn build_shaping_inputs_with(
         }
         return Err(anyhow::anyhow!(message));
     }
+
+    // Compile-time commitment fit: scale circuit minimums so every node's
+    // descendant commit demand fits its ceil. Control plane only; flat mode has
+    // no dataplane hierarchy, so it is skipped.
+    let commit_fit = fit_circuit_minimums(
+        artifacts.effective_network.as_ref(),
+        &mut circuits,
+        config.shared_topology_compile_mode() != Some("flat"),
+    );
+    commit_fit.log_once();
 
     Ok(Some(TopologyShapingInputsFile {
         schema_version: 1,

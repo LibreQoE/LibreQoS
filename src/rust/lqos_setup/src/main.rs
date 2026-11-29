@@ -21,7 +21,6 @@ use cursive::{
     view::{Margins, Nameable, Resizable, Scrollable},
     views::{Checkbox, Dialog, EditView, FixedLayout, Layer, LinearLayout, OnLayoutView, TextView},
 };
-use lqos_netplan_helper::transaction::{HelperPaths, inspect_with_paths};
 
 const VERSION: &str = include_str!("../../../VERSION_STRING");
 #[derive(Parser)]
@@ -179,8 +178,8 @@ fn run_ports_plan(
 }
 
 fn config_exists() -> bool {
-    let config_path = Path::new("/etc/lqos.conf");
-    config_path.exists()
+    // The v3 runtime path, not the legacy `/etc/lqos.conf` (card R1).
+    Path::new(&lqos_config::config_path()).exists()
 }
 
 fn can_load_config() -> bool {
@@ -264,7 +263,7 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
     use lqos_setup::bootstrap::{
         BridgeBdfPair, ENV_ORIGINAL_DRIVER, ENV_ORIG_LAN_DRIVER, ENV_ORIG_WAN_DRIVER,
         bridge_env_bdf_pair, bridge_env_value, set_bridge_env_value, state_original_driver,
-        state_value,
+        state_original_driver_for_bdf, state_value,
     };
     use lqos_setup::nic_bind::{
         BindMode, PciSysfs, bind, capture_original, decide_mode, resolve_original, unbind_to,
@@ -322,16 +321,20 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
         //   explicit --original-driver -> setup env per-port -> STATE -> singular
         // The explicit arg is FIRST: an operator override must beat a persisted
         // value (it used to be folded into `singular` and therefore LOST).
-        let per_port = |key: &str, which: &str| {
+        // Card R4: the device's own per-BDF record ranks before the role-keyed
+        // values, which go stale when WAN/LAN move to another NIC family.
+        let per_port = |key: &str, which: &str, bdf: &str| {
+            let per_bdf = state_original_driver_for_bdf(bdf)
+                .or_else(|| lqos_setup::nic_bind::kernel_driver_for(&sysfs, bdf));
             resolve_original(
                 original_driver.as_deref(),
-                bridge_env_value(key).as_deref(),
+                per_bdf.or_else(|| bridge_env_value(key)).as_deref(),
                 state_original_driver(which).as_deref(),
                 bridge_env_value(ENV_ORIGINAL_DRIVER).as_deref(),
             )
         };
-        let wan_drv = per_port(ENV_ORIG_WAN_DRIVER, "WAN");
-        let lan_drv = per_port(ENV_ORIG_LAN_DRIVER, "LAN");
+        let wan_drv = per_port(ENV_ORIG_WAN_DRIVER, "WAN", &pair.wan);
+        let lan_drv = per_port(ENV_ORIG_LAN_DRIVER, "LAN", &pair.lan);
         for (bdf, drv) in [(&pair.wan, wan_drv), (&pair.lan, lan_drv)] {
             let driver = drv.unwrap_or_else(|| "i40e".to_string());
             match unbind_to(&sysfs, bdf, &driver) {
@@ -527,7 +530,7 @@ fn run_tui(skip_if_ready: bool) {
                     ),
             )
             .padding(Margins::lrtb(1, 1, 1, 1))
-            .button("Bridge Mode", bridge_mode::bridge_mode)
+            .button("Mode", bridge_mode::bridge_mode)
             .button("Interfaces", interfaces::interface_menu)
             .button("Bandwidth", bandwidth_view)
             .button("IP Range", ip_range::ranges)
@@ -619,20 +622,6 @@ fn main() {
     }
 }
 
-pub(crate) fn preview_selected_network_mode(s: &mut cursive::Cursive) {
-    let existing = lqos_config::load_config().ok().map(|cfg| (*cfg).clone());
-    let candidate = setup_actions::build_candidate_config(existing);
-    let inspection = inspect_with_paths(&HelperPaths::default(), &candidate);
-    s.add_layer(
-        Dialog::around(TextView::new(setup_actions::inspection_report(&inspection)).scrollable())
-            .title("Detected Netplan State")
-            .button("OK", |s| {
-                s.pop_layer();
-            })
-            .full_screen(),
-    );
-}
-
 fn finish_setup(
     ui: &mut cursive::Cursive,
     config: &lqos_config::Config,
@@ -686,63 +675,8 @@ fn finalize(ui: &mut cursive::Cursive) {
 
 fn continue_finalize(ui: &mut cursive::Cursive) {
     match setup_actions::prepare_commit() {
-        Ok(setup_actions::CommitOutcome::Complete(success)) => {
+        Ok(success) => {
             finish_setup(ui, &success.config, success.event_log);
-        }
-        Ok(setup_actions::CommitOutcome::Pending(pending)) => {
-            let operation_id = pending.operation_id.clone();
-            let revert_operation_id = pending.operation_id.clone();
-            ui.add_layer(
-                Dialog::around(TextView::new(pending.prompt))
-                    .title("Confirm Netplan Change")
-                    .button(
-                        "Confirm",
-                        move |s| match setup_actions::confirm_pending_commit(&operation_id) {
-                            Ok(success) => {
-                                s.pop_layer();
-                                finish_setup(s, &success.config, success.event_log);
-                            }
-                            Err(err) => {
-                                s.add_layer(
-                                    Dialog::around(TextView::new(format!(
-                                        "Unable to confirm the pending network change:\n{err:#}"
-                                    )))
-                                    .title("Helper Error")
-                                    .button("OK", |s| {
-                                        s.pop_layer();
-                                    }),
-                                );
-                            }
-                        },
-                    )
-                    .button(
-                        "Revert",
-                        move |s| match setup_actions::revert_pending_commit(&revert_operation_id) {
-                            Ok(message) => {
-                                s.add_layer(
-                                    Dialog::around(TextView::new(message))
-                                        .title("Network Change Reverted")
-                                        .button("OK", |s| {
-                                            s.pop_layer();
-                                            s.pop_layer();
-                                        }),
-                                );
-                            }
-                            Err(err) => {
-                                s.add_layer(
-                                    Dialog::around(TextView::new(format!(
-                                        "Unable to revert the pending network change:\n{err:#}"
-                                    )))
-                                    .title("Helper Error")
-                                    .button("OK", |s| {
-                                        s.pop_layer();
-                                    }),
-                                );
-                            }
-                        },
-                    )
-                    .full_screen(),
-            );
         }
         Err(err) => {
             ui.add_layer(

@@ -62,22 +62,28 @@ export function capacitySourceBadge(source) {
 }
 
 /**
- * Badge data for one device state. The API's `ok`/`failing`/`observing` are
- * rendered as catalog labels, because the row is operator prose.
+ * Badge data for one device state. The API's `ok`/`failing`/`observing`/
+ * `not_polled` are rendered as catalog labels, because the row is operator
+ * prose.
  * @param {string|null|undefined} state
  * @returns {{token: string, className: string, labelKey: string}}
  */
 export function statusBadge(state) {
-    const token = ["ok", "failing", "observing"].includes(state) ? state : "observing";
+    const token = ["ok", "failing", "observing", "not_polled"].includes(state)
+        ? state
+        : "observing";
     const className = {
         ok: "text-bg-success",
         failing: "text-bg-danger",
         observing: "text-bg-secondary",
+        not_polled: "text-bg-secondary",
     }[token];
     return {
         token,
         className,
-        labelKey: `config.integration.ap_polling.state.${token}`,
+        labelKey: token === "not_polled"
+            ? "poller.state.not_polled"
+            : `config.integration.ap_polling.state.${token}`,
     };
 }
 
@@ -159,9 +165,9 @@ export function validateFactorRows(rows = []) {
 }
 
 /**
- * The panel's summary sentence parameters from an aggregate block.
+ * The page's summary sentence parameters from an aggregate block.
  * @param {object|null|undefined} aggregate
- * @returns {{total: number, ok: number, failing: number, observing: number}}
+ * @returns {{total: number, ok: number, failing: number, not_polled: number, observing: number}}
  */
 export function summaryCounts(aggregate) {
     const number = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0);
@@ -169,6 +175,7 @@ export function summaryCounts(aggregate) {
         total: number(aggregate?.devices_total),
         ok: number(aggregate?.ok),
         failing: number(aggregate?.failing),
+        not_polled: number(aggregate?.not_polled),
         observing: number(aggregate?.observing),
     };
 }

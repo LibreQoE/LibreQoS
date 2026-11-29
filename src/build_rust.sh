@@ -61,10 +61,12 @@ fi
 CP_PACKAGES=(
   lqosd lqos_netplan_helper lqtop xdp_pping lqusers lqos_setup
   lqos_power uisp_integration lqos_overrides lqos_topology lqos_python
+  lqos_topology_compile
 )
 CP_BINARIES=(
   lqosd lqos_netplan_helper lqtop xdp_pping lqusers lqos_setup
   libreqos-power-profile uisp_integration lqos_overrides
+  lqos_convert_tunnel_circuits
 )
 # Install payload mirrors the packaged control-plane file set. Keep this list
 # complete; the behavior suite asserts the installed payload.

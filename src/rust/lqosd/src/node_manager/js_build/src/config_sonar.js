@@ -80,8 +80,7 @@ function validateConfig() {
             return false;
         }
 
-        const snmpCommunity = document.getElementById("snmpCommunity").value.trim();
-        if (!snmpCommunity) {
+        if (!secretWillExistAfterSave("sonar_integration", "snmp_community", "snmpCommunity")) {
             alert(t("config.sonar.validation.snmp_required"));
             return false;
         }
@@ -131,8 +130,6 @@ loadConfig(() => {
         // String fields
         document.getElementById("sonarApiUrl").value = 
             sonar.sonar_api_url ?? "";
-        document.getElementById("snmpCommunity").value = 
-            sonar.snmp_community ?? "public";
 
         // Array fields (convert to comma-separated strings)
         document.getElementById("airmaxModelIds").value = 
@@ -150,6 +147,13 @@ loadConfig(() => {
             inputId: "sonarApiKey",
             statusId: "sonarApiKeyStatus",
             clearButtonId: "clearSonarApiKey",
+        });
+        bindSecretField({
+            section: "sonar_integration",
+            field: "snmp_community",
+            inputId: "snmpCommunity",
+            statusId: "snmpCommunityStatus",
+            clearButtonId: "clearSnmpCommunity",
         });
         document.getElementById("addRecurringRateRow").addEventListener("click", () => {
             document.getElementById("recurringServiceRatesBody").appendChild(buildRecurringRateRow());

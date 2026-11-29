@@ -16,6 +16,7 @@ import {
     movesSummary,
     normalizeCpuWorkers,
     ownershipView,
+    queueRateSummary,
     reasonText,
     shardedSiteLabel,
     isAssembledCpuWorkersPayload,
@@ -131,6 +132,34 @@ test("worker metrics keep unsupported distinct from zero", () => {
     assert.equal(row.throughputSupport, "unsupported");
     assert.equal(formatMetric(row.throughput, row.throughputSupport), "unsupported");
     assert.equal(formatMetric(row.drops, row.dropsSupport), "unsupported");
+});
+
+test("queueRateSummary collapses zeros, sorts by pps, and caps rows", () => {
+    const allIdle = queueRateSummary([
+        {queueId: 0, downloadPps: 0, uploadPps: 0},
+        {queueId: 1, downloadPps: 0, uploadPps: 0},
+    ]);
+    assert.equal(allIdle.allIdle, true);
+    assert.equal(allIdle.totalPps, 0);
+    assert.deepEqual(allIdle.rows, []);
+
+    const some = queueRateSummary([
+        {queueId: 0, downloadPps: 100, uploadPps: 0},
+        {queueId: 1, downloadPps: 0, uploadPps: 50},
+        {queueId: 2, downloadPps: 0, uploadPps: 0},
+    ]);
+    assert.equal(some.totalPps, 150);
+    assert.deepEqual(some.rows.map((row) => row.queueId), [0, 1]);
+    assert.equal(some.more, 0);
+
+    const many = queueRateSummary(Array.from({length: 12}, (_, index) => ({
+        queueId: index,
+        downloadPps: index + 1,
+        uploadPps: 0,
+    })));
+    assert.equal(many.rows.length, 10);
+    assert.equal(many.more, 2);
+    assert.equal(many.rows[0].queueId, 11);
 });
 
 test("a site sharded across workers is explicit, with chips and a crossings entry", () => {
@@ -491,4 +520,23 @@ test("the rendered labels follow the served locale", () => {
         "El mapa de propiedad aún no está disponible");
     assert.equal(ES.messages["cpu_workers.topology.all_cpus_fallback"].one, "{count} CPU (selección de respaldo)");
     assert.equal(ES.messages["cpu_workers.topology.all_cpus_fallback"].many, "{count} CPU (selección de respaldo)");
+});
+
+// CPU & Workers compact list card, change 2: the "Busiest first" order.
+test("sortCpuRows keeps CPU-id order when off and sorts busiest first when on", async () => {
+    const {sortCpuRows} = await import("./cpu_workers_model.mjs");
+    const rows = [
+        {cpuId: 0, busy: 10},
+        {cpuId: 1, busy: null},
+        {cpuId: 2, busy: 90},
+        {cpuId: 3, busy: 90},
+        {cpuId: 4, busy: 40},
+    ];
+    const busyFor = (row) => row.busy;
+    assert.deepEqual(sortCpuRows(rows, busyFor, false).map((row) => row.cpuId), [0, 1, 2, 3, 4]);
+    // Descending; ties by CPU id; rows without a sample last.
+    assert.deepEqual(sortCpuRows(rows, busyFor, true).map((row) => row.cpuId), [2, 3, 4, 0, 1]);
+    // Pure: the input order is untouched.
+    assert.deepEqual(rows.map((row) => row.cpuId), [0, 1, 2, 3, 4]);
+    assert.deepEqual(sortCpuRows(null, busyFor, true), []);
 });

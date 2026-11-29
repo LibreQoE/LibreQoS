@@ -230,8 +230,18 @@ pub(crate) fn verify(candidate: &str) -> bool {
 }
 
 fn verify_at(candidate: &str, path: &Path, required_uid: u32) -> bool {
-    let Ok(stored) = read_code_at(path, required_uid) else {
-        return false;
+    let stored = match read_code_at(path, required_uid) {
+        Ok(stored) => stored,
+        Err(reason) => {
+            // Name WHY the stored code is unusable (never the code itself): a
+            // wrong mode/owner refuses every code, even the correct one.
+            tracing::warn!(
+                "First-run setup code at {} is unusable ({reason}); every code is refused \
+                 until lqosd restarts and regenerates it",
+                path.display()
+            );
+            return false;
+        }
     };
     ct_eq(stored.as_bytes(), candidate.trim().as_bytes())
 }

@@ -12,34 +12,30 @@
 
             <div class="row g-3">
                 <div class="col-12 col-xl-6">
-                    <div class="card h-100">
-                        <div class="card-header" data-i18n="config.iprange.ignored.title">Ignored Subnets</div>
-                        <div class="card-body">
-                            <div class="mb-3">
-                                <select class="form-select" id="ignoredSubnets" size="5"></select>
-                            </div>
-                            <div class="input-group mb-3">
-                                <input type="text" class="form-control" id="newIgnoredSubnet" placeholder="Enter IP/CIDR (e.g. 192.168.1.0/24 or 2001:db8::/32)" data-i18n-placeholder="config.iprange.placeholder">
-                                <button class="btn btn-outline-primary" type="button" id="addIgnoredSubnet" data-i18n="config.iprange.add">Add</button>
-                            </div>
-                            <button class="btn btn-outline-danger" type="button" id="removeIgnoredSubnet" data-i18n="config.iprange.remove">Remove Selected</button>
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.iprange.ignored.title">Ignored Subnets</h6>
+                        <div class="mb-3">
+                            <select class="form-select" id="ignoredSubnets" size="5"></select>
                         </div>
+                        <div class="input-group mb-3">
+                            <input type="text" class="form-control" id="newIgnoredSubnet" placeholder="Enter IP/CIDR (e.g. 192.168.1.0/24 or 2001:db8::/32)" data-i18n-placeholder="config.iprange.placeholder">
+                            <button class="btn btn-outline-primary" type="button" id="addIgnoredSubnet" data-i18n="config.iprange.add">Add</button>
+                        </div>
+                        <button class="btn btn-outline-danger btn-sm" type="button" id="removeIgnoredSubnet" data-i18n="config.iprange.remove">Remove Selected</button>
                     </div>
                 </div>
 
                 <div class="col-12 col-xl-6">
-                    <div class="card h-100">
-                        <div class="card-header" data-i18n="config.iprange.allowed.title">Allowed Subnets</div>
-                        <div class="card-body">
-                            <div class="mb-3">
-                                <select class="form-select" id="allowedSubnets" size="5"></select>
-                            </div>
-                            <div class="input-group mb-3">
-                                <input type="text" class="form-control" id="newAllowedSubnet" placeholder="Enter IP/CIDR (e.g. 192.168.1.0/24 or 2001:db8::/32)" data-i18n-placeholder="config.iprange.placeholder">
-                                <button class="btn btn-outline-primary" type="button" id="addAllowedSubnet" data-i18n="config.iprange.add">Add</button>
-                            </div>
-                            <button class="btn btn-outline-danger" type="button" id="removeAllowedSubnet" data-i18n="config.iprange.remove">Remove Selected</button>
+                    <div class="lqos-config-section h-100">
+                        <h6 class="lqos-config-section-title" data-i18n="config.iprange.allowed.title">Allowed Subnets</h6>
+                        <div class="mb-3">
+                            <select class="form-select" id="allowedSubnets" size="5"></select>
                         </div>
+                        <div class="input-group mb-3">
+                            <input type="text" class="form-control" id="newAllowedSubnet" placeholder="Enter IP/CIDR (e.g. 192.168.1.0/24 or 2001:db8::/32)" data-i18n-placeholder="config.iprange.placeholder">
+                            <button class="btn btn-outline-primary" type="button" id="addAllowedSubnet" data-i18n="config.iprange.add">Add</button>
+                        </div>
+                        <button class="btn btn-outline-danger btn-sm" type="button" id="removeAllowedSubnet" data-i18n="config.iprange.remove">Remove Selected</button>
                     </div>
                 </div>
 

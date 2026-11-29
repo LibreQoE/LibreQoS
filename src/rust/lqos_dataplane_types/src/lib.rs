@@ -557,6 +557,31 @@ pub enum DataplaneMappingOp {
         /// Inner VLAN id.
         vlan: u16,
     },
+    /// lqos-74t.207.3 (`vxlan+ip`): map a subscriber prefix INSIDE one VXLAN
+    /// VNI to a circuit. Matched only against packets carrying that VNI (the
+    /// first L3 header after the VXLAN decap); never consulted by, and never
+    /// falling through to, the global prefix table.
+    MapTunnelPrefix {
+        /// 24-bit VXLAN VNI.
+        vni: u32,
+        /// Raw CIDR prefix length.
+        prefix_len: u8,
+        /// Network address (dotted-quad/hex string on the wire).
+        #[serde(with = "ip_as_string")]
+        ip: IpAddr,
+        /// Stable circuit id.
+        circuit: String,
+    },
+    /// Remove the exact VNI-scoped prefix mapping.
+    DelTunnelPrefix {
+        /// 24-bit VXLAN VNI.
+        vni: u32,
+        /// Raw CIDR prefix length.
+        prefix_len: u8,
+        /// Network address (dotted-quad/hex string on the wire).
+        #[serde(with = "ip_as_string")]
+        ip: IpAddr,
+    },
     /// Phase C S2: map a service VLAN id (the FIRST non-steering 802.1Q
     /// tag) to a circuit. The steering tags are excluded by the bridge's
     /// own config, never classified.
@@ -1473,6 +1498,9 @@ pub struct AppliedFold {
     /// `mapping_pos`. Tunnel ops share the ONE `mapping_ops` Vec so the
     /// folded op ORDER (and `Clear` semantics) match the applied stream.
     tunnel_pos: std::collections::HashMap<(u32, u16), usize>,
+    /// lqos-74t.207.3: `(VNI, prefix_len, ip)` → op-slot (the VNI-scoped
+    /// prefix twin of `mapping_pos`).
+    tunnel_prefix_pos: std::collections::HashMap<(u32, u8, std::net::IpAddr), usize>,
     /// Phase C S2: `service VLAN → op-slot` (the vlan twin of `mapping_pos`).
     vlan_pos: std::collections::HashMap<u16, usize>,
     /// Phase C S2: `MPLS label → op-slot` (the mpls twin of `mapping_pos`).
@@ -1597,6 +1625,31 @@ impl AppliedFold {
                         self.reindex_mapping(slot);
                     }
                 }
+                DataplaneMappingOp::MapTunnelPrefix {
+                    vni, prefix_len, ip, ..
+                } => {
+                    let key = (*vni, *prefix_len, *ip);
+                    let slot = *self
+                        .tunnel_prefix_pos
+                        .entry(key)
+                        .or_insert(self.mapping_ops.len());
+                    if slot == self.mapping_ops.len() {
+                        self.mapping_ops.push(op.clone());
+                    } else {
+                        self.mapping_ops[slot] = op.clone();
+                    }
+                }
+                DataplaneMappingOp::DelTunnelPrefix {
+                    vni,
+                    prefix_len,
+                    ip,
+                } => {
+                    let key = (*vni, *prefix_len, *ip);
+                    if let Some(slot) = self.tunnel_prefix_pos.remove(&key) {
+                        self.mapping_ops.remove(slot);
+                        self.reindex_mapping(slot);
+                    }
+                }
                 DataplaneMappingOp::MapVlan { vlan, .. } => {
                     let key = *vlan;
                     let slot = *self.vlan_pos.entry(key).or_insert(self.mapping_ops.len());
@@ -1631,6 +1684,7 @@ impl AppliedFold {
                     self.mapping_ops.clear();
                     self.mapping_pos.clear();
                     self.tunnel_pos.clear();
+                    self.tunnel_prefix_pos.clear();
                     self.vlan_pos.clear();
                     self.mpls_pos.clear();
                 }
@@ -1664,6 +1718,11 @@ impl AppliedFold {
             }
         }
         for slot in self.tunnel_pos.values_mut() {
+            if *slot > from {
+                *slot -= 1;
+            }
+        }
+        for slot in self.tunnel_prefix_pos.values_mut() {
             if *slot > from {
                 *slot -= 1;
             }
@@ -2111,5 +2170,74 @@ mod empty_parent_normalization_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+}
+
+/// lqos-74t.207.3: the `vxlan+ip` mapping ops on the wire and in the fold.
+#[cfg(test)]
+mod tunnel_prefix_op_tests {
+    use super::*;
+
+    fn map_prefix(vni: u32, ip: &str, len: u8, circuit: &str) -> DataplaneMappingOp {
+        DataplaneMappingOp::MapTunnelPrefix {
+            vni,
+            prefix_len: len,
+            ip: ip.parse().unwrap(),
+            circuit: circuit.to_string(),
+        }
+    }
+
+    fn tx(mapping_ops: Vec<DataplaneMappingOp>) -> DataplaneTransaction {
+        DataplaneTransaction {
+            generation: "g".to_string(),
+            inner_ops: Vec::new(),
+            leaf_ops: Vec::new(),
+            mapping_ops,
+            lpm_delta: Vec::new(),
+            steering_vlans: Vec::new(),
+            schema_version: None,
+            apply_mode: Default::default(),
+            circuit_capacity: None,
+        }
+    }
+
+    #[test]
+    fn prefix_ops_round_trip_with_their_own_op_names() {
+        let ops = vec![
+            map_prefix(14400, "10.1.1.0", 24, "unit-1000"),
+            DataplaneMappingOp::DelTunnelPrefix {
+                vni: 14400,
+                prefix_len: 56,
+                ip: "2001:db8:100::".parse().unwrap(),
+            },
+        ];
+        let json = serde_json::to_string(&ops).unwrap();
+        assert!(json.contains("\"op\":\"map_tunnel_prefix\""), "{json}");
+        assert!(json.contains("\"op\":\"del_tunnel_prefix\""), "{json}");
+        assert!(json.contains("\"ip\":\"10.1.1.0\""), "{json}");
+        let back: Vec<DataplaneMappingOp> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, ops);
+    }
+
+    /// The same prefix in two VNIs is two identities; a Del retires only its
+    /// own VNI's row; Clear empties the prefix rows too.
+    #[test]
+    fn the_fold_keys_prefixes_by_vni() {
+        let base = tx(vec![]);
+        let mut fold = AppliedFold::from_tx(&base);
+        fold.fold(&tx(vec![
+            map_prefix(100, "10.1.1.0", 24, "a"),
+            map_prefix(200, "10.1.1.0", 24, "b"),
+        ]));
+        assert_eq!(fold.to_transaction("t").mapping_ops.len(), 2);
+        fold.fold(&tx(vec![DataplaneMappingOp::DelTunnelPrefix {
+            vni: 100,
+            prefix_len: 24,
+            ip: "10.1.1.0".parse().unwrap(),
+        }]));
+        let left = fold.to_transaction("t").mapping_ops;
+        assert_eq!(left, vec![map_prefix(200, "10.1.1.0", 24, "b")]);
+        fold.fold(&tx(vec![DataplaneMappingOp::Clear]));
+        assert!(fold.to_transaction("t").mapping_ops.is_empty());
     }
 }

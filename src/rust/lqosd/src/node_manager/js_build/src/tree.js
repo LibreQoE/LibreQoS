@@ -1437,7 +1437,7 @@ function formatQooScore(score0to100, fallback = "-") {
     }
     const clamped = Math.min(100, Math.max(0, Math.round(numeric)));
     const color = colorByQoqScore(clamped);
-    return "<span class='muted' style='color: " + color + "'>■</span>" + clamped;
+    return "<span class='lqos-metric-inline'><span class='lqos-dot' style='background-color: " + color + "'></span><span class='lqos-num'>" + clamped + "</span></span>";
 }
 
 function representativeNodeQoo(node) {
@@ -1524,7 +1524,7 @@ function renderTree() {
     const tableWrap = document.createElement("div");
     tableWrap.classList.add("lqos-table-wrap");
     let treeTable = document.createElement("table");
-    treeTable.classList.add("lqos-table", "lqos-table-tight");
+    treeTable.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto");
     let thead = document.createElement("thead");
     thead.appendChild(theading(t("tree.table.node")));
     thead.appendChild(theading(t("common.table.circuits")));
@@ -1979,7 +1979,7 @@ function renderAttachedCircuitsRows(rows) {
 
     let target = document.getElementById("clients");
     let table = document.createElement("table");
-    table.classList.add("lqos-table", "lqos-table-tight");
+    table.classList.add("lqos-table", "lqos-table-dense", "lqos-table-auto");
     table.appendChild(clientTableHeader());
     let tbody = document.createElement("tbody");
     clearDiv(target);

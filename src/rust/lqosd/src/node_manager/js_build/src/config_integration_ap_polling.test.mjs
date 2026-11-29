@@ -87,6 +87,7 @@ test("the state badge labels are cataloged and unknown states stay observing", (
         ["ok", "config.integration.ap_polling.state.ok"],
         ["failing", "config.integration.ap_polling.state.failing"],
         ["observing", "config.integration.ap_polling.state.observing"],
+        ["not_polled", "poller.state.not_polled"],
     ]) {
         const badge = statusBadge(token);
         assert.equal(badge.token, token);
@@ -142,15 +143,21 @@ test("the factor editor rejects blank models, duplicates and out-of-range values
 });
 
 test("the summary counts tolerate a missing aggregate", () => {
-    assert.deepEqual(summaryCounts(undefined), {total: 0, ok: 0, failing: 0, observing: 0});
+    assert.deepEqual(summaryCounts(undefined), {
+        total: 0,
+        ok: 0,
+        failing: 0,
+        not_polled: 0,
+        observing: 0,
+    });
     assert.deepEqual(
-        summaryCounts({devices_total: 3, ok: 2, failing: 1, observing: 0}),
-        {total: 3, ok: 2, failing: 1, observing: 0},
+        summaryCounts({devices_total: 4, ok: 2, failing: 1, not_polled: 1, observing: 0}),
+        {total: 4, ok: 2, failing: 1, not_polled: 1, observing: 0},
     );
-    assertCatalogKey("config.integration.ap_polling.status.summary");
+    assertCatalogKey("poller.summary");
 });
 
-test("the page renders the panel and the bundle reads the 6a endpoint", async () => {
+test("the settings page keeps the controls and links to Capacities", async () => {
     const [source, page] = await Promise.all([
         readFile(configSourcePath, "utf8"),
         readFile(configPagePath, "utf8"),
@@ -158,13 +165,14 @@ test("the page renders the panel and the bundle reads the 6a endpoint", async ()
     assert.match(page, /data-i18n="config\.integration\.ap_polling\.title"/);
     assert.match(page, /id="apPollingEnabled"/);
     assert.match(page, /id="apPollingInterval"/);
-    assert.match(page, /id="apPollingUnavailable"/);
-    assert.match(page, /id="apPollingRows"/);
     assert.match(page, /id="apPollingFactorBody"/);
-    assert.match(page, /id="apPollingRefresh"/);
-    assert.match(source, /fetch\("\/local-api\/ap-polling"/);
+    assert.match(page, /href="capacities\.html"/);
+    assert.match(page, /data-i18n="config\.integration\.ap_polling\.view_poller"/);
+    assert.doesNotMatch(page, /id="apPollingRows"/);
+    assert.doesNotMatch(page, /id="apPollingFailures"/);
     assert.match(source, /window\.config\.ap_polling = \{/);
     assert.match(source, /enabled: document\.getElementById\("apPollingEnabled"\)\.checked/);
     assert.match(source, /intervalValid\(/);
     assert.match(source, /validateFactorRows\(/);
+    assert.doesNotMatch(source, /fetch\("\/local-api\/ap-polling"/);
 });

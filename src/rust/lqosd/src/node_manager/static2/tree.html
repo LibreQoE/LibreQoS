@@ -1,16 +1,20 @@
-<div class="row g-4 align-items-stretch">
-    <div class="col-12">
-        <div class="lqos-tree-hero">
-            <div class="d-flex flex-wrap align-items-center justify-content-between gap-3">
-                <div class="lqos-tree-kicker mb-0" data-i18n="tree.title"><i class="fa fa-tree"></i> Network Tree</div>
-                <div id="nodeOverrideStatus" class="small text-body-secondary lqos-tree-hero-status"></div>
-            </div>
-            <div class="lqos-tree-hero-bar">
-                <div id="treeBreadcrumb" class="lqos-tree-hero-breadcrumb"></div>
-                <div id="treeContextMeta" class="lqos-tree-context-meta"></div>
-            </div>
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="tree.title"><i class="fa fa-tree"></i> Site / AP / OLT</h1>
+            <p class="lqos-page-subtitle" data-i18n="tree.subtitle">Browse sites, access points and OLTs; select a node for live state and limits.</p>
+        </div>
+        <div class="lqos-page-actions">
+            <div id="nodeOverrideStatus" class="small text-body-secondary"></div>
+        </div>
+    </header>
+    <div class="lqos-context-bar">
+        <div class="lqos-tree-hero-bar w-100">
+            <div id="treeBreadcrumb" class="lqos-tree-hero-breadcrumb"></div>
+            <div id="treeContextMeta" class="lqos-tree-context-meta"></div>
         </div>
     </div>
+    <div class="row g-3 align-items-stretch">
     <div class="col-12 d-none" id="treeDetailTabsContainer">
         <ul class="nav nav-tabs lqos-tree-tabs" id="treeDetailTabs" role="tablist" aria-label="Network tree detail views" data-i18n-aria-label="tree.tabs_aria">
             <li class="nav-item" role="presentation">
@@ -28,7 +32,7 @@
     <div class="col-12">
         <div class="tab-content" id="treeDetailTabContent">
             <div class="tab-pane fade show active" id="treeOverviewPane" role="tabpanel" aria-labelledby="tree-overview-tab" tabindex="0">
-                <div class="row g-4 align-items-stretch">
+                <div class="row g-3 align-items-stretch">
     <div class="col-lg-4">
         <div class="lqos-tree-panel lqos-tree-state-panel">
             <div class="d-flex align-items-center justify-content-between gap-2">
@@ -36,39 +40,39 @@
                 <div id="nodeStateBadges" class="lqos-tree-state-badges"></div>
             </div>
             <div class="lqos-table-wrap">
-                <table class="lqos-table lqos-table-compact">
+                <table class="lqos-table lqos-table-dense lqos-table-auto">
                     <thead>
                         <th></th>
                         <th data-i18n="common.table.download">Download</th>
                         <th data-i18n="common.table.upload">Upload</th>
                     </thead>
                     <tbody>
-                        <tr class="small">
+                        <tr>
                             <td class="table-label-cell" data-i18n="tree.table.effective_limit">Effective Limit</td>
-                            <td class="small"><span id="parentEffectiveD"></span></td>
-                            <td class="small"><span id="parentEffectiveU"></span></td>
+                            <td><span id="parentEffectiveD"></span></td>
+                            <td><span id="parentEffectiveU"></span></td>
                         </tr>
-                        <tr class="small">
+                        <tr>
                             <td class="table-label-cell" data-i18n="tree.table.configured_limit">Configured Limit</td>
-                            <td class="small"><span id="parentConfiguredD"></span></td>
-                            <td class="small"><span id="parentConfiguredU"></span></td>
+                            <td><span id="parentConfiguredD"></span></td>
+                            <td><span id="parentConfiguredU"></span></td>
                         </tr>
-                        <tr class="small">
+                        <tr>
                             <td class="table-label-cell" data-i18n="common.table.throughput">Throughput</td>
                             <td><span id="parentTpD"></span></td>
                             <td><span id="parentTpU"></span></td>
                         </tr>
-                        <tr class="small">
+                        <tr>
                             <td class="table-label-cell">RTT</td>
                             <td><span id="parentRttD"></span></td>
                             <td><span id="parentRttU"></span></td>
                         </tr>
-                        <tr class="small">
+                        <tr>
                             <td class="table-label-cell">QoO</td>
                             <td><span id="parentQooD"></span></td>
                             <td><span id="parentQooU"></span></td>
                         </tr>
-                        <tr class="small">
+                        <tr>
                             <td class="table-label-cell" data-i18n="common.table.tcp_retransmits">TCP Retransmits</td>
                             <td><span id="parentRxmitD"></span></td>
                             <td><span id="parentRxmitU"></span></td>
@@ -174,13 +178,13 @@
                             <div id="treeStormguardContext" class="small text-body-secondary" aria-live="polite"></div>
                         </div>
                         <div class="d-flex flex-wrap gap-2 align-items-center">
-                            <span id="treeStormguardRuntimeBadge" class="badge text-bg-secondary" data-i18n="tree.stormguard.initializing">Initializing</span>
+                            <span id="treeStormguardRuntimeBadge" class="lqos-chip lqos-chip-neutral" data-i18n="tree.stormguard.initializing">Initializing</span>
                             <a class="btn btn-sm btn-outline-primary" href="/config_stormguard.html" data-i18n="tree.stormguard.open_config">
                                 <i class="fa fa-gear" aria-hidden="true"></i> Open StormGuard Configuration
                             </a>
                         </div>
                     </div>
-                    <div id="treeStormguardRuntimeMessage" class="alert alert-secondary py-2" role="status"></div>
+                    <div id="treeStormguardRuntimeMessage" class="lqos-config-note mb-3" role="status"></div>
                     <div id="treeStormguardManagedContent">
                         <div class="row g-3 mb-3">
                             <div class="col-xl-4 col-md-6">
@@ -228,12 +232,13 @@
 </div>
 <div class="row">
     <div class="col-12" id="tree">
-        <p data-i18n="common.state.loading_wait"><i class="fa fa-spin fa-spinner"></i> Loading, Please Wait...</p>
+        <div class="lqos-panel"><div class="lqos-loading-block" data-i18n="common.state.loading_wait"><i class="fa fa-spin fa-spinner"></i> Loading, Please Wait...</div></div>
     </div>
 </div>
 <div class="row">
     <div class="col-12" id="clients">
     </div>
+</div>
 </div>
 
 <script src="tree.js%CACHEBUSTERS%"></script>

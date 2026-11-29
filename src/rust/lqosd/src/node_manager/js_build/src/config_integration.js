@@ -1,4 +1,5 @@
 import {
+    bindSecretField,
     saveConfig,
     loadConfig,
     renderConfigMenu,
@@ -10,17 +11,9 @@ import {
 } from "./config/config_helper";
 import {renderMarkupText} from "./config/markup_text.mjs";
 import {
-    capacitySourceBadge,
-    driftClass,
-    driftText,
     intervalValid,
-    isUnavailable,
-    statusBadge,
-    summaryCounts,
-    unavailableKey,
     validateFactorRows,
 } from "./config/ap_polling.mjs";
-import {formatDateTime, formatNumber} from "./i18n/format.js";
 import {t, tHtml} from "./i18n/index.js";
 
 const COMPILE_MODES = [    {value: "flat", label: t("config.integration.mode.flat")},
@@ -140,53 +133,6 @@ function renderTopologyStatus() {
     }
 }
 
-// ---- AP Polling (step 6b) -------------------------------------------------
-// The table is fed by GET /local-api/ap-polling (step 6a). Every label is
-// cataloged; the endpoint's unavailable states are rendered explicitly, never
-// as an empty all-zero table.
-
-const AP_POLLING_REFRESH_MS = 60000;
-let apPollingRefreshTimer = null;
-
-// The catalog scanner only sees literal keys, so these switches are also the
-// single place where the panel's dynamic keys are declared. The pure helper
-// modules keep the token-to-key mapping under test.
-function apCapacitySourceTitle(token) {
-    switch (token) {
-        case "phy": return t("config.integration.ap_polling.source.phy");
-        case "per_sm_rate": return t("config.integration.ap_polling.source.per_sm_rate");
-        case "crm": return t("config.integration.ap_polling.source.crm");
-        default: return t("config.integration.ap_polling.source.unknown");
-    }
-}
-
-function apStateLabel(token) {
-    switch (token) {
-        case "ok": return t("config.integration.ap_polling.state.ok");
-        case "failing": return t("config.integration.ap_polling.state.failing");
-        default: return t("config.integration.ap_polling.state.observing");
-    }
-}
-
-function apUnavailableMessage(reasons) {
-    switch (unavailableKey(reasons)) {
-        case "config.integration.ap_polling.unavailable.not_started":
-            return t("config.integration.ap_polling.unavailable.not_started");
-        case "config.integration.ap_polling.unavailable.disabled":
-            return t("config.integration.ap_polling.unavailable.disabled");
-        case "config.integration.ap_polling.unavailable.pending":
-            return t("config.integration.ap_polling.unavailable.pending");
-        case "config.integration.ap_polling.unavailable.stopped":
-            return t("config.integration.ap_polling.unavailable.stopped");
-        case "config.integration.ap_polling.unavailable.request_failed":
-            return t("config.integration.ap_polling.unavailable.request_failed");
-        default:
-            return t("config.integration.ap_polling.unavailable.unknown", {
-                reason: (reasons || [])[0] || "",
-            });
-    }
-}
-
 function apFactorErrorMessage(result) {
     switch (result.errorKey) {
         case "config.integration.ap_polling.validation.factor_model":
@@ -237,122 +183,6 @@ function collectFactorRows() {
     }));
 }
 
-function polledDeviceRow(device) {
-    const row = document.createElement("tr");
-
-    const deviceCell = document.createElement("td");
-    const node = document.createElement("div");
-    node.className = "fw-semibold";
-    node.textContent = device.node_id || "—";
-    const meta = document.createElement("div");
-    meta.className = "small text-muted";
-    meta.textContent = [device.model, device.mgmt_ip].filter(Boolean).join(" · ") || "—";
-    deviceCell.append(node, meta);
-    row.appendChild(deviceCell);
-
-    const adapterCell = document.createElement("td");
-    adapterCell.textContent = device.adapter_id || "—";
-    row.appendChild(adapterCell);
-
-    const capacityCell = document.createElement("td");
-    if (typeof device.capacity_mbps === "number" && Number.isFinite(device.capacity_mbps)) {
-        capacityCell.appendChild(document.createTextNode(
-            formatNumber(device.capacity_mbps, {maximumFractionDigits: 1}),
-        ));
-        capacityCell.appendChild(document.createTextNode(" "));
-    } else {
-        capacityCell.appendChild(document.createTextNode("—"));
-        capacityCell.appendChild(document.createTextNode(" "));
-    }
-    const source = capacitySourceBadge(device.capacity_source);
-    const badge = document.createElement("span");
-    badge.className = `badge ${source.className}`;
-    badge.textContent = source.token;
-    badge.title = apCapacitySourceTitle(source.token);
-    capacityCell.appendChild(badge);
-    row.appendChild(capacityCell);
-
-    const numberCell = (value) => {
-        const cell = document.createElement("td");
-        cell.textContent = typeof value === "number" && Number.isFinite(value)
-            ? formatNumber(value)
-            : "—";
-        return cell;
-    };
-    row.appendChild(numberCell(device.station_count));
-    row.appendChild(numberCell(device.crm_pinned_count));
-
-    const driftCell = document.createElement("td");
-    driftCell.textContent = driftText(device.drift_delta);
-    driftCell.className = driftClass(device.drift_delta);
-    row.appendChild(driftCell);
-
-    const lastPollCell = document.createElement("td");
-    lastPollCell.textContent = Number(device.last_poll) > 0
-        ? formatDateTime(Number(device.last_poll) * 1000)
-        : "—";
-    row.appendChild(lastPollCell);
-
-    const stateCell = document.createElement("td");
-    const state = statusBadge(device.state);
-    const stateBadge = document.createElement("span");
-    stateBadge.className = `badge ${state.className}`;
-    stateBadge.textContent = apStateLabel(state.token);
-    stateCell.appendChild(stateBadge);
-    row.appendChild(stateCell);
-
-    return row;
-}
-
-function renderApPolling(payload) {
-    const box = document.getElementById("apPollingUnavailable");
-    const table = document.getElementById("apPollingTable");
-    const line = document.getElementById("apPollingStatusLine");
-    const body = document.getElementById("apPollingRows");
-    if (!box || !table || !line || !body) return;
-
-    if (isUnavailable(payload)) {
-        table.classList.add("d-none");
-        box.classList.remove("d-none");
-        const reasons = Array.isArray(payload?.unavailable_reasons) ? payload.unavailable_reasons : [];
-        box.textContent = apUnavailableMessage(reasons);
-        line.textContent = "";
-        body.innerHTML = "";
-        return;
-    }
-
-    box.classList.add("d-none");
-    table.classList.remove("d-none");
-    body.innerHTML = "";
-    const devices = Array.isArray(payload.devices) ? payload.devices : [];
-    if (devices.length === 0) {
-        line.textContent = t("config.integration.ap_polling.status.empty");
-        return;
-    }
-    for (const device of devices) {
-        body.appendChild(polledDeviceRow(device));
-    }
-    line.textContent = t("config.integration.ap_polling.status.summary", summaryCounts(payload.aggregate));
-}
-
-async function refreshApPolling() {
-    try {
-        const response = await fetch("/local-api/ap-polling", {
-            method: "GET",
-            // translatable: false — "Accept" is an HTTP header name, not a label
-            headers: {"Accept": "application/json"},
-            credentials: "same-origin",
-        });
-        if (!response.ok) {
-            renderApPolling({state: "unavailable", unavailable_reasons: ["request_failed"]});
-            return;
-        }
-        renderApPolling(await response.json());
-    } catch {
-        renderApPolling({state: "unavailable", unavailable_reasons: ["request_failed"]});
-    }
-}
-
 function populateApPolling(config) {
     const section = config?.ap_polling || {};
     const enabled = document.getElementById("apPollingEnabled");
@@ -360,17 +190,49 @@ function populateApPolling(config) {
     const interval = document.getElementById("apPollingInterval");
     if (interval) interval.value = section.interval_s ?? 300;
     renderFactorRows(section.capacity_factor || {});
+    const timeout = document.getElementById("apPollingTimeout");
+    if (timeout) timeout.value = section.snmp_timeout_ms ?? 1500;
+    document.getElementById("apPollingV3Warning")?.classList.toggle("d-none", section.snmp_version !== 3);
 }
 
-function startApPollingStatus() {
+const HEALTH_FIELDS = [
+    {id: "healthProbeInterval", key: "probe_interval_seconds", fallback: 1, min: 1},
+    {id: "healthFailAfter", key: "fail_after_missed", fallback: 5, min: 1},
+    {id: "healthHoldDown", key: "hold_down_seconds", fallback: 30, min: 0},
+    {id: "healthClearAfter", key: "clear_after_successes", fallback: 3, min: 1},
+    {id: "healthDebounce", key: "refresh_debounce_seconds", fallback: 3, min: 0},
+];
+
+function populateHealth(config) {
+    const health = config?.integration_common?.topology_attachment_health || {};
+    const enabled = document.getElementById("healthEnabled");
+    if (enabled) enabled.checked = health.enabled ?? true;
+    for (const field of HEALTH_FIELDS) {
+        const input = document.getElementById(field.id);
+        if (input) input.value = health[field.key] ?? field.fallback;
+    }
+}
+
+function healthValid() {
+    return HEALTH_FIELDS.every((field) => {
+        const value = Number(document.getElementById(field.id)?.value);
+        return Number.isInteger(value) && value >= field.min;
+    });
+}
+
+function collectHealth(existing) {
+    const health = {...(existing || {})};
+    health.enabled = document.getElementById("healthEnabled").checked;
+    for (const field of HEALTH_FIELDS) {
+        health[field.key] = Number(document.getElementById(field.id).value);
+    }
+    return health;
+}
+
+function startApPollingSettings() {
     document.getElementById("apPollingAddFactor")?.addEventListener("click", () => {
         document.getElementById("apPollingFactorBody")?.appendChild(buildFactorRow());
     });
-    document.getElementById("apPollingRefresh")?.addEventListener("click", refreshApPolling);
-    refreshApPolling();
-    if (apPollingRefreshTimer === null) {
-        apPollingRefreshTimer = setInterval(refreshApPolling, AP_POLLING_REFRESH_MS);
-    }
 }
 
 function validateConfig() {
@@ -431,6 +293,15 @@ function validateConfig() {
         alert(apFactorErrorMessage(apFactors));
         return false;
     }
+    const apTimeout = Number(document.getElementById("apPollingTimeout").value);
+    if (!Number.isInteger(apTimeout) || apTimeout < 100) {
+        alert(t("config.integration.ap_polling.validation.snmp_numbers"));
+        return false;
+    }
+    if (!healthValid()) {
+        alert(t("config.integration.health.validation"));
+        return false;
+    }
 
     return true;
 }
@@ -462,6 +333,7 @@ function updateConfig() {
             const value = parseFloat(raw);
             return value === 0.94 ? null : value;
         })(),
+        topology_attachment_health: collectHealth(window.config.integration_common?.topology_attachment_health),
     };
     window.config.topology = buildTopologyConfigUpdate(
         window.config,
@@ -476,6 +348,12 @@ function updateConfig() {
         capacity_factor: apFactors.ok
             ? apFactors.factors
             : (window.config.ap_polling?.capacity_factor || {}),
+        community: document.getElementById("apPollingCommunity").value.trim(),
+        // The poller only speaks v2c; a saved page always selects it.
+        snmp_version: 2,
+        snmp_timeout_ms: Number(document.getElementById("apPollingTimeout").value),
+        // `failures_before_alert` is retained for config compatibility; the
+        // spread above keeps any existing value and it no longer raises alerts.
     };
     if (window.config.uisp_integration && typeof window.config.uisp_integration === "object") {
         window.config.uisp_integration.strategy = window.config.topology.compile_mode;
@@ -532,7 +410,15 @@ loadConfig(() => {
         });
 
         populateApPolling(window.config);
-        startApPollingStatus();
+        populateHealth(window.config);
+        bindSecretField({
+            section: "ap_polling",
+            field: "community",
+            inputId: "apPollingCommunity",
+            statusId: "apPollingCommunityStatus",
+            clearButtonId: "clearApPollingCommunity",
+        });
+        startApPollingSettings();
 
         // Add save button click handler
         document.getElementById('saveButton').addEventListener('click', () => {
@@ -544,7 +430,7 @@ loadConfig(() => {
                         renderCompileModes();
                         renderTopologyStatus();
                         populateApPolling(window.config);
-                        refreshApPolling();
+                        populateHealth(window.config);
                     });
                 });
             }

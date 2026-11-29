@@ -1,10 +1,12 @@
 import { get_ws_client } from "../pubsub/ws";
-import {t} from "../i18n/index.js";
+import {t, tAttr} from "../i18n/index.js";
 import {
     TOPOLOGY_SOURCES,
     activeTopologySourceIntegrations,
     buildTopologyConfigUpdate,
+    fillTopologyLockBanner,
     topologyEditorsLocked,
+    topologyEditorsLockLinks,
     topologyEditorsLockMessage,
     topologySource,
     topologySourceDefinition,
@@ -143,7 +145,9 @@ export {
     TOPOLOGY_SOURCES,
     activeTopologySourceIntegrations,
     buildTopologyConfigUpdate,
+    fillTopologyLockBanner,
     topologyEditorsLocked,
+    topologyEditorsLockLinks,
     topologyEditorsLockMessage,
     topologySource,
     topologySourceDefinition,
@@ -682,60 +686,200 @@ export function validNodeList(network_json) {
     return nodes;
 }
 
-export function renderConfigMenu(currentPage) {
-    // Every config page renders this menu, so its labels live in the shared
-    // `config.common` namespace instead of one page's. Product names stay
-    // literal: they read the same in both locales.
-    const menuItems = [
-        { href: "config_general.html", icon: "fa-server", text: t("config.common.menu.general"), id: "general" },
-        { href: "config_ssl.html", icon: "fa-lock", text: t("config.common.menu.ssl"), id: "ssl" },
-        { href: "config_rtt.html", icon: "fa-stopwatch", text: t("config.common.menu.rtt"), id: "rtt" },
-        { href: "config_tuning.html", icon: "fa-warning", text: t("config.common.menu.tuning"), id: "tuning" },
-        { href: "config_interface.html", icon: "fa-chain", text: t("config.common.menu.interface"), id: "interface" },
-        { href: "config_queues.html", icon: "fa-car", text: t("config.common.menu.queues"), id: "queues" },
-        { href: "config_dataplane.html", icon: "fa-tachometer", text: t("config.common.menu.dataplane"), id: "dataplane" },
-        { href: "config_stormguard.html", icon: "fa-bolt", text: "StormGuard", id: "stormguard" },
-        { href: "config_lts.html", icon: "fa-line-chart", text: t("config.common.menu.lts"), id: "lts" },
-        { href: "config_iprange.html", icon: "fa-address-card", text: t("config.common.menu.iprange"), id: "iprange" },
-        { href: "config_flows.html", icon: "fa-arrow-circle-down", text: t("config.common.menu.flows"), id: "flows" },
-        { href: "config_dynamic_circuits.html", icon: "fa-layer-group", text: t("config.common.menu.dynamic_circuits"), id: "dynamic_circuits" },
-        { href: "config_radius_accounting.html", icon: "fa-satellite-dish", text: t("config.common.menu.radius_accounting"), id: "radius_accounting" },
-        { href: "config_integration.html", icon: "fa-link", text: t("config.common.menu.integration"), id: "integration" },
-        { href: "config_splynx.html", icon: "fa-link", text: "Splynx", id: "splynx" },
-        { href: "config_netzur.html", icon: "fa-link", text: "Netzur", id: "netzur" },
-        { href: "config_visp.html", icon: "fa-link", text: "VISP", id: "visp" },
-        { href: "config_uisp.html", icon: "fa-link", text: "UISP", id: "uisp" },
-        { href: "config_powercode.html", icon: "fa-link", text: "Powercode", id: "powercode" },
-        { href: "config_sonar.html", icon: "fa-link", text: "Sonar", id: "sonar" },
-        { href: "config_wispgate.html", icon: "fa-link", text: "WispGate", id: "wispgate" },
-        { href: "config_network.html", icon: "fa-map", text: t("config.common.menu.network"), id: "network" },
-        { href: "config_devices.html", icon: "fa-table", text: t("config.common.menu.devices"), id: "devices" },
-        { href: "config_users.html", icon: "fa-users", text: t("config.common.menu.users"), id: "users" }
-    ];
+// The settings nav, grouped so an operator can tell where to start. Every
+// config page renders this menu, so its labels live in the shared
+// `config.common` namespace. Product names stay literal in both locales.
+const INTEGRATION_PAGES = [
+    { href: "config_uisp.html", text: "UISP", id: "uisp" },
+    { href: "config_splynx.html", text: "Splynx", id: "splynx" },
+    { href: "config_visp.html", text: "VISP", id: "visp" },
+    { href: "config_netzur.html", text: "Netzur", id: "netzur" },
+    { href: "config_powercode.html", text: "Powercode", id: "powercode" },
+    { href: "config_sonar.html", text: "Sonar", id: "sonar" },
+    { href: "config_wispgate.html", text: "WispGate", id: "wispgate" },
+];
 
+// The three topology editors and which source makes each one editable.
+const TOPOLOGY_EDITOR_IDS = ["libreqos_network", "network", "devices"];
+
+export function configMenuIntegrationPages() {
+    return INTEGRATION_PAGES.map((page) => ({...page}));
+}
+
+export function configMenuGroups(currentPage) {
+    const inIntegrations = currentPage === "integrations"
+        || INTEGRATION_PAGES.some((page) => page.id === currentPage);
+    const integrationItems = [
+        { href: "config_integrations.html", icon: "fa-plug", text: t("config.common.menu.integrations"), id: "integrations", activeIds: INTEGRATION_PAGES.map((page) => page.id) },
+    ];
+    if (inIntegrations) {
+        for (const page of INTEGRATION_PAGES) {
+            integrationItems.push({ ...page, icon: "fa-link", sub: true });
+        }
+    }
+    return [
+        {
+            id: "system",
+            label: t("config.common.menu.group.system"),
+            items: [
+                { href: "config_general.html", icon: "fa-server", text: t("config.common.menu.general"), id: "general" },
+                { href: "config_users.html", icon: "fa-users", text: t("config.common.menu.users"), id: "users" },
+                { href: "config_ssl.html", icon: "fa-lock", text: t("config.common.menu.ssl"), id: "ssl" },
+                { href: "config_maintenance.html", icon: "fa-clock", text: t("config.common.menu.maintenance"), id: "maintenance" },
+                { href: "config_lts.html", icon: "fa-chart-line", text: t("config.common.menu.lts"), id: "lts" },
+            ],
+        },
+        {
+            id: "network",
+            label: t("config.common.menu.group.network"),
+            items: [
+                { href: "config_interface.html", icon: "fa-link", text: t("config.common.menu.interface"), id: "interface" },
+                { href: "config_dataplane.html", icon: "fa-gauge-high", text: t("config.common.menu.dataplane"), id: "dataplane" },
+                { href: "config_iprange.html", icon: "fa-address-card", text: t("config.common.menu.iprange"), id: "iprange" },
+            ],
+        },
+        {
+            id: "subscribers",
+            label: t("config.common.menu.group.subscribers"),
+            items: [
+                { href: "config_integration.html", icon: "fa-shuffle", text: t("config.common.menu.integration"), id: "integration" },
+                { href: "config_libreqos_network.html", icon: "fa-sitemap", text: t("config.common.menu.libreqos_network"), id: "libreqos_network" },
+                { href: "config_network.html", icon: "fa-map", text: t("config.common.menu.network"), id: "network" },
+                { href: "config_devices.html", icon: "fa-table", text: t("config.common.menu.devices"), id: "devices" },
+                { href: "config_dynamic_circuits.html", icon: "fa-layer-group", text: t("config.common.menu.dynamic_circuits"), id: "dynamic_circuits" },
+                { href: "config_radius_accounting.html", icon: "fa-satellite-dish", text: t("config.common.menu.radius_accounting"), id: "radius_accounting" },
+            ],
+        },
+        {
+            id: "integrations",
+            label: t("config.common.menu.group.integrations"),
+            items: integrationItems,
+        },
+        {
+            id: "shaping",
+            label: t("config.common.menu.group.shaping"),
+            items: [
+                { href: "config_queues.html", icon: "fa-bars-staggered", text: t("config.common.menu.queues"), id: "queues" },
+                { href: "config_tuning.html", icon: "fa-sliders", text: t("config.common.menu.tuning"), id: "tuning" },
+                { href: "config_stormguard.html", icon: "fa-bolt", text: "StormGuard", id: "stormguard" },
+                { href: "config_rtt.html", icon: "fa-stopwatch", text: t("config.common.menu.rtt"), id: "rtt" },
+                { href: "config_flows.html", icon: "fa-diagram-next", text: t("config.common.menu.flows"), id: "flows" },
+            ],
+        },
+    ];
+}
+
+function configMenuItemActive(item, currentPage) {
+    return item.id === currentPage || (item.activeIds || []).includes(currentPage);
+}
+
+export function renderConfigMenu(currentPage) {
+    const groups = configMenuGroups(currentPage);
     const menuHtml = `
-        <div class="row">
-            <div class="col-12">
+        <nav class="config-menu-groups" aria-label="${tAttr("config.common.menu.aria")}">
+        ${groups.map(group => `
+            <div class="config-menu-group" data-group="${group.id}">
+                <div class="config-menu-group-label">${group.label}</div>
                 <ul class="config-menu">
-                ${menuItems.map(item => `
-                    <li class="config-menu-item">
-                        <a href="${item.href}" class="config-menu-link text-decoration-none${item.id === currentPage ? ' active' : ''}">
-                            <i class="fa ${item.icon}"></i> ${item.text}
+                ${group.items.map(item => `
+                    <li class="config-menu-item${item.sub ? ' config-menu-item-sub' : ''}">
+                        <a href="${item.href}" data-menu-id="${item.id}" class="config-menu-link text-decoration-none${configMenuItemActive(item, currentPage) ? ' active' : ''}">
+                            <i class="fa ${item.icon}"></i><span>${item.text}</span><span class="config-menu-badge"></span>
                         </a>
                     </li>
                 `).join('')}
                 </ul>
-                <hr class="mt-3 mb-3" />
             </div>
-        </div>
+        `).join('')}
+        </nav>
     `;
 
-    // Find the container element and inject the menu
+    // Find the container element and inject the menu into the sticky left settings rail
     const container = document.getElementById('configMenuContainer');
     if (container) {
+        container.classList.add('lqos-settings-rail');
         container.innerHTML = menuHtml;
+        const parent = container.parentElement;
+        if (parent && !parent.classList.contains('lqos-settings-shell')) {
+            const shell = document.createElement('div');
+            shell.className = 'lqos-settings-shell';
+            const main = document.createElement('div');
+            main.className = 'lqos-settings-main';
+            parent.insertBefore(shell, container);
+            shell.appendChild(container);
+            shell.appendChild(main);
+            const siblings = Array.from(parent.children);
+            for (const el of siblings) {
+                if (el === shell || el.tagName === 'SCRIPT' || el.classList.contains('modal')) {
+                    continue;
+                }
+                main.appendChild(el);
+            }
+        }
     } else {
         // If no specific container, inject at the beginning of the body
         document.body.insertAdjacentHTML('afterbegin', menuHtml);
+    }
+
+    // Mark the view-only editors and the active integration. The menu asks for
+    // the config itself so every settings page shows the same state, including
+    // pages that never load the config.
+    sendWsRequest(
+        "GetConfig",
+        { GetConfig: {} },
+        (msg) => applyConfigMenuSourceState(msg?.data?.config || {}),
+        () => {},
+    );
+}
+
+/**
+ * Which topology editors are view-only and which integration is the active
+ * source, for the nav badges. Pure: the caller applies it to the DOM.
+ */
+export function configMenuSourceState(config) {
+    const source = topologySource(config);
+    const legacyLocked = topologyEditorsLocked(config);
+    const viewOnly = new Set();
+    if (source !== "libreqos_network") viewOnly.add("libreqos_network");
+    if (legacyLocked) {
+        viewOnly.add("network");
+        viewOnly.add("devices");
+    }
+    const definition = topologySourceDefinition(source);
+    return {
+        viewOnly,
+        activeIntegration: definition?.integration ? source : null,
+    };
+}
+
+function configMenuLink(id) {
+    // translatable: false — "config-menu-link" is a CSS class, not a label
+    const links = document.getElementsByClassName("config-menu-link");
+    return Array.from(links).find((link) => link.dataset.menuId === id) || null;
+}
+
+export function applyConfigMenuSourceState(config) {
+    if (typeof document === "undefined") return;
+    const state = configMenuSourceState(config);
+    for (const id of TOPOLOGY_EDITOR_IDS) {
+        const link = configMenuLink(id);
+        if (!link) continue;
+        const badge = link.querySelector(".config-menu-badge");
+        const locked = state.viewOnly.has(id);
+        link.classList.toggle("config-menu-link-viewonly", locked);
+        link.title = locked ? t("config.common.menu.view_only") : "";
+        if (badge) {
+            badge.innerHTML = locked ? '<i class="fa fa-lock ms-1" aria-hidden="true"></i>' : "";
+        }
+    }
+    for (const page of INTEGRATION_PAGES) {
+        const link = configMenuLink(page.id);
+        if (!link) continue;
+        const active = state.activeIntegration === page.id;
+        const badge = link.querySelector(".config-menu-badge");
+        link.title = active ? t("config.common.menu.active_source") : "";
+        if (badge) {
+            badge.innerHTML = active ? '<i class="fa fa-circle ms-1 text-success config-menu-dot" aria-hidden="true"></i>' : "";
+        }
     }
 }

@@ -32,6 +32,23 @@ fn default_v3_priv() -> String {
     "aes".to_string()
 }
 
+/// Per-device polling/capacity policy. Absence means `Auto` (legacy behavior).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, Allocative)]
+#[serde(rename_all = "snake_case")]
+pub enum ApPollingMode {
+    /// Legacy behavior: skip CRM/operator-supplied capacity, poll the rest.
+    #[default]
+    Auto,
+    /// Never poll this device; keep the existing capacity source.
+    Off,
+    /// Poll for measured capacity and station inventory, but do not let the
+    /// measured capacity replace the CRM/integration rate.
+    Monitor,
+    /// Poll and let the measured capacity replace the CRM/integration-default
+    /// rate. An operator rate override still wins.
+    UsePoller,
+}
+
 /// AP polling configuration (`[ap_polling]`).
 ///
 /// Unknown keys are tolerated: serde ignores them and the section still
@@ -73,6 +90,9 @@ pub struct ApPollingConfig {
     /// it (typically a generic `sysObjectID`). Keys are the integration
     /// node id or the management IP; values are adapter document ids.
     pub device_adapter: BTreeMap<String, String>,
+    /// Per-device polling/capacity policy keyed by integration node id.
+    /// Absent = `Auto` (legacy behavior).
+    pub device_polling_mode: BTreeMap<String, ApPollingMode>,
     /// SNMPv3 username (used only when `snmp_version = 3`).
     pub v3_user: String,
     /// SNMPv3 authentication protocol (used only when `snmp_version = 3`).
@@ -99,6 +119,7 @@ impl Default for ApPollingConfig {
             explicit_devices_file: String::new(),
             capacity_factor: BTreeMap::new(),
             device_adapter: BTreeMap::new(),
+            device_polling_mode: BTreeMap::new(),
             v3_user: String::new(),
             v3_auth: default_v3_auth(),
             v3_auth_pass: String::new(),

@@ -371,6 +371,9 @@ mod t2a_tests {
             // `shaped_bytes_per_second` the DELIVERED series.
             bytes_per_second: DownUpOrder { down: 1400, up: 700 },
             shaped_bytes_per_second: DownUpOrder { down: 1250, up: 625 },
+            sent_packets_per_second: DownUpOrder::zeroed(),
+            udp_packets_per_second: DownUpOrder::zeroed(),
+            icmp_packets_per_second: DownUpOrder::zeroed(),
             rtt_current_p50_nanos: DownUpOrder {
                 down: Some(2_807_000),
                 up: Some(2_807_000),

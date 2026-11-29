@@ -17,7 +17,10 @@ export function pulsePalette() {
         // Okabe-Ito: blue / sky / vermillion.
         return {mapped: "#0072B2", mappedUp: "#56B4E9", unmapped: "#D55E00"};
     }
-    return {mapped: "#2f8bff", mappedUp: "#22d3ee", unmapped: "#ff6f61"};
+    if (!isDarkMode()) {
+        return {mapped: "#059669", mappedUp: "#10b981", unmapped: "#e11d48"};
+    }
+    return {mapped: "#1ef27d", mappedUp: "#10d473", unmapped: "#ff2a6d"};
 }
 
 function withAlpha(hex, alpha) {
@@ -181,8 +184,8 @@ export class LiveTrafficPulseCanvas {
         const t0 = renderNow - WINDOW_MS;
 
         // x-axis anchors (crisp text, always drawn).
-        // translatable: false — "9px system-ui, -apple-system, Segoe UI, sans-serif" is the canvas label font stack
-        ctx.font = "9px system-ui, -apple-system, Segoe UI, sans-serif";
+        // translatable: false — "9.5px InterVar, system-ui, sans-serif" is the canvas label font stack
+        ctx.font = "9.5px InterVar, system-ui, sans-serif";
         ctx.fillStyle = muted;
         ctx.textAlign = "left";
         ctx.fillText(t("graph.pulse.window_start"), axisW, h - 2);
@@ -239,10 +242,14 @@ export class LiveTrafficPulseCanvas {
         } else {
             this._upMax += (upTarget - this._upMax) * 0.05;
         }
-        const downScale = plotH / this._downMax;
-        const upScale = plotH / this._upMax;
-        const yDown = (v) => mid - v * downScale;
-        const yUp = (v) => mid + v * upScale;
+        const midGap = 0.5;
+        const usableH = Math.max(4, plotH - midGap);
+        const downScale = usableH / this._downMax;
+        const upScale = usableH / this._upMax;
+        const downBase = mid - midGap;
+        const upBase = mid + midGap;
+        const yDown = (v) => downBase - v * downScale;
+        const yUp = (v) => upBase + v * upScale;
 
         // y-axis labels (positive above the zero line, negative below).
         ctx.fillStyle = muted;
@@ -260,8 +267,8 @@ export class LiveTrafficPulseCanvas {
         ctx.fillText(yLabel(-this._upMax), axisW - 6, mid + plotH + 3);
         ctx.textAlign = "left";
 
-        // Faint grid lines at the half/full ticks.
-        ctx.strokeStyle = dark ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.05)";
+        // Indigo-violet grid lines at the half/full ticks (matches card & ECharts chrome).
+        ctx.strokeStyle = dark ? "#818cf81f" : "#0f172a12";
         ctx.lineWidth = 1;
         for (const frac of [1, 0.5, -0.5, -1]) {
             const y = mid - frac * plotH;
@@ -271,42 +278,37 @@ export class LiveTrafficPulseCanvas {
             ctx.stroke();
         }
 
-        // Faint zero line.
-        ctx.strokeStyle = dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.08)";
-        ctx.lineWidth = 1;
-        ctx.beginPath();
-        ctx.moveTo(axisW, mid);
-        ctx.lineTo(w, mid);
-        ctx.stroke();
+        // Crisp dark divider gap at center (mirrors the 15-minute split chips below).
+        // Solid fills match the exact saturation of the heatmap blocks.
+        const downFill = p.mapped;
+        const upFill = p.mappedUp;
 
-        const downGrad = ctx.createLinearGradient(0, mid - plotH, 0, mid);
-        downGrad.addColorStop(0, p.mapped);
-        downGrad.addColorStop(1, withAlpha(p.mapped, 0.12));
-        const upGrad = ctx.createLinearGradient(0, mid, 0, mid + plotH);
-        upGrad.addColorStop(0, withAlpha(p.mappedUp, 0.12));
-        upGrad.addColorStop(1, p.mappedUp);
-
-        // ── download (up on screen): mapped fill, then the coral unmapped band ──
-        this.#fillBand(points, (s) => yDown(s.mappedDown), mid, downGrad);
+        // ── download (up on screen): mapped fill, then the hot-pink unmapped band ──
+        this.#fillBand(points, (s) => yDown(s.mappedDown), downBase, downFill);
         this.#fillStackedBand(
             points,
             (s) => yDown(s.mappedDown),
             (s) => yDown(s.mappedDown + (s.classPresent ? s.unmappedDown : 0)),
-            withAlpha(p.unmapped, 0.85),
+            p.unmapped,
         );
         // ── upload (down on screen) ──
-        this.#fillBand(points, (s) => yUp(s.mappedUp), mid, upGrad);
+        this.#fillBand(points, (s) => yUp(s.mappedUp), upBase, upFill);
         this.#fillStackedBand(
             points,
             (s) => yUp(s.mappedUp),
             (s) => yUp(s.mappedUp + (s.classPresent ? s.unmappedUp : 0)),
-            withAlpha(p.unmapped, 0.85),
+            p.unmapped,
         );
 
-        // Silhouette outlines (crisp, no spline).
-        const strokeTop = (getY, color, width) => {
+        // Silhouette outlines with subtle neon bloom in dark mode (crisp, no spline).
+        const strokeTop = (getY, color, width, glowBlur = 0) => {
+            ctx.save();
             ctx.strokeStyle = color;
             ctx.lineWidth = width;
+            if (glowBlur > 0) {
+                ctx.shadowColor = color;
+                ctx.shadowBlur = glowBlur;
+            }
             ctx.beginPath();
             points.forEach((s, i) => {
                 const y = getY(s);
@@ -317,11 +319,18 @@ export class LiveTrafficPulseCanvas {
                 }
             });
             ctx.stroke();
+            ctx.restore();
         };
-        strokeTop((s) => yDown(s.mappedDown + (s.classPresent ? s.unmappedDown : 0)), withAlpha(p.mapped, dark ? 0.9 : 0.8), 1.25);
-        strokeTop((s) => yDown(s.mappedDown), withAlpha(p.unmapped, 0.55), 1);
-        strokeTop((s) => yUp(s.mappedUp + (s.classPresent ? s.unmappedUp : 0)), withAlpha(p.mappedUp, dark ? 0.9 : 0.8), 1.25);
-        strokeTop((s) => yUp(s.mappedUp), withAlpha(p.unmapped, 0.55), 1);
+        const hasUnmappedDown = points.some((s) => s.classPresent && s.unmappedDown > 0);
+        const hasUnmappedUp = points.some((s) => s.classPresent && s.unmappedUp > 0);
+        strokeTop((s) => yDown(s.mappedDown + (s.classPresent ? s.unmappedDown : 0)), p.mapped, 1.5, 0);
+        if (hasUnmappedDown) {
+            strokeTop((s) => yDown(s.mappedDown), withAlpha(p.unmapped, 0.75), 1, 0);
+        }
+        strokeTop((s) => yUp(s.mappedUp + (s.classPresent ? s.unmappedUp : 0)), p.mappedUp, 1.5, 0);
+        if (hasUnmappedUp) {
+            strokeTop((s) => yUp(s.mappedUp), withAlpha(p.unmapped, 0.75), 1, 0);
+        }
 
         // Latest-edge glow (a subtle breathing pulse).
         const edge = points[points.length - 1];

@@ -373,9 +373,46 @@ impl AppliedState {
     /// (optimistic) marker. `reported.content_key` is the bridge's reported
     /// identity (never a locally-folded value). Returns `true` when it OVERRODE
     /// a diverging interim ack-fold (the report WINS).
-    pub fn adopt(&mut self, reported: AppliedGeneration, tx: DataplaneTransaction) -> bool {
+    ///
+    /// `desired` is the desired world the placement identity is judged against
+    /// (the broker's cached artifact). It decides whether this report's slot map
+    /// may become the converged snapshot; see [`Self::settle_converged_map`].
+    pub fn adopt(
+        &mut self,
+        reported: AppliedGeneration,
+        tx: DataplaneTransaction,
+        desired: Option<&DataplaneTransaction>,
+    ) -> bool {
         let diverged = self.provenance == Some(BaseProvenance::AckFold)
             && self.key.as_deref() != Some(reported.content_key.as_str());
+        self.install_report(reported, tx, desired);
+        self.diverged = diverged;
+        diverged
+    }
+
+    /// `lqos-74t.101`: ADOPT a report that proves a LATE application of the
+    /// in-flight desired world after `ACK_SILENCE`. This is not a divergence:
+    /// the broker deliberately did not settle/terminal the attempt, and the
+    /// report is the bridge's fence-committed truth. Keep provenance `Report`
+    /// and clear the interim-divergence flag.
+    pub fn adopt_late(
+        &mut self,
+        reported: AppliedGeneration,
+        tx: DataplaneTransaction,
+        desired: Option<&DataplaneTransaction>,
+    ) {
+        self.install_report(reported, tx, desired);
+        self.diverged = false;
+    }
+
+    /// The shared body of [`Self::adopt`] / [`Self::adopt_late`]: install the
+    /// report as the belief, then settle the converged slot-map snapshot.
+    fn install_report(
+        &mut self,
+        reported: AppliedGeneration,
+        tx: DataplaneTransaction,
+        desired: Option<&DataplaneTransaction>,
+    ) {
         // Compute before `reported.content_key` is moved into `self.key`.
         let owners_reported = owners_reported_from_report(&reported, &tx);
         // P0.1: ONE consistent slot/name table, or none at all.
@@ -391,20 +428,6 @@ impl AppliedState {
             .tx
             .as_ref()
             .is_some_and(|prev| prev.generation == tx.generation);
-        let map_changed = self.converged_slot_order != slot_order
-            || self.converged_slot_numbers != slot_numbers
-            || self.converged_slot_owners != slot_owners;
-        if !self.has_converged_map || !same_desired || !same_generation {
-            self.converged_slot_order = slot_order.clone();
-            self.converged_slot_numbers = slot_numbers.clone();
-            self.converged_slot_owners = slot_owners.clone();
-            self.has_converged_map = true;
-            self.slot_map_diverged = false;
-        } else if map_changed {
-            self.slot_map_diverged = true;
-        } else {
-            self.slot_map_diverged = false;
-        }
         self.desired_key = Some(new_desired_key);
         self.key = Some(reported.content_key);
         self.owners_reported = owners_reported;
@@ -414,54 +437,45 @@ impl AppliedState {
         self.slot_order = slot_order;
         self.slot_numbers = slot_numbers;
         self.provenance = Some(BaseProvenance::Report);
-        self.diverged = diverged;
-        diverged
+        let new_world = !same_desired || !same_generation;
+        let identity_ok =
+            desired.is_some_and(|desired| super::placement_identity_core(self, desired).is_ok());
+        self.settle_converged_map(new_world, identity_ok);
     }
 
-    /// `lqos-74t.101`: ADOPT a report that proves a LATE application of the
-    /// in-flight desired world after `ACK_SILENCE`. This is not a divergence:
-    /// the broker deliberately did not settle/terminal the attempt, and the
-    /// report is the bridge's fence-committed truth. Keep provenance `Report`
-    /// and clear the interim-divergence flag.
-    pub fn adopt_late(&mut self, reported: AppliedGeneration, tx: DataplaneTransaction) {
-        // Compute before `reported.content_key` is moved into `self.key`.
-        let owners_reported = owners_reported_from_report(&reported, &tx);
-        let (owners, slot_owners) = owner_tables_from_report(&reported, &tx);
-        let slot_order = reported.slot_order.clone().unwrap_or_default();
-        let slot_numbers = reported.slot_numbers.clone().unwrap_or_default();
-        let new_desired_key = reported
-            .desired_world_content_key
-            .clone()
-            .unwrap_or_else(|| reported.content_key.clone());
-        let same_desired = self.desired_key.as_deref() == Some(new_desired_key.as_str());
-        let same_generation = self
-            .tx
-            .as_ref()
-            .is_some_and(|prev| prev.generation == tx.generation);
-        let map_changed = self.converged_slot_order != slot_order
-            || self.converged_slot_numbers != slot_numbers
-            || self.converged_slot_owners != slot_owners;
-        if !self.has_converged_map || !same_desired || !same_generation {
-            self.converged_slot_order = slot_order.clone();
-            self.converged_slot_numbers = slot_numbers.clone();
-            self.converged_slot_owners = slot_owners.clone();
-            self.has_converged_map = true;
-            self.slot_map_diverged = false;
-        } else if map_changed {
-            self.slot_map_diverged = true;
-        } else {
-            self.slot_map_diverged = false;
+    /// W3 converged-map snapshot (PLACEMENT_STALE latch fix,
+    /// `docs/placement_stale_latch_fix_card.md`):
+    ///
+    /// 1. A report that FAILS the placement identity (a mid-attach report whose
+    ///    names/owners do not yet match the desired world) is never snapshotted.
+    ///    It was never converged, so a later same-generation map must not be
+    ///    judged against it. The failing identity term names the problem itself.
+    /// 2. A changed map under the same (desired key, generation) is flagged as a
+    ///    divergence for THIS report and becomes the new snapshot, so the flag
+    ///    clears on the next identical report without a generation change.
+    /// 3. A new desired key or generation starts a fresh snapshot. The issue's
+    ///    24 h TTL remains only a backstop, never the mechanism.
+    fn settle_converged_map(&mut self, new_world: bool, identity_ok: bool) {
+        if new_world {
+            self.converged_slot_order.clear();
+            self.converged_slot_numbers.clear();
+            self.converged_slot_owners.clear();
+            self.has_converged_map = false;
         }
-        self.desired_key = Some(new_desired_key);
-        self.key = Some(reported.content_key);
-        self.owners_reported = owners_reported;
-        self.tx = Some(tx);
-        self.owners = owners;
-        self.slot_owners = slot_owners;
-        self.slot_order = slot_order;
-        self.slot_numbers = slot_numbers;
-        self.provenance = Some(BaseProvenance::Report);
-        self.diverged = false;
+        if !identity_ok {
+            self.slot_map_diverged = false;
+            return;
+        }
+        let map_changed = self.converged_slot_order != self.slot_order
+            || self.converged_slot_numbers != self.slot_numbers
+            || self.converged_slot_owners != self.slot_owners;
+        self.slot_map_diverged = self.has_converged_map && map_changed;
+        if !self.has_converged_map || map_changed {
+            self.converged_slot_order = self.slot_order.clone();
+            self.converged_slot_numbers = self.slot_numbers.clone();
+            self.converged_slot_owners = self.slot_owners.clone();
+            self.has_converged_map = true;
+        }
     }
 
     /// FOLD an APPLIED ack — the INTERIM projection between reports. It keeps
@@ -484,6 +498,53 @@ impl AppliedState {
         self.key = Some(key);
         self.tx = Some(tx);
         self.provenance = Some(BaseProvenance::AckFold);
+    }
+
+    /// Four-fix item 1 (`docs/pre_beta_four_fixes_card.md` §1, driver ruling
+    /// 2026-11-27): converge the applied identities to the DESIRED world after
+    /// a report adoption — but ONLY on normalized op-set equality.
+    ///
+    /// `delta == None` is never the gate: `semantic_diff` returns `None` both
+    /// for a genuine NoOp and for a missing base (A1), and an op-level residual
+    /// (an explicit Remove/Move, a duplicate op, or a held op) also yields an
+    /// empty diff with a differing key. Compare the normalized op sets
+    /// instead: the suspend floor is the one named normalization, so
+    /// `content_key(apply_suspend_floor(desired)) == content_key(applied)` is
+    /// the positive NoOp.
+    ///
+    /// On equality BOTH identities are updated: [`Self::key`] (the publish
+    /// gate's `already_applied`) and [`Self::desired_key`]
+    /// (`refresh_placement_stale`'s comparison). Updating only one leaves the
+    /// other re-armed by the bridge's next (old) report — the jackrabbit
+    /// symptom. On inequality the first differing op is returned (class/id +
+    /// the op's debug form) so the caller can log the experiment.
+    ///
+    /// `Ok(true)` means an identity actually CHANGED (the steady-state report
+    /// already carries the right values, so success logging stays quiet);
+    /// `Ok(false)` is a no-op convergence or no base.
+    pub(crate) fn converge_to_desired(
+        &mut self,
+        desired: &DataplaneTransaction,
+        desired_world_key: &str,
+    ) -> Result<bool, String> {
+        // A1: a missing base is a HOLD, never an adopt.
+        let Some(applied) = self.tx.as_ref() else {
+            return Ok(false);
+        };
+        let floored = super::translate::apply_suspend_floor(desired);
+        let desired_content = super::translate::content_key(&floored);
+        let applied_content = super::translate::content_key(applied);
+        if desired_content != applied_content {
+            return Err(first_op_difference(applied, &floored));
+        }
+        // Report a CHANGE, not merely equality: the steady-state report
+        // already carries the right identities, so the caller's success line
+        // must not double the per-minute BASE_ADOPT noise.
+        let changed = self.key.as_deref() != Some(applied_content.as_str())
+            || self.desired_key.as_deref() != Some(desired_world_key);
+        self.key = Some(applied_content);
+        self.desired_key = Some(desired_world_key.to_string());
+        Ok(changed)
     }
 
     /// The applied world's content key (the `last_applied` projection).
@@ -516,6 +577,72 @@ impl AppliedState {
     pub fn diverged(&self) -> bool {
         self.diverged
     }
+}
+
+/// Four-fix item 1 experiment: the FIRST op-level difference between the
+/// applied report and the normalized desired world. `content_key` hashes only
+/// the sorted ops, so a key mismatch with an empty diff can only be an op-level
+/// residual — this names it (class + id + the op's debug form).
+fn first_op_difference(
+    applied: &DataplaneTransaction,
+    desired: &DataplaneTransaction,
+) -> String {
+    let left = sorted_op_digests(applied);
+    let right = sorted_op_digests(desired);
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < left.len() && j < right.len() {
+        match left[i].0.cmp(&right[j].0) {
+            std::cmp::Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            std::cmp::Ordering::Less => {
+                return format!("applied-only {} {}: {}", left[i].1, left[i].2, left[i].0);
+            }
+            std::cmp::Ordering::Greater => {
+                return format!("desired-only {} {}: {}", right[j].1, right[j].2, right[j].0);
+            }
+        }
+    }
+    if let Some(extra) = left.get(i) {
+        return format!("applied-only {} {}: {}", extra.1, extra.2, extra.0);
+    }
+    if let Some(extra) = right.get(j) {
+        return format!("desired-only {} {}: {}", extra.1, extra.2, extra.0);
+    }
+    "op sets equal".to_string()
+}
+
+/// `(fingerprint, class, id)` per op, sorted by fingerprint. Duplicates stay
+/// (a multiset compare, mirroring `content_key`).
+fn sorted_op_digests(tx: &DataplaneTransaction) -> Vec<(String, &'static str, String)> {
+    use lqos_dataplane_types::{DataplaneInnerOp, DataplaneLeafOp};
+    let mut ops = Vec::with_capacity(
+        tx.inner_ops.len() + tx.leaf_ops.len() + tx.mapping_ops.len(),
+    );
+    for op in &tx.inner_ops {
+        let id = match op {
+            DataplaneInnerOp::Upsert { node_id, .. }
+            | DataplaneInnerOp::Remove { node_id }
+            | DataplaneInnerOp::Move { node_id, .. } => node_id.clone(),
+        };
+        ops.push((format!("{op:?}"), "inner", id));
+    }
+    for op in &tx.leaf_ops {
+        let id = match op {
+            DataplaneLeafOp::Upsert { circuit_id, .. }
+            | DataplaneLeafOp::Remove { circuit_id }
+            | DataplaneLeafOp::Move { circuit_id, .. } => circuit_id.clone(),
+        };
+        ops.push((format!("{op:?}"), "leaf", id));
+    }
+    for op in &tx.mapping_ops {
+        // Mapping ops have no single stable id field; the fingerprint is the
+        // identity. A mapping residual is rare and the debug form is enough.
+        ops.push((format!("{op:?}"), "mapping", "-".to_string()));
+    }
+    ops.sort();
+    ops
 }
 
 #[cfg(test)]
@@ -626,7 +753,7 @@ mod tests {
             slot_numbers: None,
         };
         assert!(
-            !applied.adopt(reported, folded),
+            !applied.adopt(reported, folded, None),
             "the report's folded key agrees; the desired key is the separate identity"
         );
         assert_eq!(applied.desired_key(), Some(desired_key.as_str()));
@@ -660,11 +787,91 @@ mod tests {
             slot_numbers: None,
         };
         assert!(
-            !applied.adopt(reported, folded),
+            !applied.adopt(reported, folded, None),
             "the folded keys agree; the desired field is separate"
         );
         assert!(!applied.diverged());
         assert_eq!(applied.desired_key(), Some(desired_key.as_str()));
+    }
+
+    /// Four-fix item 1: a report whose normalized op set EQUALS the desired
+    /// world converges BOTH identities — the publish gate's `key` and
+    /// `refresh_placement_stale`'s `desired_key` — so the bridge's next
+    /// (old) report cannot re-arm the mismatch.
+    #[test]
+    fn converge_after_adopt_updates_both_identities_on_op_set_equality() {
+        let world = tx("g-report", &["c1", "c2"]);
+        let mut applied = AppliedState::default();
+        // The bridge reports the world as applied but carries its OLD desired
+        // frame key (the jackrabbit post-install shape).
+        applied.adopt(
+            AppliedGeneration {
+                generation: world.generation.clone(),
+                content_key: seam_key(&world),
+                desired_world_content_key: Some("tx-old-desired".to_string()),
+                slot_order: None,
+                owners: None,
+                slot_numbers: None,
+            },
+            world.clone(),
+            None,
+        );
+        assert_eq!(applied.desired_key(), Some("tx-old-desired"));
+
+        let desired_world_key = seam_key(&world);
+        assert!(
+            applied
+                .converge_to_desired(&world, &desired_world_key)
+                .expect("op sets are equal")
+        );
+        assert_eq!(applied.key(), Some(seam_key(&world).as_str()));
+        assert_eq!(applied.desired_key(), Some(desired_world_key.as_str()));
+    }
+
+    /// Four-fix item 1 negative arm: an explicit Remove (an op-level residual
+    /// the identity-keyed diff drops) and a duplicate op must NOT adopt.
+    #[test]
+    fn converge_refuses_op_level_residuals() {
+        use lqos_dataplane_types::DataplaneLeafOp;
+        let applied_world = tx("g", &["c1"]);
+        let mut applied = AppliedState::default();
+        adopt_of(&mut applied, applied_world.clone());
+
+        // Explicit Remove of a circuit the applied world never had.
+        let mut with_remove = applied_world.clone();
+        with_remove.leaf_ops.push(DataplaneLeafOp::Remove {
+            circuit_id: "c2".to_string(),
+        });
+        let err = applied
+            .converge_to_desired(&with_remove, "tx-desired")
+            .expect_err("a Remove residual must not adopt");
+        assert!(err.contains("desired-only leaf c2"), "{err}");
+
+        // Duplicate op: the same leaf twice. `content_key` hashes both pieces,
+        // so the op multiset differs from the single applied op.
+        let mut duplicate = applied_world.clone();
+        duplicate.leaf_ops.push(applied_world.leaf_ops[0].clone());
+        assert!(
+            applied
+                .converge_to_desired(&duplicate, "tx-desired")
+                .is_err(),
+            "a duplicate op must not adopt"
+        );
+        assert_eq!(applied.key(), Some(seam_key(&applied_world).as_str()));
+        assert_ne!(applied.desired_key(), Some("tx-desired"));
+    }
+
+    /// Four-fix item 1 negative arm: no base means HOLD (A1), never adopt.
+    #[test]
+    fn converge_refuses_without_a_base() {
+        let mut applied = AppliedState::default();
+        assert!(
+            !applied
+                .converge_to_desired(&tx("g", &["c1"]), "tx-desired")
+                .expect("no base is a hold, not an error")
+        );
+        assert!(applied.key().is_none());
+        assert!(applied.desired_key().is_none());
     }
 
     /// A report that AGREES with the folded ack is not a divergence (the healthy
@@ -718,6 +925,7 @@ mod tests {
                 slot_numbers: Some(vec![]),
             },
             boot_world,
+            None,
         );
         assert!(
             !boot.owners_reported(),
@@ -738,6 +946,7 @@ mod tests {
                 slot_numbers: Some(vec![]),
             },
             zero_world,
+            None,
         );
         assert!(
             zero.owners_reported(),
@@ -757,6 +966,7 @@ mod tests {
                 slot_numbers: Some(vec![1]),
             },
             owned_world,
+            None,
         );
         assert!(owned.owners_reported());
     }
@@ -792,6 +1002,7 @@ mod tests {
                     slot_numbers: Some((1..=owners.len() as u64).collect()),
                 },
                 world,
+            None,
             );
             assert!(
                 applied.owners().is_empty(),
@@ -819,6 +1030,7 @@ mod tests {
                 slot_numbers: None,
             },
             world,
+            None,
         );
         assert!(
             applied.slot_owners().is_empty(),
@@ -840,6 +1052,7 @@ mod tests {
                 slot_numbers: Some(vec![1, 2]),
             },
             world,
+            None,
         );
         assert_eq!(applied.owners().get("c1"), Some(&5));
         assert_eq!(applied.slot_owners(), &[u16::MAX, 5, 7]);
@@ -868,6 +1081,7 @@ mod tests {
                 slot_numbers: Some(vec![1, 3, 4]),
             },
             world,
+            None,
         );
         assert_eq!(applied.owners().get("c3"), Some(&6));
         assert_eq!(applied.slot_owners().len(), 5, "sized to the highest slot");
@@ -908,6 +1122,7 @@ mod tests {
                 slot_numbers: Some(slot_numbers.clone()),
             },
             world,
+            None,
         );
         assert_eq!(applied.slot_owners().len(), 2030);
         for (slot, owner) in slot_numbers.iter().zip(owners.iter()) {
@@ -937,7 +1152,7 @@ mod tests {
             owners: None,
             slot_numbers: None,
         };
-        applied.adopt(reported, world)
+        applied.adopt(reported, world, None)
     }
 
     /// WP3 (`docs/wp2_wp3_fence_convergence_and_adopt_card.md` §2): the adopt is

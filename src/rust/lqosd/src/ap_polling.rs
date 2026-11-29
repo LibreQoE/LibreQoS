@@ -8,15 +8,16 @@
 //! `[ap_polling].enabled` is true.
 
 use crate::ap_poller_engine::DudarchyPoller;
-use crate::ap_polling_state::{self, SweepOutcome};
+use crate::ap_polling_state::{self, NotPolledReason, SweepOutcome, SweepResult};
 use futures_util::stream::{self, StreamExt};
 use lqos_config::{
-    Config, DeviceRef, TopologyCanonicalStateFile, topology_dataplane_transaction_path,
+    ApPollingMode, Config, DeviceRef, TOPOLOGY_ATTACHMENT_AUTO_ID, TopologyAttachmentRateSource,
+    TopologyCanonicalStateFile, topology_dataplane_transaction_path,
 };
 use lqos_topology_compile::ap_supplement::AP_SUPPLEMENT_REPORT_FILENAME;
 use lqos_utils::unix_time::unix_now;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -39,7 +40,19 @@ pub const AP_OBSERVATIONS_SCHEMA_VERSION: u32 = 1;
 const MAX_CONCURRENT_POLLS: usize = 32;
 
 /// The future returned by [`Poller::poll_device`].
-pub type PollFuture<'a> = Pin<Box<dyn Future<Output = Option<DeviceObservation>> + Send + 'a>>;
+pub type PollFuture<'a> = Pin<Box<dyn Future<Output = PollOutcome> + Send + 'a>>;
+
+/// One device's polling result, classified so the status surface can tell a
+/// deliberate skip from a real failure.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PollOutcome {
+    /// The poll produced an observation.
+    Observed(DeviceObservation),
+    /// The device was not pollable; the poller did not attempt it.
+    NotPollable(NotPolledReason),
+    /// A poll was attempted and produced no observation (timeout or no answer).
+    Failed,
+}
 
 /// Per-device inputs the poller needs besides the `DeviceRef` and timeout.
 ///
@@ -72,11 +85,12 @@ pub struct DeviceObservation {
 pub trait Poller: Send + Sync {
     /// Poll one device with the configured per-device timeout.
     ///
-    /// `None` means the device produced no observation this sweep (unknown
-    /// family, unparseable/absent IP, timeout, or an unsupported credential
-    /// version); the caller counts it and never treats it as fatal. The
-    /// caller also enforces `timeout`, so an implementation that ignores the
-    /// parameter still cannot hang a sweep.
+    /// [`PollOutcome::NotPollable`] means the device was deliberately skipped
+    /// (no management IP, unsupported model/adapter, or unsupported SNMP
+    /// version); [`PollOutcome::Failed`] means a poll was attempted and
+    /// produced no observation. Neither is fatal. The caller also enforces
+    /// `timeout`, so an implementation that ignores the parameter still cannot
+    /// hang a sweep.
     fn poll_device<'a>(
         &'a self,
         device: &'a DeviceRef,
@@ -98,7 +112,7 @@ impl Poller for NullPoller {
         _timeout: Duration,
         _context: PollContext<'a>,
     ) -> PollFuture<'a> {
-        Box::pin(async { None })
+        Box::pin(async { PollOutcome::Failed })
     }
 }
 
@@ -150,12 +164,11 @@ pub enum PassOutcome {
         path: PathBuf,
         /// Number of observed devices in the file.
         device_count: usize,
-        /// Devices that produced no observation this sweep (unknown family,
-        /// absent/bad IP, timeout, or unsupported version); counted, never
-        /// fatal.
+        /// Devices that produced no observation this sweep (a failed poll or a
+        /// deliberate skip); counted, never fatal.
         skipped_count: usize,
-        /// Per-device status for the read-only API and the failure alert.
-        /// The task publishes this after the write; it is not persisted.
+        /// Per-device status for the read-only API. The task publishes this
+        /// after the write; it is not persisted.
         outcomes: Vec<SweepOutcome>,
     },
     /// No compiled-topology generation was available; nothing was written.
@@ -361,52 +374,66 @@ async fn run_poll_pass(
     };
 
     let timeout = Duration::from_millis(config.ap_polling.snmp_timeout_ms);
+    // `snmp_timeout_ms` is the per-PDU timeout (so unreachable IPs still fail
+    // fast on sysObjectID); give the full multi-table device walk a 10s floor
+    // so slower radios (e.g. Cambium ePMP station walks) aren't aborted mid-walk.
+    let device_timeout = timeout.max(Duration::from_secs(10));
     let crm_rates = canonical_crm_rates(&canonical);
-    let results: Vec<(DeviceRef, Option<DeviceObservation>)> =
-        stream::iter(canonical.device_refs())
-            .map(|device| {
-                let poller = poller.clone();
-                let crm_rate_mbps = crm_rates.get(&device.node_id).copied();
-                async move {
+    let integration_default = canonical_integration_defaults(&canonical);
+    let mut crm_supplied = supplement_crm_supplied(config);
+    crm_supplied.extend(canonical_crm_supplied(&canonical));
+    let mut poll_targets = canonical.device_refs();
+    let existing_ids: HashSet<String> = poll_targets.iter().map(|d| d.node_id.clone()).collect();
+    let (attachment_refs, dynamic_attachments) =
+        attachment_poll_targets(&canonical, &existing_ids);
+    poll_targets.extend(attachment_refs);
+    crm_supplied.extend(dynamic_attachments);
+    let results: Vec<(DeviceRef, PollOutcome)> = stream::iter(poll_targets)
+        .map(|device| {
+            let poller = poller.clone();
+            let crm_rate_mbps = crm_rates.get(&device.node_id).copied();
+            let reason = pre_poll_reason(&device, config, &crm_supplied, &integration_default);
+            async move {
+                let Some(reason) = reason else {
                     let context = PollContext {
                         config,
                         crm_rate_mbps,
                     };
-                    let observation = tokio::time::timeout(
-                        timeout,
+                    let outcome = tokio::time::timeout(
+                        device_timeout,
                         poller.poll_device(&device, timeout, context),
                     )
                     .await
-                    .unwrap_or_default();
-                    (device, observation)
-                }
-            })
-            .buffer_unordered(MAX_CONCURRENT_POLLS)
-            .collect()
-            .await;
+                    .unwrap_or(PollOutcome::Failed);
+                    return (device, outcome);
+                };
+                (device, PollOutcome::NotPollable(reason))
+            }
+        })
+        .buffer_unordered(MAX_CONCURRENT_POLLS)
+        .collect()
+        .await;
 
-    // Per-device outcomes feed the read-only API and the AP_POLL_FAILED
-    // episodes. Nothing here touches shaping: a failed poll is a diagnostic
-    // fact, not a scheduling input.
+    // Per-device outcomes feed the read-only API. Nothing here touches shaping:
+    // a failed poll is a diagnostic fact, not a scheduling input.
     let pins = supplement_pins(config);
     let mut devices = BTreeMap::new();
     let mut outcomes = Vec::with_capacity(results.len());
     let mut skipped_count = 0;
-    for (device, observation) in results {
+    for (device, outcome) in results {
         let node_id = device.node_id.trim();
         let crm_pinned_count = pins.get(node_id).copied();
-        match observation {
-            None => {
-                skipped_count += 1;
-                if !node_id.is_empty() {
-                    outcomes.push(sweep_outcome(&device, None, crm_pinned_count));
-                }
-            }
-            Some(observation) => {
+        match &outcome {
+            PollOutcome::Observed(observation) => {
                 if node_id.is_empty() {
                     continue;
                 }
-                outcomes.push(sweep_outcome(&device, Some(&observation), crm_pinned_count));
+                outcomes.push(sweep_outcome(
+                    &device,
+                    SweepResult::Observed,
+                    Some(observation),
+                    crm_pinned_count,
+                ));
                 let sequence = sequences.next_sequence(node_id);
                 devices.insert(
                     node_id.to_string(),
@@ -414,9 +441,31 @@ async fn run_poll_pass(
                         sequence,
                         observed_at: observation.observed_at,
                         mgmt_ip: device.mgmt_ip,
-                        fields: observation.fields,
+                        fields: observation.fields.clone(),
                     },
                 );
+            }
+            PollOutcome::Failed => {
+                skipped_count += 1;
+                if !node_id.is_empty() {
+                    outcomes.push(sweep_outcome(
+                        &device,
+                        SweepResult::Failed,
+                        None,
+                        crm_pinned_count,
+                    ));
+                }
+            }
+            PollOutcome::NotPollable(reason) => {
+                skipped_count += 1;
+                if !node_id.is_empty() {
+                    outcomes.push(sweep_outcome(
+                        &device,
+                        SweepResult::NotPolled(*reason),
+                        None,
+                        crm_pinned_count,
+                    ));
+                }
             }
         }
     }
@@ -437,10 +486,11 @@ async fn run_poll_pass(
     })
 }
 
-/// The per-device row the API store and the alert consume. Absent observation
-/// fields are `None`, never zeroed.
+/// The per-device row the API store consumes. Absent observation fields are
+/// `None`, never zeroed.
 fn sweep_outcome(
     device: &DeviceRef,
+    result: SweepResult,
     observation: Option<&DeviceObservation>,
     crm_pinned_count: Option<u64>,
 ) -> SweepOutcome {
@@ -452,13 +502,51 @@ fn sweep_outcome(
         adapter_id: field("adapter_id")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
-        observed: observation.is_some(),
+        result,
         capacity_mbps: field("capacity_mbps").and_then(serde_json::Value::as_f64),
+        download_capacity_mbps: field("download_capacity_mbps").and_then(serde_json::Value::as_f64),
+        upload_capacity_mbps: field("upload_capacity_mbps").and_then(serde_json::Value::as_f64),
         capacity_source: field("capacity_source")
             .and_then(serde_json::Value::as_str)
             .map(str::to_string),
         station_count: field("station_count").and_then(serde_json::Value::as_u64),
         crm_pinned_count,
+    }
+}
+
+/// Eligibility computed before any SNMP work.
+///
+/// Precedence: a capacity the operator/CRM already supplies wins (why poll a
+/// value we will not use), then the hard pollability limits. An
+/// integration-*default* rate is deliberately NOT a skip: the polled capacity
+/// must fill it (lqos-74t.209), so `integration_default` subtracts that node
+/// from the supplied set.
+fn pre_poll_reason(
+    device: &DeviceRef,
+    config: &Config,
+    crm_supplied: &HashSet<String>,
+    integration_default: &HashSet<String>,
+) -> Option<NotPolledReason> {
+    let node_id = device.node_id.trim();
+    let mode = config
+        .ap_polling
+        .device_polling_mode
+        .get(node_id)
+        .copied()
+        .unwrap_or_default();
+    if mode == ApPollingMode::Off {
+        Some(NotPolledReason::PollingOff)
+    } else if device.mgmt_ip.is_none() {
+        Some(NotPolledReason::NoManagementIp)
+    } else if config.ap_polling.snmp_version == 3 {
+        Some(NotPolledReason::Snmpv3Unsupported)
+    } else if mode == ApPollingMode::Auto
+        && crm_supplied.contains(node_id)
+        && !integration_default.contains(node_id)
+    {
+        Some(NotPolledReason::IntegrationCapacity)
+    } else {
+        None
     }
 }
 
@@ -492,9 +580,119 @@ fn supplement_pins(config: &Config) -> HashMap<String, u64> {
         .unwrap_or_default()
 }
 
+/// Node ids whose measured capacity the supplement report ignored because an
+/// operator/CRM rate already supplied it (`decision: ignored_crm_rate`).
+/// Only that decision skips polling: an integration-default rate is a `used`
+/// decision (`used_replaced_integration_default`) and must still be filled.
+fn supplement_crm_supplied(config: &Config) -> HashSet<String> {
+    let path = config.shaping_state_file_path(AP_SUPPLEMENT_REPORT_FILENAME);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return HashSet::new();
+    };
+    let Ok(report) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return HashSet::new();
+    };
+    report
+        .get("capacity_ignored")
+        .and_then(serde_json::Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| {
+                    if entry.get("decision")?.as_str()? != "ignored_crm_rate" {
+                        return None;
+                    }
+                    let node_id = entry.get("node_id")?.as_str()?.trim();
+                    (!node_id.is_empty()).then(|| node_id.to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Node ids whose canonical topology already supplies a non-default CRM or
+/// operator capacity (e.g. UISP dynamic AP rates). In `Auto` mode these nodes
+/// are skipped before any SNMP work, without waiting for a prior SNMP poll and
+/// supplement pass to record `ignored_crm_rate`.
+fn canonical_crm_supplied(canonical: &TopologyCanonicalStateFile) -> HashSet<String> {
+    canonical
+        .nodes
+        .iter()
+        .filter(|node| !node.rate_input.integration_default)
+        .filter(|node| {
+            let positive = |rate: Option<u64>| rate.is_some_and(|value| value > 0);
+            positive(node.rate_input.intrinsic_download_mbps)
+                || positive(node.rate_input.intrinsic_upload_mbps)
+                || positive(node.rate_input.legacy_imported_download_mbps)
+                || positive(node.rate_input.legacy_imported_upload_mbps)
+        })
+        .map(|node| node.node_id.trim().to_string())
+        .filter(|node_id| !node_id.is_empty())
+        .collect()
+}
+
+/// Node ids whose canonical rate is an integration-filled default
+/// (lqos-74t.209). Such a node is polled even when a supplement report still
+/// names an old `ignored_crm_rate` decision for it.
+fn canonical_integration_defaults(canonical: &TopologyCanonicalStateFile) -> HashSet<String> {
+    canonical
+        .nodes
+        .iter()
+        .filter(|node| node.rate_input.integration_default)
+        .map(|node| node.node_id.clone())
+        .collect()
+}
+
 /// The compiled topology's per-node rate, when one exists. The poller passes
 /// it to the 3c capacity path as the CRM rate; the supplement still owns the
 /// precedence (operator pin > CRM rate > polled capacity).
+/// Builds poll targets for site backhaul attachments that carry a management/probe
+/// IP (`local_probe_ip`) and are not already in `canonical.device_refs()`.
+/// Returns `(attachment_refs, dynamic_attachment_ids)` where dynamic-integration
+/// attachments (e.g. UISP WavePro) are marked CRM-supplied so `Auto` mode skips
+/// SNMP polling them while static backhauls (e.g. Racom 11GHz, Aviat 80GHz) are polled.
+fn attachment_poll_targets(
+    canonical: &TopologyCanonicalStateFile,
+    existing_ids: &HashSet<String>,
+) -> (Vec<DeviceRef>, HashSet<String>) {
+    let mut refs = Vec::new();
+    let mut dynamic_ids = HashSet::new();
+    let mut seen = HashSet::new();
+    for node in &canonical.nodes {
+        for parent in &node.allowed_parents {
+            for option in &parent.attachment_options {
+                let id = option.attachment_id.trim();
+                if id.is_empty()
+                    || id == TOPOLOGY_ATTACHMENT_AUTO_ID
+                    || existing_ids.contains(id)
+                    || !seen.insert(id.to_string())
+                {
+                    continue;
+                }
+                let mgmt_ip = option
+                    .local_probe_ip
+                    .as_deref()
+                    .map(|raw| raw.split('/').next().unwrap_or(raw).trim())
+                    .and_then(|ip| ip.parse::<IpAddr>().ok());
+                let Some(mgmt_ip) = mgmt_ip else {
+                    continue;
+                };
+                if option.rate_source == TopologyAttachmentRateSource::DynamicIntegration {
+                    dynamic_ids.insert(id.to_string());
+                }
+                refs.push(DeviceRef {
+                    node_id: id.to_string(),
+                    mgmt_ip: Some(mgmt_ip),
+                    vendor_hint: None,
+                    model: None,
+                    family_hint: None,
+                });
+            }
+        }
+    }
+    (refs, dynamic_ids)
+}
+
 fn canonical_crm_rates(canonical: &TopologyCanonicalStateFile) -> HashMap<String, f64> {
     canonical
         .nodes
@@ -588,19 +786,28 @@ mod tests {
     }
 
     fn write_compiled_topology(config: &Config, generation: &str) {
+        write_topology(config, generation, json!([]), json!({
+            "node_id": "node-ap-1",
+            "mgmt_ip": "192.0.2.10"
+        }));
+    }
+
+    fn write_topology(
+        config: &Config,
+        generation: &str,
+        nodes: serde_json::Value,
+        device_ref: serde_json::Value,
+    ) {
         let topology_dir = config.resolved_state_directory().join("topology");
         std::fs::create_dir_all(&topology_dir).expect("topology directory creates");
         let canonical = json!({
             "schema_version": 2,
             "source": "test",
-            "nodes": [],
+            "nodes": nodes,
             "compatibility_network_json": {
                 "AP": {
                     "id": "node-ap-1",
-                    "device_ref": {
-                        "node_id": "node-ap-1",
-                        "mgmt_ip": "192.0.2.10"
-                    },
+                    "device_ref": device_ref,
                     "children": {}
                 }
             }
@@ -631,6 +838,36 @@ mod tests {
         .expect("transaction writes");
     }
 
+    fn write_supplement(config: &Config, ignored: serde_json::Value) {
+        let path = config.shaping_state_file_path(AP_SUPPLEMENT_REPORT_FILENAME);
+        std::fs::create_dir_all(path.parent().expect("report parent")).expect("state dir");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "schema_version": 1,
+                "capacity_ignored": ignored,
+                "station_inventory": []
+            }))
+            .expect("report serializes"),
+        )
+        .expect("report writes");
+    }
+
+    /// A poller that must never be reached: the eligibility tests assert the
+    /// outcome is `NotPolled`, so a call would surface as `Failed` and fail them.
+    struct UnusedPoller;
+
+    impl Poller for UnusedPoller {
+        fn poll_device<'a>(
+            &'a self,
+            _device: &'a DeviceRef,
+            _timeout: Duration,
+            _context: PollContext<'a>,
+        ) -> PollFuture<'a> {
+            Box::pin(async { PollOutcome::Failed })
+        }
+    }
+
     struct FixedPoller;
 
     impl Poller for FixedPoller {
@@ -641,7 +878,7 @@ mod tests {
             _context: PollContext<'a>,
         ) -> PollFuture<'a> {
             Box::pin(async {
-                Some(DeviceObservation {
+                PollOutcome::Observed(DeviceObservation {
                     observed_at: 42,
                     fields: json!({ "ap": "ok" }),
                 })
@@ -737,6 +974,294 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[tokio::test]
+    async fn capacity_supplied_devices_are_not_polled() {
+        let root = temp_root("crm-supplied");
+        let config = test_config(&root);
+        write_compiled_topology(&config, "gen-crm");
+        write_supplement(
+            &config,
+            json!([{
+                "node_id": "node-ap-1",
+                "phy_mbps": 1000.0,
+                "proposed_mbps": 1000.0,
+                "capacity_source": "per_sm_rate",
+                "decision": "ignored_crm_rate"
+            }]),
+        );
+
+        let mut sequences = SequenceStore::default();
+        let outcome = run_poll_pass(&config, Arc::new(UnusedPoller), &mut sequences)
+            .await
+            .expect("supplied capacity writes");
+        let PassOutcome::Written {
+            device_count,
+            skipped_count,
+            outcomes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a written observation file, got {outcome:?}");
+        };
+        assert_eq!(device_count, 0);
+        assert_eq!(skipped_count, 1);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].result,
+            SweepResult::NotPolled(NotPolledReason::IntegrationCapacity)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn an_integration_default_rate_is_still_polled() {
+        let root = temp_root("integration-default");
+        let config = test_config(&root);
+        write_topology(
+            &config,
+            "gen-default",
+            json!([{
+                "node_id": "node-ap-1",
+                "node_name": "AP",
+                "rate_input": {
+                    "intrinsic_download_mbps": 1000,
+                    "integration_default": true
+                }
+            }]),
+            json!({"node_id": "node-ap-1", "mgmt_ip": "192.0.2.10"}),
+        );
+        // A stale report still names the old operator decision; the canonical
+        // integration-default provenance wins so lqos-74t.209 is not regressed.
+        write_supplement(
+            &config,
+            json!([{"node_id": "node-ap-1", "decision": "ignored_crm_rate"}]),
+        );
+
+        let mut sequences = SequenceStore::default();
+        let outcome = run_poll_pass(&config, Arc::new(FixedPoller), &mut sequences)
+            .await
+            .expect("defaulted AP writes");
+        let PassOutcome::Written {
+            device_count,
+            outcomes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a written observation file, got {outcome:?}");
+        };
+        assert_eq!(device_count, 1);
+        assert_eq!(outcomes[0].result, SweepResult::Observed);
+        assert!(
+            read_observations(&ap_observations_path(&config))
+                .devices
+                .contains_key("node-ap-1")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn canonical_non_default_crm_rate_skips_polling_without_supplement_report() {
+        let root = temp_root("canonical-crm-skip");
+        let config = test_config(&root);
+        write_topology(
+            &config,
+            "gen-crm",
+            json!([{
+                "node_id": "node-uisp-ap",
+                "node_name": "JR_AP_MRE_C",
+                "rate_input": {
+                    "intrinsic_download_mbps": 218,
+                    "intrinsic_upload_mbps": 66,
+                    "integration_default": false
+                }
+            }]),
+            json!({"node_id": "node-uisp-ap", "mgmt_ip": "192.0.2.20"}),
+        );
+
+        let mut sequences = SequenceStore::default();
+        let outcome = run_poll_pass(&config, Arc::new(FixedPoller), &mut sequences)
+            .await
+            .expect("CRM-rated AP skips cleanly");
+        let PassOutcome::Written {
+            device_count,
+            outcomes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a written outcome, got {outcome:?}");
+        };
+        assert_eq!(device_count, 0);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(
+            outcomes[0].result,
+            SweepResult::NotPolled(NotPolledReason::IntegrationCapacity)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn no_management_ip_is_not_polled_with_its_reason() {
+        let root = temp_root("no-ip");
+        let config = test_config(&root);
+        write_topology(
+            &config,
+            "gen-no-ip",
+            json!([]),
+            json!({"node_id": "node-ap-1"}),
+        );
+
+        let mut sequences = SequenceStore::default();
+        let outcome = run_poll_pass(&config, Arc::new(UnusedPoller), &mut sequences)
+            .await
+            .expect("no-IP device writes");
+        let PassOutcome::Written { outcomes, .. } = outcome else {
+            panic!("expected a written observation file, got {outcome:?}");
+        };
+        assert_eq!(
+            outcomes[0].result,
+            SweepResult::NotPolled(NotPolledReason::NoManagementIp)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn snmpv3_is_not_polled_with_its_reason() {
+        let root = temp_root("snmpv3");
+        let mut config = test_config(&root);
+        config.ap_polling.snmp_version = 3;
+        write_compiled_topology(&config, "gen-v3");
+
+        let mut sequences = SequenceStore::default();
+        let outcome = run_poll_pass(&config, Arc::new(UnusedPoller), &mut sequences)
+            .await
+            .expect("v3 device writes");
+        let PassOutcome::Written { outcomes, .. } = outcome else {
+            panic!("expected a written observation file, got {outcome:?}");
+        };
+        assert_eq!(
+            outcomes[0].result,
+            SweepResult::NotPolled(NotPolledReason::Snmpv3Unsupported)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_poll_with_no_response_is_failed_not_not_polled() {
+        let root = temp_root("timeout");
+        let config = test_config(&root);
+        write_compiled_topology(&config, "gen-timeout");
+
+        let mut sequences = SequenceStore::default();
+        let outcome = run_poll_pass(&config, Arc::new(NullPoller), &mut sequences)
+            .await
+            .expect("timeout sweep writes");
+        let PassOutcome::Written {
+            skipped_count,
+            outcomes,
+            ..
+        } = outcome
+        else {
+            panic!("expected a written observation file, got {outcome:?}");
+        };
+        assert_eq!(skipped_count, 1);
+        assert_eq!(outcomes[0].result, SweepResult::Failed);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_poll_reason_prefers_supplied_capacity_and_honours_integration_default() {
+        let config = Config {
+            ap_polling: lqos_config::ApPollingConfig {
+                snmp_version: 2,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let with_ip = DeviceRef {
+            node_id: "node-ap-1".to_string(),
+            mgmt_ip: Some("192.0.2.10".parse().expect("test IP")),
+            ..Default::default()
+        };
+        let without_ip = DeviceRef {
+            node_id: "node-ap-1".to_string(),
+            ..Default::default()
+        };
+        let supplied: HashSet<String> = ["node-ap-1".to_string()].into_iter().collect();
+        let defaulted: HashSet<String> = ["node-ap-1".to_string()].into_iter().collect();
+
+        assert_eq!(
+            pre_poll_reason(&with_ip, &config, &supplied, &HashSet::new()),
+            Some(NotPolledReason::IntegrationCapacity)
+        );
+        assert_eq!(
+            pre_poll_reason(&with_ip, &config, &supplied, &defaulted),
+            None,
+            "an integration default is polled"
+        );
+        assert_eq!(
+            pre_poll_reason(&without_ip, &config, &HashSet::new(), &HashSet::new()),
+            Some(NotPolledReason::NoManagementIp)
+        );
+
+        let mut v3 = config.clone();
+        v3.ap_polling.snmp_version = 3;
+        assert_eq!(
+            pre_poll_reason(&with_ip, &v3, &HashSet::new(), &HashSet::new()),
+            Some(NotPolledReason::Snmpv3Unsupported)
+        );
+    }
+
+
+    #[test]
+    fn polling_modes_control_eligibility() {
+        let mut config = Config {
+            ap_polling: lqos_config::ApPollingConfig {
+                snmp_version: 2,
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let device = DeviceRef {
+            node_id: "node-ap-1".to_string(),
+            mgmt_ip: Some("192.0.2.10".parse().expect("test IP")),
+            ..Default::default()
+        };
+        let supplied: HashSet<String> = ["node-ap-1".to_string()].into_iter().collect();
+
+        assert_eq!(
+            pre_poll_reason(&device, &config, &supplied, &HashSet::new()),
+            Some(NotPolledReason::IntegrationCapacity),
+            "auto keeps the legacy CRM skip"
+        );
+
+        config
+            .ap_polling
+            .device_polling_mode
+            .insert("node-ap-1".to_string(), ApPollingMode::Off);
+        assert_eq!(
+            pre_poll_reason(&device, &config, &supplied, &HashSet::new()),
+            Some(NotPolledReason::PollingOff)
+        );
+
+        for mode in [ApPollingMode::Monitor, ApPollingMode::UsePoller] {
+            config
+                .ap_polling
+                .device_polling_mode
+                .insert("node-ap-1".to_string(), mode);
+            assert_eq!(
+                pre_poll_reason(&device, &config, &supplied, &HashSet::new()),
+                None,
+                "{mode:?} polls a CRM-supplied device"
+            );
+        }
+    }
+
     #[test]
     fn sweep_outcome_reads_observation_fields_and_nulls_missing_ones() {
         let device = DeviceRef {
@@ -754,8 +1279,13 @@ mod tests {
                 "adapter_id": "cambium_epmp",
             }),
         };
-        let observed = sweep_outcome(&device, Some(&observation), Some(2));
-        assert!(observed.observed);
+        let observed = sweep_outcome(
+            &device,
+            SweepResult::Observed,
+            Some(&observation),
+            Some(2),
+        );
+        assert_eq!(observed.result, SweepResult::Observed);
         assert_eq!(observed.node_id, "node-ap-1");
         assert_eq!(observed.model.as_deref(), Some("ePMP 4500L"));
         assert_eq!(observed.adapter_id.as_deref(), Some("cambium_epmp"));
@@ -764,13 +1294,24 @@ mod tests {
         assert_eq!(observed.station_count, Some(3));
         assert_eq!(observed.crm_pinned_count, Some(2));
 
-        let failed = sweep_outcome(&device, None, None);
-        assert!(!failed.observed);
+        let failed = sweep_outcome(&device, SweepResult::Failed, None, None);
+        assert_eq!(failed.result, SweepResult::Failed);
         assert_eq!(failed.capacity_mbps, None);
         assert_eq!(failed.capacity_source, None);
         assert_eq!(failed.station_count, None);
         assert_eq!(failed.adapter_id, None);
         assert_eq!(failed.crm_pinned_count, None);
+
+        let skipped = sweep_outcome(
+            &device,
+            SweepResult::NotPolled(NotPolledReason::NoManagementIp),
+            None,
+            None,
+        );
+        assert_eq!(
+            skipped.result,
+            SweepResult::NotPolled(NotPolledReason::NoManagementIp)
+        );
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::{
-    AnalyticsSnapshot, DirectionalCounters, FlowId, FlowRow, HostId, LATENCY_BUCKETS,
+    AnalyticsSnapshot, DirectionalCounters, FlowId, FlowRow, HostId, HostRow, LATENCY_BUCKETS,
     latency_histogram,
 };
 use crossterm::event::{KeyCode, KeyEvent};
@@ -586,6 +586,12 @@ fn render_flows_table(frame: &mut Frame<'_>, app: &mut App, area: Rect, host_onl
     frame.render_stateful_widget(table, area, &mut app.table_state);
 }
 
+/// The host's DNS sample latencies (the TUI histogram aggregates over
+/// resolvers; per-resolver attribution lives on each sample).
+fn dns_latencies(host: &HostRow) -> impl Iterator<Item = u32> + '_ {
+    host.dns_samples_us.iter().map(|sample| sample.latency_us)
+}
+
 fn selected_samples(app: &App) -> (Vec<u32>, Vec<u32>) {
     match &app.selected_host {
         Some(id) => app
@@ -593,7 +599,7 @@ fn selected_samples(app: &App) -> (Vec<u32>, Vec<u32>) {
             .hosts
             .iter()
             .find(|host| &host.id == id)
-            .map(|host| (host.rtt_samples_us.clone(), host.dns_samples_us.clone()))
+            .map(|host| (host.rtt_samples_us.clone(), dns_latencies(host).collect()))
             .unwrap_or_default(),
         None => (
             app.snapshot
@@ -601,11 +607,7 @@ fn selected_samples(app: &App) -> (Vec<u32>, Vec<u32>) {
                 .iter()
                 .flat_map(|host| host.rtt_samples_us.iter().copied())
                 .collect(),
-            app.snapshot
-                .hosts
-                .iter()
-                .flat_map(|host| host.dns_samples_us.iter().copied())
-                .collect(),
+            app.snapshot.hosts.iter().flat_map(dns_latencies).collect(),
         ),
     }
 }
@@ -676,7 +678,7 @@ fn format_percent(percent: Option<f32>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{FlowState, HostRow};
+    use crate::{DnsSample, FlowState, HostRow};
     use crossterm::event::KeyModifiers;
     use ratatui::{Terminal, backend::TestBackend};
     use std::net::{IpAddr, Ipv4Addr};
@@ -696,7 +698,10 @@ mod tests {
                 upload_bytes: bytes / 4,
             },
             rtt_samples_us: vec![9_000, 11_000],
-            dns_samples_us: vec![20_000],
+            dns_samples_us: vec![DnsSample {
+                latency_us: 20_000,
+                resolver_ip: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+            }],
             tcp_sent_packets: 100,
             tcp_retransmits: 2,
             last_seen_millis: 1_000,
@@ -816,6 +821,11 @@ mod tests {
         let output = screen(&mut app, 52, 16);
         assert!(output.contains("STALE"));
         assert!(output.contains("RTT") || output.contains("DNS"));
+        assert_eq!(
+            selected_samples(&app).1,
+            vec![20_000],
+            "the DNS histogram input is the selected host's sample, not empty"
+        );
     }
 
     #[test]

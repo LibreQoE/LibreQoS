@@ -1,118 +1,109 @@
-<style>
-    .bridge-stats {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
-        gap: 0.75rem;
-        margin-bottom: 1rem;
-    }
-
-    .bridge-stat {
-        border: 1px solid var(--lqos-border);
-        border-radius: var(--lqos-radius-md);
-        background: color-mix(in srgb, var(--lqos-surface-2) 86%, transparent);
-        padding: 0.85rem 0.9rem;
-    }
-
-    .bridge-stat-label {
-        font-size: 0.76rem;
-        font-weight: 700;
-        letter-spacing: 0.04em;
-        text-transform: uppercase;
-        color: var(--bs-secondary-color);
-        margin-bottom: 0.28rem;
-    }
-
-    .bridge-stat-value {
-        font-size: 1.25rem;
-        line-height: 1.15;
-        font-weight: 700;
-        word-break: break-word;
-    }
-
-    .bridge-stat-note {
-        margin-top: 0.22rem;
-        font-size: 0.8rem;
-        color: var(--bs-secondary-color);
-    }
-</style>
-
-<div class="lqos-config-page">
-    <section class="lqos-config-panel">
-        <div class="lqos-config-panel-header">
-            <div>
-                <h5 class="lqos-config-panel-title" data-i18n="common.nav.bridge"><i class="fa fa-circle-nodes me-2"></i>Bridge</h5>
-                <div class="lqos-config-panel-subtitle" data-i18n="bridge.page.subtitle">
-                    Shaping control-plane health and convergence. The control plane never freezes
-                    the world: an unappliable change is held on its own while everything else keeps
-                    applying.
-                </div>
-            </div>
-            <div class="d-flex flex-wrap gap-2 align-items-center">
-                <span class="badge bg-secondary" id="bridgePageState" data-i18n="common.state.loading">Loading...</span>
-                <span class="text-muted small" id="bridgePageUpdated" data-i18n="common.state.waiting">Waiting for data</span>
-            </div>
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="common.nav.bridge"><i class="fa fa-circle-nodes"></i> Bridge</h1>
+            <p class="lqos-page-subtitle" data-i18n="bridge.page.subtitle">
+                Shaping control-plane health and convergence. The control plane never freezes
+                the world: an unappliable change is held on its own while everything else keeps
+                applying.
+            </p>
         </div>
-
-        <div id="bridgePageStats" class="bridge-stats">
-            <div class="bridge-stat">
-                <div class="bridge-stat-label" data-i18n="bridge.page.service">Service</div>
-                <div class="bridge-stat-value" id="bridgePageService">—</div>
-                <div class="bridge-stat-note" id="bridgePageServiceNote" data-i18n="bridge.page.service_note">Bridge probe verdict</div>
-            </div>
-            <div class="bridge-stat">
-                <div class="bridge-stat-label" data-i18n="bridge.page.convergence">Convergence</div>
-                <div class="bridge-stat-value" id="bridgePageConvergenceState">—</div>
-                <div class="bridge-stat-note" id="bridgePageConvergenceNote" data-i18n="bridge.page.state_hint">healthy / converging / held</div>
-            </div>
-            <div class="bridge-stat">
-                <div class="bridge-stat-label" data-i18n="bridge.page.applied">Applied</div>
-                <div class="bridge-stat-value" id="bridgePageApplied">—</div>
-                <div class="bridge-stat-note" id="bridgePageAppliedNote" data-i18n="bridge.page.applied_note">Last applied world</div>
-            </div>
-            <div class="bridge-stat">
-                <div class="bridge-stat-label" data-i18n="bridge.page.held_changes">Held changes</div>
-                <div class="bridge-stat-value" id="bridgePageHeldCount">—</div>
-                <div class="bridge-stat-note" data-i18n="bridge.page.held_note">Quarantined, not blocking</div>
-            </div>
+        <div class="lqos-page-actions">
+            <span class="badge bg-secondary" id="bridgePageState" data-i18n="common.state.loading">Loading...</span>
+            <span class="text-body-secondary small" id="bridgePageUpdated" data-i18n="common.state.waiting">Waiting for data</span>
         </div>
+    </header>
 
-        <div class="lqos-config-section">
-            <h6 data-i18n="bridge.page.convergence">Convergence</h6>
+    <div id="bridgePageStats" class="bridge-stats mb-0">
+        <div class="bridge-stat">
+            <div class="bridge-stat-label" data-i18n="bridge.page.service">Service</div>
+            <div class="bridge-stat-value" id="bridgePageService">—</div>
+            <div class="bridge-stat-note" id="bridgePageServiceNote" data-i18n="bridge.page.service_note">Bridge probe verdict</div>
+        </div>
+        <div class="bridge-stat">
+            <div class="bridge-stat-label" data-i18n="bridge.page.convergence">Convergence</div>
+            <div class="bridge-stat-value" id="bridgePageConvergenceState">—</div>
+            <div class="bridge-stat-note" id="bridgePageConvergenceNote" data-i18n="bridge.page.state_hint">healthy / converging / held</div>
+        </div>
+        <div class="bridge-stat">
+            <div class="bridge-stat-label" data-i18n="bridge.page.applied">Applied</div>
+            <div class="bridge-stat-value" id="bridgePageApplied">—</div>
+            <div class="bridge-stat-note" id="bridgePageAppliedNote" data-i18n="bridge.page.applied_note">Last applied world</div>
+        </div>
+        <div class="bridge-stat">
+            <div class="bridge-stat-label" data-i18n="bridge.page.held_changes">Held changes</div>
+            <div class="bridge-stat-value" id="bridgePageHeldCount">—</div>
+            <div class="bridge-stat-note" data-i18n="bridge.page.held_note">Quarantined, not blocking</div>
+        </div>
+    </div>
+
+    <section class="lqos-panel">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="bridge.page.convergence">Convergence</h2>
+        </div>
+        <div class="lqos-panel-body">
             <div id="bridgePageConvergence" class="lqos-config-note lqos-config-note-info" data-i18n="bridge.page.waiting_convergence">
                 Waiting for the broker’s convergence state…
             </div>
         </div>
+    </section>
 
-        <div class="lqos-config-section">
-            <h6 data-i18n="bridge.page.recent_outcomes">Recent outcomes</h6>
-            <div class="card">
-                <div class="card-body">
-                    <div class="table-responsive lqos-table-wrap">
-                        <table class="lqos-table lqos-table-compact align-middle mb-0">
-                            <thead>
-                                <tr>
-                                    <th data-i18n="bridge.page.generation">Generation</th>
-                                    <th data-i18n="bridge.page.state">State</th>
-                                    <th data-i18n="bridge.page.updated">Updated</th>
-                                </tr>
-                            </thead>
-                            <tbody id="bridgePageOutcomes">
-                                <tr>
-                                    <td colspan="3" class="text-muted" data-i18n="bridge.page.loading_outcomes">Loading bridge publish outcomes…</td>
-                                </tr>
-                            </tbody>
-                        </table>
-                    </div>
-                </div>
-            </div>
+    <section class="lqos-panel lqos-panel-flush">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="bridge.page.recent_outcomes">Recent outcomes</h2>
         </div>
+        <div class="table-responsive">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th data-i18n="bridge.page.generation">Generation</th>
+                        <th data-i18n="bridge.page.state">State</th>
+                        <th data-i18n="bridge.page.updated">Updated</th>
+                    </tr>
+                </thead>
+                <tbody id="bridgePageOutcomes">
+                    <tr>
+                        <td colspan="3" class="text-body-secondary" data-i18n="bridge.page.loading_outcomes">Loading bridge publish outcomes…</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
 
-        <div class="lqos-config-section">
-            <h6 data-i18n="bridge.page.actions">Actions</h6>
-            <button id="bridgePageReload" class="btn btn-primary" type="button" data-i18n="common.action.reload">
+    <section class="lqos-panel lqos-panel-flush">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="bridge.page.recent_moves">Recent moves</h2>
+            <span class="text-body-secondary small" id="bridgePageMoveCounters" data-i18n="bridge.page.moves_since_boot">
+                Since bridge start
+            </span>
+        </div>
+        <div class="table-responsive">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th data-i18n="bridge.page.move_time">Time</th>
+                        <th data-i18n="bridge.page.move_reason">Reason</th>
+                        <th data-i18n="bridge.page.move_circuits">Circuits</th>
+                    </tr>
+                </thead>
+                <tbody id="bridgePageMoves">
+                    <tr>
+                        <td colspan="3" class="text-body-secondary" data-i18n="bridge.page.loading_moves">Loading bridge moves…</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="lqos-panel">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="bridge.page.actions">Actions</h2>
+        </div>
+        <div class="lqos-panel-body">
+            <button id="bridgePageReload" class="btn btn-sm btn-primary" type="button" data-i18n="common.action.reload">
                 <i class="fa fa-rotate me-1"></i>Reload LibreQoS
             </button>
-            <span class="text-muted small ms-2" id="bridgePageReloadResult"></span>
+            <span class="text-body-secondary small ms-2" id="bridgePageReloadResult"></span>
             <div class="lqos-config-note lqos-config-note-warning mt-2" data-i18n="bridge.page.reload_note">
                 Re-syncs the integration and applies the configuration now. There is no
                 “restart the bridge” action — the control plane holds and converges automatically.

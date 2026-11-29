@@ -1202,7 +1202,7 @@ fn detail_compatible(slot: &str, read: &Read) -> Result<(), String> {
                     IndexKind::UbntStation | IndexKind::Station | IndexKind::StationMac
                 )
         ),
-        "radio" => matches!(read, Read::Scalars { .. }),
+        "radio" => matches!(read, Read::Scalars { .. } | Read::Table { .. }),
         "arp" => {
             matches!(
                 read,

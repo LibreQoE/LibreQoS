@@ -1,12 +1,11 @@
-use crate::node_manager::auth::{LoginResult, get_username};
+use crate::node_manager::auth::LoginResult;
 use axum::Json;
 use axum::extract::{Extension, State};
 use axum::http::StatusCode;
-use axum_extra::extract::CookieJar;
 use lqos_config::Config;
-use lqos_netplan_helper::protocol::{ApplyMode, ApplyRequest, ApplyResponse, HelperStatus};
+use lqos_netplan_helper::protocol::{ApplyResponse, HelperStatus};
 use lqos_netplan_helper::transaction::{
-    HelperPaths, PendingChildren, apply_transaction, confirm_transaction, helper_status,
+    HelperPaths, PendingChildren, confirm_transaction, helper_status,
     inspect_with_paths, retry_shaping_transaction, revert_transaction, rollback_transaction,
 };
 pub use lqos_netplan_helper::{NetworkModeInspection, inspect_network_mode};
@@ -38,15 +37,6 @@ impl Default for NetworkModeApiState {
 #[derive(Clone, Debug, Deserialize)]
 pub struct NetworkModeInspectRequest {
     pub config: Config,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct NetworkModeApplyRequest {
-    pub config: Config,
-    #[serde(default)]
-    pub mode: ApplyMode,
-    #[serde(default)]
-    pub confirm_dangerous_changes: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -191,56 +181,27 @@ pub async fn inspect(
         .map_err(|_| helper_internal_error_response("Unable to inspect network mode".to_string()))
 }
 
+/// The WebUI no longer changes the dataplane ports or mode (driver ruling
+/// 2026-11-24, card #224 follow-ups #1/#2; review finding 3). A save here wrote
+/// interface NAMES to lqos.conf with no same-port check and no BDF update, so
+/// the bridge kept the old ports. Setup is the one writer: refuse, and say so.
 pub async fn apply(
-    State(state): State<NetworkModeApiState>,
-    jar: CookieJar,
     Extension(login): Extension<LoginResult>,
-    Json(body): Json<NetworkModeApplyRequest>,
 ) -> (StatusCode, Json<ApplyResponse>) {
     if login != LoginResult::Admin {
         return unauthorized();
     }
-
-    let username = get_username(&jar).await;
-    let merged = match merge_network_mode(body.config) {
-        Ok(config) => config,
-        Err(error) => {
-            return match error {
-                MergeNetworkModeError::InvalidCandidate(message) => {
-                    helper_validation_error_response(message)
-                }
-                MergeNetworkModeError::LoadLiveConfig => helper_internal_error_response(
-                    "Unable to load the live LibreQoS configuration".to_string(),
-                ),
-            };
-        }
-    };
-    let result = tokio::task::spawn_blocking({
-        let paths = state.paths.clone();
-        let pending_children = state.pending_children.clone();
-        move || {
-            let mut pending = pending_children.blocking_lock();
-            apply_transaction(
-                paths.as_ref(),
-                &mut pending,
-                ApplyRequest {
-                    config: merged,
-                    source: "ui".to_string(),
-                    operator_username: Some(username),
-                    mode: body.mode,
-                    confirm_dangerous_changes: body.confirm_dangerous_changes,
-                },
-            )
-        }
-    })
-    .await;
-    match result {
-        Ok(Ok(response)) => (StatusCode::OK, Json(response)),
-        Ok(Err(err)) => helper_validation_error_response(err.to_string()),
-        Err(err) => {
-            helper_internal_error_response(format!("Network-mode helper task failed: {err}"))
-        }
-    }
+    (
+        StatusCode::CONFLICT,
+        Json(ApplyResponse {
+            ok: false,
+            message: "The dataplane ports and mode are set by setup, not the WebUI. Run \
+                      `sudo lqos_setup tui` to change them."
+                .to_string(),
+            operation: None,
+            last_backup_id: None,
+        }),
+    )
 }
 
 pub async fn confirm(

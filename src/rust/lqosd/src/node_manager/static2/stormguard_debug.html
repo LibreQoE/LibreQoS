@@ -1,77 +1,73 @@
-<div class="row">
-    <div class="col-12 col-xxl-10">
-        <div class="d-flex align-items-center flex-wrap gap-2 mb-3">
-            <h5 class="mb-0" data-i18n="stormguard_debug.title">
-                <i class="fa fa-cloud-bolt me-2 text-primary"></i>StormGuard Debug
-            </h5>
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="stormguard_debug.title"><i class="fa fa-cloud-bolt"></i> StormGuard Debug</h1>
+            <p class="lqos-page-subtitle">
+                <span data-i18n="stormguard_debug.lead">Live HTB limits and the metrics StormGuard is evaluating (throughput, loss, RTT, saturation, state). Rates stream from</span>
+                <code>StormguardStatus</code>
+                <span data-i18n="stormguard_debug.lead_inputs">and inputs stream from</span>
+                <code>StormguardDebug</code>.
+            </p>
+        </div>
+        <div class="lqos-page-actions">
             <span class="badge bg-secondary" id="sg-status" data-i18n="stormguard_debug.status.connecting">Connecting…</span>
-            <span class="text-muted small" id="sg-updated"><span data-i18n="common.state.waiting">Waiting for data</span></span>
+            <span class="text-body-secondary small" id="sg-updated"><span data-i18n="common.state.waiting">Waiting for data</span></span>
         </div>
-        <p class="text-muted mb-3">
-            <span data-i18n="stormguard_debug.lead">Live HTB limits and the metrics StormGuard is evaluating (throughput, loss, RTT, saturation, state). Rates stream from</span>
-            <code>StormguardStatus</code>
-            <span data-i18n="stormguard_debug.lead_inputs">and inputs stream from</span>
-            <code>StormguardDebug</code>.
-        </p>
+    </header>
 
-        <div class="card shadow-sm mb-3">
-            <div class="card-body">
-                <div class="d-flex justify-content-between align-items-center mb-2">
-                    <h6 class="mb-0 text-secondary" data-i18n="stormguard_debug.current_limits"><i class="fa fa-tachometer-alt me-2 text-primary"></i>Current limits</h6>
-                    <small class="text-muted">StormguardStatus</small>
-                </div>
-                <div class="table-responsive lqos-table-wrap">
-                    <table class="lqos-table lqos-table-compact align-middle mb-0">
-                        <thead>
-                            <tr>
-                                <th scope="col" data-i18n="topology.node_kind.site"><i class="fa fa-sitemap me-1"></i>Site</th>
-                                <th scope="col" data-i18n="topology_manager.rate.download"><i class="fa fa-arrow-down me-1 text-primary"></i>Download (Mbps)</th>
-                                <th scope="col" data-i18n="topology_manager.rate.upload"><i class="fa fa-arrow-up me-1 text-success"></i>Upload (Mbps)</th>
-                            </tr>
-                        </thead>
-                        <tbody id="sg-table">
-                            <tr>
-                                <td colspan="3" class="text-muted" data-i18n="stormguard_debug.waiting_status">Waiting for StormGuardStatus feed…</td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+    <section class="lqos-panel lqos-panel-flush">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="stormguard_debug.current_limits"><i class="fa fa-tachometer-alt"></i> Current limits</h2>
+            <small class="text-body-secondary">StormguardStatus</small>
         </div>
+        <div class="table-responsive">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th scope="col" data-i18n="topology.node_kind.site"><i class="fa fa-sitemap me-1"></i>Site</th>
+                        <th scope="col" data-i18n="topology_manager.rate.download"><i class="fa fa-arrow-down me-1 text-primary"></i>Download (Mbps)</th>
+                        <th scope="col" data-i18n="topology_manager.rate.upload"><i class="fa fa-arrow-up me-1 text-success"></i>Upload (Mbps)</th>
+                    </tr>
+                </thead>
+                <tbody id="sg-table">
+                    <tr>
+                        <td colspan="3" class="text-body-secondary" data-i18n="stormguard_debug.waiting_status">Waiting for StormGuardStatus feed…</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
 
-        <div class="card shadow-sm">
-            <div class="card-body">
-                <div class="d-flex justify-content-between align-items-center mb-2">
-                    <h6 class="mb-0 text-secondary" data-i18n="stormguard_debug.evaluation"><i class="fa fa-microscope me-2 text-warning"></i>Evaluation data</h6>
-                    <small class="text-muted">StormguardDebug</small>
-                </div>
-                <div class="table-responsive lqos-table-wrap">
-                    <table class="lqos-table lqos-table-compact align-middle mb-0">
-                        <thead>
-                            <tr>
-                                <th scope="col" data-i18n="topology.node_kind.site">Site</th>
-                                <th scope="col" data-i18n="stormguard_debug.column.dir">Dir</th>
-                                <th scope="col" data-i18n="scheduler.panel.state">State</th>
-                                <th scope="col" data-i18n="config.lts.api_keys.table.action">Action</th>
-                                <th scope="col" data-i18n="stormguard_debug.column.queue_range">Queue (min/max)</th>
-                                <th scope="col" data-i18n="stormguard_debug.column.saturation_range">Sat (cur/max)</th>
-                                <th scope="col" data-i18n="common.table.throughput">Throughput</th>
-                                <th scope="col" data-i18n="asn_analysis.col.retrans">Retrans</th>
-                                <th scope="col">RTT</th>
-                                <th scope="col" data-i18n="tree.stormguard.cooldown">Cooldown</th>
-                                <th scope="col" data-i18n="dashlet.stormguard.table.can_change">Can +/-</th>
-                            </tr>
-                        </thead>
-                        <tbody id="sg-debug">
-                            <tr>
-                                <td colspan="11" class="text-muted" data-i18n="stormguard_debug.waiting_debug">Waiting for StormGuardDebug feed…</td>
-                            </tr>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+    <section class="lqos-panel lqos-panel-flush">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="stormguard_debug.evaluation"><i class="fa fa-microscope"></i> Evaluation data</h2>
+            <small class="text-body-secondary">StormguardDebug</small>
         </div>
-    </div>
+        <div class="table-responsive">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th scope="col" data-i18n="topology.node_kind.site">Site</th>
+                        <th scope="col" data-i18n="stormguard_debug.column.dir">Dir</th>
+                        <th scope="col" data-i18n="scheduler.panel.state">State</th>
+                        <th scope="col" data-i18n="config.lts.api_keys.table.action">Action</th>
+                        <th scope="col" data-i18n="stormguard_debug.column.queue_range">Queue (min/max)</th>
+                        <th scope="col" data-i18n="stormguard_debug.column.saturation_range">Sat (cur/max)</th>
+                        <th scope="col" data-i18n="common.table.throughput">Throughput</th>
+                        <th scope="col" data-i18n="asn_analysis.col.retrans">Retrans</th>
+                        <th scope="col">RTT</th>
+                        <th scope="col" data-i18n="tree.stormguard.cooldown">Cooldown</th>
+                        <th scope="col" data-i18n="dashlet.stormguard.table.can_change">Can +/-</th>
+                    </tr>
+                </thead>
+                <tbody id="sg-debug">
+                    <tr>
+                        <td colspan="11" class="text-body-secondary" data-i18n="stormguard_debug.waiting_debug">Waiting for StormGuardDebug feed…</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
 </div>
 
 <script src="stormguard_debug.js%CACHEBUSTERS%"></script>

@@ -1046,19 +1046,24 @@ function getDeviceCounts() {
 }
 
 function initLogout() {
-    $("#btnLogout").on('click', () => {
-        //console.log("Logout");
+    $("#btnLogout").on('click', async () => {
         clearOperationalNetworkModeStorage();
+        try {
+            await fetch("/doLogout", { method: "POST", credentials: "same-origin" });
+        } catch (_) {
+            // Fall through to local cleanup and redirect
+        }
         const cookies = document.cookie.split(";");
 
         for (let i = 0; i < cookies.length; i++) {
             const cookie = cookies[i];
             const eqPos = cookie.indexOf("=");
-            const name = eqPos > -1 ? cookie.substr(0, eqPos) : cookie;
-            // translatable: false — "=;expires=Thu, 01 Jan 1970 00:00:00 GMT" is the cookie expiry, not UI text
-            document.cookie = name + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT";
+            const name = (eqPos > -1 ? cookie.substr(0, eqPos) : cookie).trim();
+            if (!name) continue;
+            // translatable: false — "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/" is the cookie expiry, not UI text
+            document.cookie = name + "=;expires=Thu, 01 Jan 1970 00:00:00 GMT;path=/";
         }
-        window.location.reload();
+        window.location.href = "login.html";
     });
 }
 
@@ -1670,41 +1675,40 @@ function initUrgentIssues() {
                     holder.querySelector('[role="status"]')?.focus();
                     return;
                 }
-                const table = document.createElement('table');
-                table.className = 'lqos-table lqos-table-compact mb-0';
-                const tbody = document.createElement('tbody');
+                const list = document.createElement('div');
+                list.className = 'lqos-alert-list';
                 items.forEach((it) => {
-                    const tr = document.createElement('tr');
-                    const td = document.createElement('td');
+                    const card = document.createElement('div');
+                    const isError = it.severity === 'Error';
+                    card.className = `lqos-alert-item ${isError ? 'is-error' : 'is-warning'}`;
                     const alertTime = Number(it.ts) * 1000;
                     const when = Number.isFinite(alertTime) ? formatDateTime(alertTime) : "—";
-                    const sev = it.severity === 'Error' ? 'danger' : 'warning';
+                    const chipClass = isError ? 'lqos-chip-danger' : 'lqos-chip-warn';
                     const clearControl = it.clearable === false
-                        ? `<span class="badge bg-secondary-subtle text-secondary border float-end ms-3">${escapeHtml(t("common.alerts.active"))}</span>`
-                        : `<button type="button" class="btn btn-link btn-sm text-secondary float-end ms-3 p-0 urgent-clear" data-id="${escapeAttr(it.id)}" title="${escapeAttr(t("common.alerts.acknowledge"))}" aria-label="${escapeAttr(t("common.alerts.acknowledge_code", {code: it.code}))}"><i class="fa fa-times" aria-hidden="true"></i></button>`;
+                        ? `<span class="lqos-chip lqos-chip-neutral">${escapeHtml(t("common.alerts.active"))}</span>`
+                        : `<button type="button" class="btn btn-link btn-sm text-body-secondary p-0 urgent-clear" data-id="${escapeAttr(it.id)}" title="${escapeAttr(t("common.alerts.acknowledge"))}" aria-label="${escapeAttr(t("common.alerts.acknowledge_code", {code: it.code}))}"><i class="fa fa-times" aria-hidden="true"></i></button>`;
                     // Severity, code, source, message and context are the server's
                     // (alert messages are composed from node and circuit names, and
                     // the server only strips ANSI), so every one of them is escaped.
-                    td.innerHTML = `
-                    <div>
-                        <span class="badge bg-${sev}">${escapeHtml(it.severity)}</span>
-                        <strong class="ms-2">${escapeHtml(it.code)}</strong>
-                        <span class="text-muted ms-2">(${escapeHtml(it.source)})</span>
-                        <span class="text-muted float-end">${when}</span>
-                        ${clearControl}
+                    card.innerHTML = `
+                    <div class="lqos-alert-item-head">
+                        <div class="d-flex align-items-center gap-2 flex-wrap">
+                            <span class="lqos-chip ${chipClass}">${escapeHtml(it.severity)}</span>
+                            <strong class="small">${escapeHtml(it.code)}</strong>
+                            <span class="text-body-secondary small">${escapeHtml(it.source)}</span>
+                        </div>
+                        <div class="d-flex align-items-center gap-2 flex-shrink-0">
+                            <span class="text-body-secondary small lqos-num">${when}</span>
+                            ${clearControl}
+                        </div>
                     </div>
-                    <div class="mt-1" style="white-space: pre-wrap;">${escapeHtml(it.message)}</div>
-                    ${it.context ? `<pre class="mt-2">${escapeHtml(it.context)}</pre>` : ''}
+                    <div class="small" style="white-space: pre-wrap;">${escapeHtml(it.message)}</div>
+                    ${it.context ? `<pre class="lqos-alert-item-context">${escapeHtml(it.context)}</pre>` : ''}
                     `;
-                    tr.appendChild(td);
-                    tbody.appendChild(tr);
+                    list.appendChild(card);
                 });
-                table.appendChild(tbody);
                 holder.innerHTML = '';
-                const tableWrap = document.createElement('div');
-                tableWrap.className = 'table-responsive lqos-table-wrap';
-                tableWrap.appendChild(table);
-                holder.appendChild(tableWrap);
+                holder.appendChild(list);
                 attachPendingUrgentActionError(holder);
                 $(holder).off('click').on('click', '.urgent-clear', function (e) {
                     e.preventDefault();
@@ -1797,7 +1801,7 @@ function markActiveNav() {
             return;
         }
         const href = (link.getAttribute("href") || "").split("?")[0].split("#")[0].toLowerCase();
-        if (href && href === page) {
+        if (href && (href === page || (href === "config_general.html" && page.startsWith("config_")))) {
             link.classList.add("active");
         }
     });

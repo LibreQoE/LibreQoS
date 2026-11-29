@@ -1,9 +1,16 @@
-<div class="card shadow-sm">
-    <div class="card-body">
-        <h5 class="card-title" data-i18n="executive.page.title.sites_due_upgrade"><i class="fas fa-arrow-up-right-dots me-2"></i>Sites Due for Upgrade</h5>
-        <p class="text-muted" data-i18n="executive.page.lede.sites_due_upgrade">Sites averaging 80%+ utilization over the last 15 minutes in both directions.</p>
-        <div id="executiveSitesDueTable"><div class="text-muted small" data-i18n="executive.page.waiting_data">Waiting for data…</div></div>
-    </div>
+<div class="lqos-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="executive.page.title.sites_due_upgrade"><i class="fas fa-arrow-up-right-dots"></i> Sites Due for Upgrade</h1>
+            <p class="lqos-page-subtitle" data-i18n="executive.page.lede.sites_due_upgrade">Sites averaging 80%+ utilization over the last 15 minutes in both directions.</p>
+        </div>
+    </header>
+
+    <section class="lqos-panel">
+        <div class="lqos-panel-body">
+            <div id="executiveSitesDueTable"><div class="text-body-secondary small" data-i18n="executive.page.waiting_data">Waiting for data…</div></div>
+        </div>
+    </section>
 </div>
 
 <script src="executive_sites_due_upgrade.js%CACHEBUSTERS%"></script>

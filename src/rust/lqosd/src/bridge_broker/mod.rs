@@ -59,6 +59,17 @@ use crate::urgent;
 
 const POLL_ARTIFACT: Duration = Duration::from_secs(2);
 const RETRY_ATTACH_EVERY: u32 = 5; // polls (≈10s)
+/// A bridge restart is expected; only a bridge that has NOT come back (no
+/// successful re-attach) this long after the seam was replaced is an alert.
+const SEAM_RECOVERY_BOUND: Duration = Duration::from_secs(60);
+
+/// When the idle liveness poll saw the seam replaced, and whether the
+/// not-recovered alert has been raised for it. Cleared on a successful attach.
+#[derive(Clone, Copy, Debug)]
+struct SeamReplaced {
+    since: Instant,
+    reported: bool,
+}
 const ACK_TIMEOUT: Duration =
     Duration::from_millis(lqos_dataplane_types::BROKER_ACK_TIMEOUT_MS);
 /// `lqos-74t.101`: four broker ACK waits (4 x 30 s = 120 s) leave room
@@ -210,6 +221,8 @@ struct BrokerState {
     /// None so the attach poll above recovers. Distinct from
     /// `attach_polls` (which only advances while absent).
     liveness_polls: u32,
+    /// A replaced seam awaiting re-attach (see [`SeamReplaced`]).
+    seam_replaced: Option<SeamReplaced>,
     /// C3(b): consecutive terminal rejects (reset on an APPLIED ack). Bounds a
     /// reject/retry churn with a growing backoff instead of a per-tick storm.
     rejects_consecutive: u32,
@@ -397,6 +410,76 @@ fn ensure_desired_boot_manifest(config: &lqos_config::Config, artifact_path: &st
 /// the desired artifact as JSON. Writes nothing; needs root (the analytics
 /// socket). The same-generation divergence term needs two reads, so a single
 /// probe cannot show it. Returns the process exit code.
+/// Probe-only: the first owner-table row that `owner_tables_from_report`
+/// would reject, with the term it fails. Read-only; never used by the broker.
+struct RejectedOwnerRow {
+    index: usize,
+    name: String,
+    owner: u16,
+    slot: u64,
+    failed: &'static str,
+    in_report_leaves: bool,
+}
+
+fn upsert_names(tx: &DataplaneTransaction) -> std::collections::BTreeSet<&str> {
+    tx.leaf_ops
+        .iter()
+        .filter_map(|op| match op {
+            lqos_dataplane_types::DataplaneLeafOp::Upsert { circuit_id, .. } => {
+                Some(circuit_id.as_str())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn first_rejected_owner_row(
+    tx: &DataplaneTransaction,
+    order: Option<&[String]>,
+    owners: Option<&[u16]>,
+    slot_numbers: Option<&[u64]>,
+) -> Option<RejectedOwnerRow> {
+    let (order, owners, slot_numbers) = (order?, owners?, slot_numbers?);
+    let leaves = upsert_names(tx);
+    let mut seen = std::collections::BTreeSet::new();
+    let mut previous: Option<u64> = None;
+    for (index, ((name, owner), slot)) in order
+        .iter()
+        .zip(owners.iter())
+        .zip(slot_numbers.iter())
+        .enumerate()
+    {
+        let in_report_leaves = leaves.contains(name.as_str());
+        let failed = if name.is_empty() {
+            Some("empty name")
+        } else if !seen.insert(name.as_str()) {
+            Some("duplicate name")
+        } else if !in_report_leaves {
+            Some("name not an applied leaf")
+        } else if *owner == u16::MAX {
+            Some("owner unplaced (u16::MAX)")
+        } else if *slot == 0 || *slot == u64::MAX {
+            Some("slot 0 or u64::MAX")
+        } else if previous.is_some_and(|p| *slot <= p) {
+            Some("slot not increasing")
+        } else {
+            None
+        };
+        if let Some(failed) = failed {
+            return Some(RejectedOwnerRow {
+                index,
+                name: name.clone(),
+                owner: *owner,
+                slot: *slot,
+                failed,
+                in_report_leaves,
+            });
+        }
+        previous = Some(*slot);
+    }
+    None
+}
+
 pub fn print_applied_report(socket_override: Option<PathBuf>, artifact_override: Option<PathBuf>) -> i32 {
     // With BOTH paths given the probe never loads the config: `load_config`
     // can write migration stamps, and the probe must be read-only by
@@ -470,6 +553,12 @@ pub fn print_applied_report(socket_override: Option<PathBuf>, artifact_override:
         .windows(2)
         .position(|pair| pair[0] >= pair[1])
         .map(|index| (index + 1, numbers[index], numbers[index + 1]));
+    let first_rejected_row = first_rejected_owner_row(
+        &tx,
+        slot_order.as_deref(),
+        owners.as_deref(),
+        slot_numbers.as_deref(),
+    );
     let report_generation = tx.generation.clone();
     let report_leaves = tx.leaf_ops.len();
     let order_len = slot_order.as_ref().map(Vec::len);
@@ -482,11 +571,11 @@ pub fn print_applied_report(socket_override: Option<PathBuf>, artifact_override:
         owners,
         slot_numbers,
     };
-    let mut scratch = applied::AppliedState::default();
-    scratch.adopt(reported, tx);
     let desired = std::fs::read_to_string(&artifact_path)
         .ok()
         .and_then(|raw| serde_json::from_str::<DataplaneTransaction>(&raw).ok());
+    let mut scratch = applied::AppliedState::default();
+    scratch.adopt(reported, tx, desired.as_ref());
     let desired_json = desired.as_ref().map(|desired| {
         serde_json::json!({
             "generation": desired.generation,
@@ -524,6 +613,18 @@ pub fn print_applied_report(socket_override: Option<PathBuf>, artifact_override:
             "owner_map": scratch.owners().len(),
             "owner_table": scratch.slot_owners().len(),
         },
+        "first_rejected_row": first_rejected_row.map(|row| {
+            let in_desired = desired.as_ref().map(|d| upsert_names(d).contains(row.name.as_str()));
+            serde_json::json!({
+                "index": row.index,
+                "name": row.name,
+                "owner": row.owner,
+                "slot": row.slot,
+                "failed": row.failed,
+                "name_in_report_leaves": row.in_report_leaves,
+                "name_in_desired_leaves": in_desired,
+            })
+        }),
         "desired": desired_json,
         "desired_key_equals_report_desired_key": keys_equal,
         "identity": verdict,
@@ -1027,12 +1128,89 @@ fn moves_json() -> serde_json::Value {
     // v1 has no source: `move_journal` is a pre-move crash oracle cleared on
     // commit, and the bridge's move history is log-only. Honest-empty, never
     // synthesized from logs. The owner-map diff ring is a later optimization.
+    //
+    // Four-fix item 4 deliberately does NOT fill this section: it is a
+    // per-circuit ownership-move ring, while the bridge reports an aggregate
+    // last batch. The transport lives in `autobalance_moves_json` below.
     serde_json::json!({
         "available": false,
         "reason": "no_history_source_v1",
         "source": null,
         "since_unix": null,
         "items": null,
+    })
+}
+
+/// Four-fix item 4: the bridge's move-outcome status file, written atomically
+/// by `publish_driver` (`MOVE_STATUS_PATH` on the bridge side). This is the
+/// bridge→lqosd transport for the Bridge page's "Recent moves" section; the
+/// bridge is the mover, and the broker outcome ring is a different source.
+const MOVE_STATUS_PATH: &str = "/run/libreqos/autobalance_moves.json";
+
+pub fn autobalance_moves_json() -> serde_json::Value {
+    match std::fs::read_to_string(MOVE_STATUS_PATH) {
+        Ok(raw) => parse_move_status(&raw),
+        Err(error) => move_status_unavailable(&format!("bridge_move_status_unreadable: {error}")),
+    }
+}
+
+fn move_status_unavailable(reason: &str) -> serde_json::Value {
+    serde_json::json!({
+        "available": false,
+        "reason": reason,
+        "source": null,
+        "since_unix": null,
+        "enabled": null,
+        "last": null,
+        "counters": null,
+    })
+}
+
+/// Parse + validate the bridge's status document. Only the named fields cross
+/// the boundary (never raw file content), and an unknown schema is unavailable
+/// rather than guessed.
+fn parse_move_status(raw: &str) -> serde_json::Value {
+    let doc: serde_json::Value = match serde_json::from_str(raw) {
+        Ok(doc) => doc,
+        Err(_) => return move_status_unavailable("bridge_move_status_unparseable"),
+    };
+    if doc.get("schema").and_then(|schema| schema.as_u64()) != Some(1) {
+        return move_status_unavailable("bridge_move_status_unsupported_schema");
+    }
+    let last = doc.get("last").and_then(|last| last.as_object()).map(|last| {
+        serde_json::json!({
+            "at_unix": last.get("at_unix").and_then(|v| v.as_u64()),
+            "reason": last.get("reason").and_then(|v| v.as_str()),
+            "circuits": last
+                .get("circuits")
+                .and_then(|v| v.as_array())
+                .map(|circuits| circuits.len())
+                .unwrap_or(0),
+        })
+    });
+    let counters = |field: &str| {
+        doc.get(field)
+            .and_then(|v| v.as_object())
+            .cloned()
+            .map(serde_json::Value::Object)
+            .unwrap_or_else(|| serde_json::json!({}))
+    };
+    serde_json::json!({
+        "available": true,
+        "reason": null,
+        "source": doc
+            .get("source")
+            .and_then(|v| v.as_str())
+            .unwrap_or("bridge_move_counters"),
+        "since_unix": doc.get("since_unix").and_then(|v| v.as_u64()),
+        "enabled": doc.get("enabled").and_then(|v| v.as_bool()).unwrap_or(false),
+        "last": last,
+        "counters": {
+            "attempted": doc.get("attempted").and_then(|v| v.as_u64()).unwrap_or(0),
+            "completed": doc.get("completed").and_then(|v| v.as_u64()).unwrap_or(0),
+            "aborted": counters("aborted"),
+            "gated": counters("gated"),
+        },
     })
 }
 
@@ -1197,11 +1375,11 @@ pub fn cpu_workers_json() -> String {
 /// `lqos-8h8`: should this emitted delta be HELD by the maintenance window?
 ///
 /// Returns `true` (HOLD — never publish) iff the delta's DERIVED pause class
-/// ([`maintenance::pause_class`]) is non-`None` AND the window is CLOSED AND the
-/// `force_apply_hours` bound has not fired. A PAUSE-FREE delta CLEARS any held
-/// change and returns `false` (never deferred — §14 pin 1). Side effects: the
-/// held `deferred_maintenance` is refreshed (coalesced) + a one-shot WARN per
-/// new hold / a force WARN.
+/// ([`maintenance::pause_class`]) is non-`None`, the window is CLOSED, the
+/// predicted pause exceeds `max_pause_ms`, and the `force_apply_hours` bound has
+/// not fired. A PAUSE-FREE delta CLEARS any held change and returns `false`
+/// (never deferred — §14 pin 1). Side effects: the held `deferred_maintenance`
+/// is refreshed (coalesced) + a one-shot WARN per new hold / a force WARN.
 fn maintenance_should_hold(
     state: &mut BrokerState,
     delta: &DataplaneTransaction,
@@ -1243,6 +1421,15 @@ fn maintenance_should_hold(
     }
     if state.break_glass_until_unix.is_some_and(|until| now >= until) {
         state.break_glass_until_unix = None; // expired (self-healing)
+    }
+    // `max_pause_ms`: only the full-world paths have a conservative bound today
+    // (install+drain hard caps). A smaller predicted pause is pause-free; the
+    // classes without a measured bound stay gated.
+    if let Some(predicted) = class.predicted_pause_ms()
+        && predicted <= state.maintenance.max_pause_ms
+    {
+        state.deferred_maintenance = None;
+        return false;
     }
     let force_due = state.deferred_maintenance.as_ref().is_some_and(|held| {
         now.saturating_sub(held.first_deferred_unix)
@@ -1578,6 +1765,7 @@ fn actor(
         bad_layout_reported: false,
         attach_polls: 0,
         liveness_polls: 0,
+        seam_replaced: None,
         slot_order: None,
         socket_path,
         rejects_consecutive: 0,
@@ -1924,16 +2112,56 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
         owners: owners.clone(),
         slot_numbers: slot_numbers.clone(),
     };
+    // PLACEMENT_STALE latch fix: the converged-map snapshot is judged against
+    // the desired world the broker last read (the cached artifact). None before
+    // the first artifact read: then nothing is snapshotted.
+    let desired_world = state
+        .artifact_cache
+        .as_ref()
+        .map(|(_, _, artifact)| Arc::clone(artifact));
+    let desired_tx = desired_world.as_deref().map(|artifact| &artifact.tx);
     let diverged = if late {
-        state.applied.adopt_late(reported, tx);
+        state.applied.adopt_late(reported, tx, desired_tx);
         false
     } else {
-        state.applied.adopt(reported, tx)
+        state.applied.adopt(reported, tx, desired_tx)
     };
     // `lqos-74t.118.2`: publish the workers/ownership snapshot after every
     // adoption (the workers report may change only at boot, but ownership
     // changes with each applied world). Cold path; no per-packet work.
     publish_cpu_workers_snapshot(&state.applied, workers);
+    // Four-fix item 1 (driver ruling 2026-11-27): converge the applied
+    // identities at REPORT ADOPTION, not only in the idle 2 s step. The bridge
+    // re-reports its own (often old) folded identity every minute, so a
+    // convergence that ran only in the idle step was re-armed by the next
+    // report. Adopt the DESIRED identities iff the normalized op sets are
+    // equal — never on `delta == None` (which also means "no base"). A held op
+    // is an explicit residual: the desired world is not appliable as-is.
+    if let Some(desired) = desired_tx
+        && state.held_ops.is_empty()
+        && let Some(desired_world) = desired_world.as_deref()
+    {
+        match state
+            .applied
+            .converge_to_desired(desired, &desired_world.content_key)
+        {
+            Ok(true) => info!(
+                event = "BASE_CONVERGED",
+                generation = %generation,
+                desired_key = %desired_world.content_key,
+                "report op-set equals the desired world — applied identities converged (no emit)"
+            ),
+            Ok(false) => {}
+            Err(first_differing_op) => info!(
+                event = "BASE_CONVERGE_RESIDUAL",
+                generation = %generation,
+                applied_key = state.applied.key().unwrap_or(""),
+                desired_key = %desired_world.content_key,
+                first_differing_op = %first_differing_op,
+                "report op-set differs from the desired world — NOT adopting"
+            ),
+        }
+    }
     state.slot_order = slot_order;
     // AUDIT GAP 3: the base SETTER marker — ADOPTED from the bridge's report.
     info!(
@@ -2182,8 +2410,26 @@ impl std::fmt::Display for IdentityMismatch {
 }
 
 /// The W3 identity rule, naming the first failing term. `Ok` exactly when the
-/// pre-instrument boolean rule held (same terms, same order).
+/// pre-instrument boolean rule held (same terms, same order): the core terms of
+/// [`placement_identity_core`], then the same-generation divergence term.
 fn placement_identity_check(
+    applied: &applied::AppliedState,
+    desired: &DataplaneTransaction,
+) -> Result<(), IdentityMismatch> {
+    placement_identity_core(applied, desired)?;
+    // A same (desired key, generation) map change is a divergence; a new
+    // key/generation is a new world and resets the converged map.
+    if applied.slot_map_diverged() {
+        return Err(IdentityMismatch::SlotMapDiverged);
+    }
+    Ok(())
+}
+
+/// Every W3 identity term EXCEPT the same-generation divergence: provenance,
+/// owner table, name set, parallel lists and the numeric owner table. The
+/// adopt path also uses it to decide whether a report's map may become the
+/// converged snapshot (a report that fails it was never converged).
+fn placement_identity_core(
     applied: &applied::AppliedState,
     desired: &DataplaneTransaction,
 ) -> Result<(), IdentityMismatch> {
@@ -2289,11 +2535,6 @@ fn placement_identity_check(
             live: live.len(),
         });
     }
-    // A same (desired key, generation) map change is a divergence; a new
-    // key/generation is a new world and resets the converged map.
-    if applied.slot_map_diverged() {
-        return Err(IdentityMismatch::SlotMapDiverged);
-    }
     Ok(())
 }
 
@@ -2370,11 +2611,52 @@ fn refresh_placement_stale(state: &mut BrokerState, desired_now: Option<&Datapla
     }
 }
 
+/// Raise `BRIDGE_SEAM_REPLACED` once, only when the replaced seam has not been
+/// re-attached within [`SEAM_RECOVERY_BOUND`] (the bridge did not come back).
+fn maybe_report_seam_unrecovered(state: &mut BrokerState, now: Instant) {
+    let Some(replaced) = state.seam_replaced.as_mut() else {
+        return;
+    };
+    let waited = now.saturating_duration_since(replaced.since);
+    if replaced.reported || waited < SEAM_RECOVERY_BOUND {
+        return;
+    }
+    replaced.reported = true;
+    urgent::submit(
+        UrgentSource::System,
+        UrgentSeverity::Warning,
+        "BRIDGE_SEAM_REPLACED".to_string(),
+        format!(
+            "The bridge restarted {}s ago and has not come back: lqosd cannot reach its \
+             control seam, so configuration changes are not reaching the bridge. Check \
+             `systemctl status libreqos-bridge` and `journalctl -u libreqos-bridge`.",
+            waited.as_secs()
+        ),
+        None,
+        Some("bridge-broker:seam-replaced".to_string()),
+    );
+}
+
+/// A successful attach after a replaced seam: the restart recovered. Log it and
+/// clear any not-recovered alert.
+fn note_seam_reattached(state: &mut BrokerState) {
+    if let Some(replaced) = state.seam_replaced.take() {
+        info!(
+            event = "BRIDGE_RESTART_RECOVERED",
+            after_secs = Instant::now().saturating_duration_since(replaced.since).as_secs(),
+            alerted = replaced.reported,
+            "bridge restart recovered: the control seam is re-attached"
+        );
+        let _ = urgent::clear_by_identity("BRIDGE_SEAM_REPLACED", "bridge-broker:seam-replaced");
+    }
+}
+
 fn step(artifact: &PathBuf, state: &mut BrokerState) {
     // `lqos-8h8` (c): consume any operator override (apply-now / break-glass).
     refresh_maintenance_control(state);
     // 1. Seam liveness/attach (10s cadence while absent).
     if state.segment.is_none() {
+        maybe_report_seam_unrecovered(state, Instant::now());
         state.attach_polls += 1;
         if state.attach_polls >= RETRY_ATTACH_EVERY {
             state.attach_polls = 0;
@@ -2408,6 +2690,7 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                         "BRIDGE_PROTOCOL_MISMATCH",
                         "bridge-broker:protocol-mismatch",
                     );
+                    note_seam_reattached(state);
                     info!(
                         "Bridge broker attached (boot_id {:02x?}); baseline reset — \
                          full desired state will be (re)emitted",
@@ -2484,18 +2767,14 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
             if let Some(segment) = state.segment.as_ref()
                 && segment.is_replaced(SEGMENT_NAME)
             {
+                // A bridge restart is EXPECTED: log it and re-attach. Only a
+                // bridge that does not come back within SEAM_RECOVERY_BOUND is
+                // surfaced (`maybe_report_seam_unrecovered`).
                 warn!("Bridge seam replaced while idle (bridge restart) — re-attaching");
-                urgent::submit(
-                    UrgentSource::System,
-                    UrgentSeverity::Warning,
-                    "BRIDGE_SEAM_REPLACED".to_string(),
-                    "The bridge control seam was replaced while idle (bridge restart); \
-                     the control plane was dead until this detection. Re-attaching and \
-                     re-emitting the full desired state."
-                        .to_string(),
-                    None,
-                    Some("bridge-broker:seam-replaced".to_string()),
-                );
+                state.seam_replaced.get_or_insert(SeamReplaced {
+                    since: Instant::now(),
+                    reported: false,
+                });
                 state.segment = None;
             }
         }
@@ -3475,6 +3754,7 @@ mod r3_tests {
             bad_layout_reported: false,
             attach_polls: 0,
             liveness_polls: 0,
+            seam_replaced: None,
             rejects_consecutive: 0,
             backoff_until: None,
             report_reread_at: None,
@@ -3488,6 +3768,60 @@ mod r3_tests {
             break_glass_until_unix: None,
             maintenance_control_path: None,
         }
+    }
+
+    #[test]
+    fn maintenance_hold_respects_max_pause_ms() {
+        use lqos_dataplane_types::{ApplyMode, DataplaneLeafAqm, DataplaneRatePair};
+
+        let mut state = bare_state(None);
+        let now = maintenance::now_local_minutes(None);
+        let start = (now + 5) % 1440;
+        let end = (now + 10) % 1440;
+        state.maintenance.start_local = format!("{:02}:{:02}", start / 60, start % 60);
+        state.maintenance.end_local = format!("{:02}:{:02}", end / 60, end % 60);
+
+        let mut delta = DataplaneTransaction {
+            generation: String::new(),
+            inner_ops: Vec::new(),
+            leaf_ops: Vec::new(),
+            mapping_ops: Vec::new(),
+            lpm_delta: Vec::new(),
+            steering_vlans: Vec::new(),
+            schema_version: None,
+            apply_mode: ApplyMode::Incremental,
+            circuit_capacity: None,
+        };
+        for i in 0..500 {
+            delta.leaf_ops.push(DataplaneLeafOp::Upsert {
+                circuit_id: format!("c-{i}"),
+                parent_node_id: "root".to_string(),
+                download: DataplaneRatePair {
+                    commit_kbps: 1,
+                    ceil_kbps: 100,
+                },
+                upload: DataplaneRatePair {
+                    commit_kbps: 1,
+                    ceil_kbps: 100,
+                },
+                aqm: DataplaneLeafAqm::Cake {
+                    diffserv4: true,
+                    rtt_ms: None,
+                },
+                admin_up: true,
+            });
+        }
+
+        state.maintenance.max_pause_ms = 25;
+        assert!(maintenance_should_hold(&mut state, &delta, 500, "k"));
+        assert_eq!(
+            state.deferred_maintenance.as_ref().map(|held| held.class),
+            Some(maintenance::PauseClass::FullWorld)
+        );
+
+        state.deferred_maintenance = None;
+        state.maintenance.max_pause_ms = 180_000;
+        assert!(!maintenance_should_hold(&mut state, &delta, 500, "k"));
     }
 
     /// `lqos-74t.101`: a matching late-applied report after ACK_SILENCE adopts
@@ -4404,6 +4738,61 @@ mod ghost_segment_tests {
         assert!(state.segment.is_none(), "an absent seam must drop to None");
     }
 
+    fn seam_alerts() -> usize {
+        urgent::list()
+            .iter()
+            .filter(|issue| issue.code == "BRIDGE_SEAM_REPLACED")
+            .count()
+    }
+
+    /// BRIDGE_SEAM_REPLACED (2026-11-26): an expected bridge restart that comes
+    /// back within the bound raises NOTHING (it used to alert on every restart
+    /// and stay until the next applied publish, up to the 24 h TTL).
+    #[test]
+    fn seam_restart_that_recovers_within_the_bound_raises_nothing() {
+        let _urgent = urgent::test_lock();
+        let _ = urgent::clear_by_identity("BRIDGE_SEAM_REPLACED", "bridge-broker:seam-replaced");
+        let mut state = test_state(None);
+        let since = Instant::now();
+        state.seam_replaced = Some(SeamReplaced { since, reported: false });
+        maybe_report_seam_unrecovered(&mut state, since + Duration::from_secs(10));
+        assert_eq!(seam_alerts(), 0, "a restart inside the bound is not an alert");
+        note_seam_reattached(&mut state);
+        assert!(state.seam_replaced.is_none(), "the re-attach retires the episode");
+        maybe_report_seam_unrecovered(&mut state, since + SEAM_RECOVERY_BOUND * 2);
+        assert_eq!(seam_alerts(), 0, "a recovered restart never alerts later");
+    }
+
+    /// A bridge that does NOT come back alerts exactly once past the bound,
+    /// and the eventual re-attach clears it.
+    #[test]
+    fn seam_restart_not_recovered_past_the_bound_alerts_once_and_clears_on_reattach() {
+        let _urgent = urgent::test_lock();
+        let _ = urgent::clear_by_identity("BRIDGE_SEAM_REPLACED", "bridge-broker:seam-replaced");
+        let mut state = test_state(None);
+        let since = Instant::now();
+        state.seam_replaced = Some(SeamReplaced { since, reported: false });
+        maybe_report_seam_unrecovered(&mut state, since + SEAM_RECOVERY_BOUND);
+        assert_eq!(seam_alerts(), 1, "not back at the bound => one alert");
+        maybe_report_seam_unrecovered(&mut state, since + SEAM_RECOVERY_BOUND * 3);
+        assert_eq!(seam_alerts(), 1, "never re-raised for the same episode");
+        note_seam_reattached(&mut state);
+        assert_eq!(seam_alerts(), 0, "the re-attach clears the alert");
+        assert!(state.seam_replaced.is_none());
+    }
+
+    /// Cold/first tick (bootstrap rule): a broker that never saw a replaced
+    /// seam (fresh start, segment absent) never alerts from this path.
+    #[test]
+    fn seam_never_replaced_never_alerts() {
+        let _urgent = urgent::test_lock();
+        let _ = urgent::clear_by_identity("BRIDGE_SEAM_REPLACED", "bridge-broker:seam-replaced");
+        let mut state = test_state(None);
+        maybe_report_seam_unrecovered(&mut state, Instant::now() + SEAM_RECOVERY_BOUND * 10);
+        note_seam_reattached(&mut state);
+        assert_eq!(seam_alerts(), 0);
+    }
+
     /// NON-VACUOUS (#4, the coordinator rev 4845): `posture::log_posture` actually EMITS
     /// the `RESOLVED_POSTURE` event carrying the resolved fields — a
     /// commit-message claim is not a surface. A regression that drops the log
@@ -4483,6 +4872,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             map_report("g-remove", key, &["c1", "c3"], &[0, 0], &[1, 3]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(
@@ -4502,6 +4892,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             map_report("g-live-hole", key, &["c1", "c2"], &[0, 0], &[1, 2]),
             tx.clone(),
+            Some(&tx),
         );
         state.applied.set_slot_owner_for_test(2, u16::MAX);
         super::refresh_placement_stale(&mut state, Some(&tx));
@@ -4513,7 +4904,15 @@ mod ghost_segment_tests {
 
     /// W3 (pin 2): the SAME live names under the SAME desired key+generation
     /// with a different assignment or different hole positions are NOT
-    /// converged; returning to the converged layout clears.
+    /// converged; a layout that then holds steady clears.
+    ///
+    /// Changed for the PLACEMENT_STALE latch fix
+    /// (`docs/placement_stale_latch_fix_card.md` part 2): a same-generation map
+    /// change now re-snapshots, so each change is a divergence for the report
+    /// that carries it, and the NEXT identical report clears without a new
+    /// generation. The old test asserted that returning to the FIRST layout
+    /// cleared, i.e. that the first snapshot was kept forever, which is the
+    /// latch itself.
     #[test]
     fn placement_identity_rejects_same_names_different_layout() {
         let mut state = test_state(None);
@@ -4523,6 +4922,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             map_report("g-stable", key, &["c1", "c2"], &[0, 0], &[1, 2]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(state.placement_stale_since.is_none(), "baseline converges");
@@ -4530,6 +4930,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             map_report("g-stable", key, &["c1", "c2"], &[1, 1], &[1, 2]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(
@@ -4540,22 +4941,131 @@ mod ghost_segment_tests {
         state.applied.adopt(
             map_report("g-stable", key, &["c1", "c2"], &[0, 0], &[1, 3]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(
             state.placement_stale_since.is_some(),
             "same names + different hole positions is a divergence"
         );
-        // Back to the converged layout clears.
+        // Back to the first layout: still a change against the latest
+        // snapshot, so still a divergence for this report...
         state.applied.adopt(
             map_report("g-stable", key, &["c1", "c2"], &[0, 0], &[1, 2]),
             tx.clone(),
+            Some(&tx),
+        );
+        super::refresh_placement_stale(&mut state, Some(&tx));
+        assert!(
+            state.placement_stale_since.is_some(),
+            "a layout change is a divergence for the report that carries it"
+        );
+        // ...and the next identical report clears, with no generation change.
+        state.applied.adopt(
+            map_report("g-stable", key, &["c1", "c2"], &[0, 0], &[1, 2]),
+            tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(
             state.placement_stale_since.is_none(),
-            "the converged layout clears the timer"
+            "a layout that holds steady clears the timer"
         );
+    }
+
+    /// PLACEMENT_STALE latch fix (`docs/placement_stale_latch_fix_card.md`),
+    /// the jackrabbit race: publish 2 completes, and a BASE_ADOPT lands ~45 ms
+    /// later MID site-attach, with the new site's circuits not yet in the slot
+    /// table. A second BASE_ADOPT of the SAME generation 10 s later carries the
+    /// finished map. OLD: the mid-attach map became the converged snapshot, the
+    /// finished map read as a same-generation divergence, and the alert latched
+    /// until a new generation or the 24 h TTL. NEW: the mid-attach report fails
+    /// identity (desired-only names), so it is never snapshotted; the finished
+    /// report converges without a generation change.
+    #[test]
+    fn placement_stale_adopt_during_site_attach_does_not_latch() {
+        let mut state = test_state(None);
+        let key = "tx-9ea2";
+        // Publish 2: the desired world gains site B's circuits c3/c4.
+        let desired = fence_tx(&["c1", "c2", "c3", "c4"]);
+        state.last_desired_world_key = Some(key.to_string());
+        // BASE_ADOPT #1 (03:38:47.015), mid site-attach: the bridge has applied
+        // generation 9ea2 but its slot table only carries the first site.
+        let mid_attach = map_report("g-9ea2", key, &["c1", "c2"], &[0, 1], &[1, 2]);
+        state.applied.adopt(mid_attach, desired.clone(), Some(&desired));
+        assert!(
+            matches!(
+                super::placement_identity_check(&state.applied, &desired),
+                Err(super::IdentityMismatch::NameSet { desired_only: 2, .. })
+            ),
+            "the mid-attach report names the failing term: desired-only circuits"
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(state.placement_stale_since.is_some(), "mid-attach is not converged");
+        // BASE_ADOPT #2, 10 s later, SAME generation, the finished map.
+        let finished = map_report("g-9ea2", key, &["c1", "c2", "c3", "c4"], &[0, 1, 0, 1], &[1, 2, 3, 4]);
+        state.applied.adopt(finished.clone(), desired.clone(), Some(&desired));
+        assert!(
+            !state.applied.slot_map_diverged(),
+            "a map first seen after a failed-identity report is the first snapshot, not a divergence"
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_none(),
+            "the finished map converges without a generation change"
+        );
+        // The periodic re-read of the same map stays converged.
+        state.applied.adopt(finished, desired.clone(), Some(&desired));
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(state.placement_stale_since.is_none(), "a steady map stays converged");
+        assert_eq!(state.placement_stale_episodes, 0, "no PLACEMENT_STALE episode");
+    }
+
+    /// Latch fix part 2: even after a CONVERGED snapshot, a genuine
+    /// same-generation map change alerts at the bound but does not latch: the
+    /// next identical report clears it with no generation change (the 24 h
+    /// issue TTL is never the mechanism).
+    #[test]
+    fn placement_stale_same_generation_divergence_clears_on_the_next_identical_report() {
+        let mut state = test_state(None);
+        let key = "tx-steady";
+        let desired = fence_tx(&["c1", "c2"]);
+        state.last_desired_world_key = Some(key.to_string());
+        let first = map_report("g-steady", key, &["c1", "c2"], &[0, 1], &[1, 2]);
+        state.applied.adopt(first, desired.clone(), Some(&desired));
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(state.placement_stale_since.is_none(), "the first passing map converges");
+        // The bridge rebalances: same generation, owners swapped.
+        let moved = map_report("g-steady", key, &["c1", "c2"], &[1, 0], &[1, 2]);
+        state.applied.adopt(moved.clone(), desired.clone(), Some(&desired));
+        assert_eq!(
+            super::placement_identity_check(&state.applied, &desired),
+            Err(super::IdentityMismatch::SlotMapDiverged)
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        state.placement_stale_since = Some(Instant::now() - Duration::from_secs(31));
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(state.placement_stale_reported, "a real divergence still alerts at the bound");
+        // The forced re-read returns the same (moved) map: cleared.
+        state.applied.adopt(moved, desired.clone(), Some(&desired));
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(state.placement_stale_since.is_none(), "cleared without a generation change");
+        assert!(!state.placement_stale_reported);
+        assert_eq!(state.placement_stale_episodes, 1, "one episode, then clear");
+    }
+
+    /// Latch fix part 1 at the AppliedState level: with no desired world (before
+    /// the first artifact read) nothing is snapshotted, so no divergence can be
+    /// judged against an unproven map.
+    #[test]
+    fn adopt_without_a_desired_world_never_snapshots() {
+        let mut state = test_state(None);
+        let tx = fence_tx(&["c1", "c2"]);
+        state.applied.adopt(map_report("g-x", "k", &["c1", "c2"], &[0, 1], &[1, 2]), tx.clone(), None);
+        state.applied.adopt(map_report("g-x", "k", &["c1", "c2"], &[1, 0], &[1, 2]), tx.clone(), None);
+        assert!(!state.applied.slot_map_diverged(), "no snapshot, so no divergence");
+        state.applied.adopt(map_report("g-x", "k", &["c1", "c2"], &[1, 0], &[1, 2]), tx.clone(), Some(&tx));
+        assert!(!state.applied.slot_map_diverged(), "the first passing report is the snapshot");
     }
 
     /// PLACEMENT_STALE_DIAGNOSIS.md: the IDENTICAL-KEYS race. After an APPLIED
@@ -4587,7 +5097,7 @@ mod ghost_segment_tests {
         assert!(!state.placement_stale_reported, "no warning before the bound");
         assert_eq!(super::next_report_reread_delay(&state), REPORT_REREAD_RETRY, "an AckFold base re-reads on the short retry");
         // (2) The requested report confirms inside the bound: converged, no warning.
-        state.applied.adopt(report("tx-b207"), tx.clone());
+        state.applied.adopt(report("tx-b207"), tx.clone(), Some(&tx));
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(state.placement_stale_since.is_none(), "the report converges");
         assert_eq!(state.placement_stale_episodes, 0, "NO warning for the race");
@@ -4628,7 +5138,7 @@ mod ghost_segment_tests {
         let mut state = test_state(None);
         state
             .applied
-            .adopt(map_report("g-1", key, &["c1", "c2"], &[0, 1], &[1, 2]), report_tx.clone());
+            .adopt(map_report("g-1", key, &["c1", "c2"], &[0, 1], &[1, 2]), report_tx.clone(), Some(&report_tx));
         assert_eq!(super::placement_identity_check(&state.applied, &report_tx), Ok(()));
         assert!(super::placement_identity_matches(&state, &report_tx));
 
@@ -4661,7 +5171,7 @@ mod ghost_segment_tests {
         let mut out_of_order = test_state(None);
         out_of_order
             .applied
-            .adopt(map_report("g-2", key, &["c1", "c2"], &[0, 1], &[2, 1]), report_tx.clone());
+            .adopt(map_report("g-2", key, &["c1", "c2"], &[0, 1], &[2, 1]), report_tx.clone(), Some(&report_tx));
         assert!(matches!(
             super::placement_identity_check(&out_of_order.applied, &report_tx),
             Err(super::IdentityMismatch::ParallelLengths { slot_order: 2, slot_numbers: 2, owners: 0 })
@@ -4696,6 +5206,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             report("incident-applied", "tx-3c0cc72e", &["c1", "c2"], &[0, 0], &[1, 2]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(state.placement_stale_since.is_some(), "key mismatch starts the timer");
@@ -4704,6 +5215,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             report("same-key-stale-map", "tx-9023f427", &["c1"], &[0], &[1]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(
@@ -4725,6 +5237,7 @@ mod ghost_segment_tests {
         state.applied.adopt(
             report("matching", "tx-9023f427-next", &["c1", "c2"], &[0, 0], &[1, 2]),
             tx.clone(),
+            Some(&tx),
         );
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(state.placement_stale_since.is_none(), "cleared on adopt");
@@ -5017,5 +5530,84 @@ mod wire_name_table_tests {
             ack_map::PublishOutcome::Rejected("UNKNOWN_OUTCOME")
         );
         assert_eq!(super::reject_reason(&unknown), "UNKNOWN_OUTCOME");
+    }
+}
+
+#[cfg(test)]
+mod move_status_tests {
+    use super::parse_move_status;
+
+    /// Four-fix item 4: only the named fields cross the boundary, and the last
+    /// move's circuit LIST is reported as a count for the page.
+    #[test]
+    fn parses_the_bridge_status_document() {
+        let doc = serde_json::json!({
+            "schema": 1,
+            "source": "bridge_move_counters",
+            "since_unix": 1_700_000_000u64,
+            "enabled": true,
+            "last": {
+                "at_unix": 1_700_000_100u64,
+                "reason": "emergency",
+                "circuits": ["c1", "c2"],
+            },
+            "attempted": 3,
+            "completed": 2,
+            "aborted": {"publish_incomplete": 1},
+            "gated": {"no_trigger": 42, "emergency_no_circuit": 2},
+        });
+        let parsed = parse_move_status(&doc.to_string());
+        assert_eq!(parsed["available"], serde_json::json!(true));
+        assert_eq!(parsed["source"], "bridge_move_counters");
+        assert_eq!(parsed["enabled"], serde_json::json!(true));
+        assert_eq!(parsed["since_unix"], serde_json::json!(1_700_000_000u64));
+        assert_eq!(parsed["last"]["reason"], "emergency");
+        assert_eq!(parsed["last"]["circuits"], serde_json::json!(2));
+        assert_eq!(parsed["counters"]["attempted"], serde_json::json!(3));
+        assert_eq!(
+            parsed["counters"]["aborted"]["publish_incomplete"],
+            serde_json::json!(1)
+        );
+        assert_eq!(
+            parsed["counters"]["gated"]["emergency_no_circuit"],
+            serde_json::json!(2)
+        );
+    }
+
+    /// A missing file/schema is explicit `available:false` — never zeros.
+    #[test]
+    fn an_unknown_schema_or_malformed_document_is_unavailable() {
+        for raw in [
+            "{not json",
+            r#"{"schema": 2, "attempted": 9}"#,
+            r#"{"attempted": 9}"#,
+        ] {
+            let parsed = parse_move_status(raw);
+            assert_eq!(parsed["available"], serde_json::json!(false), "{raw}");
+            assert!(parsed["counters"].is_null(), "{raw}");
+        }
+    }
+
+    /// No last move is a supported "since bridge start" state (counters may
+    /// still be non-zero from gated passes).
+    #[test]
+    fn a_fresh_bridge_reports_no_last_move() {
+        let parsed = parse_move_status(
+            &serde_json::json!({
+                "schema": 1,
+                "source": "bridge_move_counters",
+                "since_unix": 1_700_000_000u64,
+                "enabled": true,
+                "last": null,
+                "attempted": 0,
+                "completed": 0,
+                "aborted": {},
+                "gated": {"no_trigger": 5},
+            })
+            .to_string(),
+        );
+        assert_eq!(parsed["available"], serde_json::json!(true));
+        assert!(parsed["last"].is_null());
+        assert_eq!(parsed["counters"]["gated"]["no_trigger"], serde_json::json!(5));
     }
 }

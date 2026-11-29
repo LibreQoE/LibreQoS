@@ -705,6 +705,16 @@ pub fn ensure_bridge_env_bdf_pair(config: &lqos_config::Config) -> Result<Option
                 // and a supported virtio class. Never bind a stale device.
                 crate::port_class::validate_bind_pair(&existing.wan, &existing.lan)
                     .map_err(|e| anyhow::anyhow!("{err}; the persisted pair is invalid: {e}"))?;
+                // Card R5: a side that still HAS a netdev was newly selected. If
+                // it is not in the bound pair, keeping the old pair would silently
+                // ignore the selection: refuse, and name the way out.
+                if let Some(bridge) = config.bridge.as_ref() {
+                    reject_partial_reselection(
+                        Path::new("/sys/class/net"),
+                        &existing,
+                        &[&bridge.to_internet, &bridge.to_network],
+                    )?;
+                }
                 return Ok(None);
             }
             anyhow::bail!(
@@ -713,6 +723,31 @@ pub fn ensure_bridge_env_bdf_pair(config: &lqos_config::Config) -> Result<Option
             )
         }
     }
+}
+
+/// Card R5: on a box whose pair is already bound, a selected interface that
+/// still resolves to a netdev must be one of the bound BDFs; otherwise the
+/// operator picked a NEW port and the bound pair has to be released first.
+fn reject_partial_reselection(
+    net_sysfs: &Path,
+    bound: &BridgeBdfPair,
+    selected: &[&str],
+) -> Result<()> {
+    for name in selected {
+        if let Some(bdf) = dpdk_device_name_at(net_sysfs, name)
+            && !bdf.eq_ignore_ascii_case(&bound.wan)
+            && !bdf.eq_ignore_ascii_case(&bound.lan)
+        {
+            anyhow::bail!(
+                "'{name}' ({bdf}) is not in the bound dataplane pair ({} / {}). Release \
+                 the bound ports first: `sudo systemctl stop libreqos-bridge && sudo \
+                 lqos_setup bind-nics --unbind`, then re-run setup",
+                bound.wan,
+                bound.lan
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The env key recording the kernel driver to restore on rollback.
@@ -726,6 +761,18 @@ pub const BIND_ORIGINALS_STATE: &str = "/var/lib/libreqos-bridge/dpdk-bind-origi
 /// Read a per-port original driver from the STATE file, if present.
 pub fn state_original_driver(which: &str) -> Option<String> {
     state_value(&format!("LQOS_DPDK_ORIG_{which}_DRIVER"))
+}
+
+/// The STATE key for one device's pre-bind driver (`0000:65:00.0` ->
+/// `LQOS_DPDK_ORIG_DRIVER_0000_65_00_0`), written by the bind script.
+pub fn orig_driver_key_for_bdf(bdf: &str) -> String {
+    format!("LQOS_DPDK_ORIG_DRIVER_{}", bdf.replace([':', '.'], "_"))
+}
+
+/// One device's pre-bind kernel driver from the STATE file (card R4). Keyed by
+/// BDF, so it never goes stale when WAN/LAN move to another NIC family.
+pub fn state_original_driver_for_bdf(bdf: &str) -> Option<String> {
+    state_value(&orig_driver_key_for_bdf(bdf))
 }
 
 /// Read a `KEY=value` from the bind-originals STATE file. FIRST-wins: the
@@ -757,16 +804,16 @@ pub const ENV_ORIG_LAN_DRIVER: &str = "LQOS_DPDK_ORIG_LAN_DRIVER";
 /// glob). A drop-in wins over the packaged `bridge.env`.
 pub const BRIDGE_ENV_DROPIN_DIR: &str = "/etc/libreqos/bridge.env.d";
 
-/// Read a `KEY=value` from one env-style file (first match wins).
+/// The LAST definition of `key` in one env-style file, including an empty
+/// value (the shared systemd-faithful parser, `lqos_config::bridge_env`).
+pub(crate) fn env_file_raw(path: &Path, key: &str) -> Option<String> {
+    lqos_config::bridge_env::env_file_raw(path, key)
+}
+
+/// Read a non-empty `KEY=value` from one env-style file (the last definition
+/// wins; an empty last definition reads as unset).
 pub(crate) fn env_file_value(path: &Path, key: &str) -> Option<String> {
-    let text = fs::read_to_string(path).ok()?;
-    let prefix = format!("{key}=");
-    text.lines()
-        .filter_map(|line| {
-            let rest = line.trim().strip_prefix(&prefix)?.trim();
-            (!rest.is_empty()).then(|| rest.to_string())
-        })
-        .last()
+    env_file_raw(path, key).filter(|v| !v.is_empty())
 }
 
 /// Read a `KEY=value` from the packaged **`/etc/libreqos/bridge.env` only**.
@@ -792,21 +839,11 @@ pub fn bridge_env_value_main_at(path: &Path, key: &str) -> Option<String> {
 /// NOTE: worker provenance must use [`bridge_env_value_main`]; this reader is
 /// for the BDF/driver/path facts that legitimately live in drop-ins.
 pub fn bridge_env_value(key: &str) -> Option<String> {
-    let mut value = env_file_value(Path::new(BRIDGE_ENV_PATH), key);
-    if let Ok(entries) = fs::read_dir(BRIDGE_ENV_DROPIN_DIR) {
-        let mut dropins: Vec<PathBuf> = entries
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "conf"))
-            .collect();
-        dropins.sort();
-        for file in dropins {
-            if let Some(found) = env_file_value(&file, key) {
-                value = Some(found);
-            }
-        }
-    }
-    value
+    lqos_config::bridge_env::effective_env_value_at(
+        Path::new(BRIDGE_ENV_PATH),
+        Path::new(BRIDGE_ENV_DROPIN_DIR),
+        key,
+    )
 }
 
 /// The setup-written WAN/LAN BDF pair from `bridge.env`, when present.
@@ -1892,5 +1929,58 @@ mod license_grant_migrate_tests {
         assert_eq!(mode & 0o777, 0o700, "the .keys directory is 0700");
         let _ = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
         let _ = Path::new("");
+    }
+}
+
+#[cfg(test)]
+mod env_and_reselection_tests {
+    //! Card setup_bound_ports_and_boot_gate R4 (the per-BDF driver key) and R5
+    //! (a partial re-selection on a bound box). The env parser's own tests live
+    //! in `lqos_config::bridge_env`.
+    use super::{BridgeBdfPair, orig_driver_key_for_bdf, reject_partial_reselection};
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("lqos-envsel-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn the_per_bdf_driver_key_matches_the_bind_script() {
+        // packaging/libexec/libreqos-bind-dpdk-ports.sh `bdf_key`: ':' and '.' -> '_'.
+        assert_eq!(
+            orig_driver_key_for_bdf("0000:65:00.0"),
+            "LQOS_DPDK_ORIG_DRIVER_0000_65_00_0"
+        );
+    }
+
+    fn fake_pci_netdev(root: &Path, iface: &str, bdf: &str) {
+        let net = root.join("class/net").join(iface);
+        std::fs::create_dir_all(&net).unwrap();
+        let pci = root.join("bus/pci/devices").join(bdf);
+        std::fs::create_dir_all(&pci).unwrap();
+        std::os::unix::fs::symlink(&pci, net.join("device")).unwrap();
+    }
+
+    #[test]
+    fn a_new_port_on_a_bound_box_is_refused_and_bound_names_pass() {
+        let root = scratch("resel");
+        // The bound Intel pair has no netdevs; the Broadcom ports still do.
+        fake_pci_netdev(&root, "enp179s0f0np0", "0000:b3:00.0");
+        let bound = BridgeBdfPair {
+            wan: "0000:65:00.0".into(),
+            lan: "0000:65:00.1".into(),
+        };
+        let net = root.join("class/net");
+        // Bound names (no netdev) keep the persisted pair.
+        assert!(reject_partial_reselection(&net, &bound, &["enp101s0f0", "enp101s0f1"]).is_ok());
+        // A newly selected live port is refused, with the way out named.
+        let err = reject_partial_reselection(&net, &bound, &["enp179s0f0np0", "enp101s0f1"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("bind-nics --unbind"), "{err}");
+        assert!(err.contains("0000:b3:00.0"), "{err}");
     }
 }

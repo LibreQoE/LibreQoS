@@ -172,6 +172,53 @@ pub fn is_dpdk_driver(driver: &str) -> bool {
     matches!(driver, "uio_pci_generic" | "vfio-pci" | "igb_uio")
 }
 
+/// The kernel DRIVER (sysfs `drivers/<name>`) of the module that claims this
+/// device by its PCI id (what `lspci -k` shows as "Kernel modules"), from the
+/// device's `modalias` through `modprobe --resolve-alias` and
+/// [`driver_for_module`]. Card #224 follow-up #1: this is the device's own
+/// driver, so it is right even on a box whose role-keyed records went stale
+/// after WAN/LAN moved to another NIC family, and it needs no pre-bind record.
+pub fn kernel_driver_for(sysfs: &PciSysfs, bdf: &str) -> Option<String> {
+    let alias = fs::read_to_string(sysfs.device_dir(bdf).join("modalias")).ok()?;
+    let out = std::process::Command::new("modprobe")
+        .args(["--resolve-alias", alias.trim()])
+        .output()
+        .ok()?;
+    let module = first_kernel_module(&String::from_utf8_lossy(&out.stdout))?;
+    if driver_for_module(sysfs, &module).is_none() {
+        // Not loaded yet (no driver dir to match against): load it, then look.
+        let _ = std::process::Command::new("modprobe").arg(&module).status();
+    }
+    driver_for_module(sysfs, &module)
+}
+
+/// The sysfs PCI driver a kernel MODULE registers. The two names can differ:
+/// `virtio_pci` registers `drivers/virtio-pci`. The bind writes
+/// `drivers/<driver>/bind`, so a module name is never returned as a driver
+/// unless a driver dir of that exact name exists. `None` = no such driver.
+pub fn driver_for_module(sysfs: &PciSysfs, module: &str) -> Option<String> {
+    let drivers = sysfs.root.join("bus/pci/drivers");
+    if drivers.join(module).is_dir() {
+        return Some(module.to_string());
+    }
+    fs::read_dir(&drivers).ok()?.flatten().find_map(|entry| {
+        let link = fs::read_link(entry.path().join("module")).ok()?;
+        (link.file_name()? == module).then(|| entry.file_name().to_string_lossy().into_owned())
+    })
+}
+
+/// The first real kernel module in `modprobe --resolve-alias` output; DPDK
+/// drivers are never an original. This is a MODULE name; map it to the sysfs
+/// driver name with [`driver_for_module`] before binding.
+pub fn first_kernel_module(resolve_alias_output: &str) -> Option<String> {
+    resolve_alias_output
+        .lines()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .find(|m| !is_dpdk_driver(m) && *m != "vfio_pci")
+        .map(str::to_string)
+}
+
 /// The TRUE pre-bind kernel driver of a port, or `None` when the port is not on
 /// a kernel driver (absent) OR is ALREADY on a DPDK driver.
 ///
@@ -369,5 +416,45 @@ mod tests {
             "0000:01:00.0\n"
         );
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod kernel_module_tests {
+    use super::{PciSysfs, driver_for_module, first_kernel_module};
+    use std::fs;
+
+    /// `virtio_pci` registers `drivers/virtio-pci`: the lookup returns the
+    /// driver dir name, never the module name (review finding 1).
+    #[test]
+    fn a_module_maps_to_the_driver_it_registers() {
+        let root = std::env::temp_dir().join(format!("lqos-drvmod-{}", std::process::id()));
+        let drivers = root.join("bus/pci/drivers");
+        fs::create_dir_all(drivers.join("virtio-pci")).unwrap();
+        fs::create_dir_all(drivers.join("ixgbe")).unwrap();
+        fs::create_dir_all(root.join("module/virtio_pci")).unwrap();
+        std::os::unix::fs::symlink(
+            root.join("module/virtio_pci"),
+            drivers.join("virtio-pci/module"),
+        )
+        .unwrap();
+        let sysfs = PciSysfs { root: root.clone() };
+        assert_eq!(driver_for_module(&sysfs, "virtio_pci").as_deref(), Some("virtio-pci"));
+        assert_eq!(driver_for_module(&sysfs, "ixgbe").as_deref(), Some("ixgbe"));
+        assert_eq!(driver_for_module(&sysfs, "bnxt_en"), None);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// `modprobe --resolve-alias` output for an 82599 (`ixgbe`); a DPDK name is
+    /// never chosen as the original, and empty output yields no driver.
+    #[test]
+    fn the_first_real_kernel_module_is_the_original() {
+        assert_eq!(first_kernel_module("ixgbe\n").as_deref(), Some("ixgbe"));
+        assert_eq!(
+            first_kernel_module("vfio_pci\nuio_pci_generic\nbnxt_en\n").as_deref(),
+            Some("bnxt_en")
+        );
+        assert_eq!(first_kernel_module(""), None);
+        assert_eq!(first_kernel_module("vfio-pci\n"), None);
     }
 }

@@ -5,6 +5,8 @@ import {
     loadNetworkJson,
     loadShapedDevicesPage,
     renderConfigMenu,
+    fillTopologyLockBanner,
+    topologyEditorsLockLinks,
     topologyEditorsLockMessage,
     topologyEditorsLocked,
     updateShapedDevice,
@@ -44,7 +46,8 @@ function applyEditorLockState() {
 
     const banner = $("#devicesEditorLock");
     if (topology_editor_locked && topology_editor_lock_message) {
-        banner.removeClass("d-none").text(topology_editor_lock_message);
+        banner.removeClass("d-none");
+        fillTopologyLockBanner(banner[0], topology_editor_lock_message, topologyEditorsLockLinks(window.config || {}));
     } else {
         banner.addClass("d-none").text("");
     }
@@ -342,7 +345,7 @@ function renderTable() {
     }
 
     let html =
-        "<table id='shapedDeviceTable' class='table table-striped table-hover table-sm align-middle small mb-0'>";
+        "<table id='shapedDeviceTable' class='lqos-table lqos-table-dense lqos-table-auto align-middle mb-0'>";
     html += "<thead class='table-dark sticky-top' style='top: 0; z-index: 2;'>";
     html += "<tr>";
     html += "<th class='text-nowrap'>" + escapeHtml(t("common.table.actions")) + "</th>";

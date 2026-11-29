@@ -311,7 +311,7 @@ impl UnixSocketServer {
     }
 
     fn make_socket_public() -> Result<(), UnixSocketServerError> {
-        let _ = lqos_utils::run_success!("/bin/chmod", "-R", "a+rwx", BUS_SOCKET_DIRECTORY);
+        widen_public(std::path::Path::new(BUS_SOCKET_DIRECTORY), true);
         Ok(())
     }
 
@@ -754,5 +754,80 @@ mod tests {
             response.responses,
             vec![BusResponse::Fail("Bus request handler failed".to_string())]
         );
+    }
+}
+
+/// `chmod -R a+rwx` over the bus directory (non-root clients need the socket
+/// and the lock files there), EXCEPT a private subdirectory: one with no
+/// group/other bits, such as lqosd's root-only `first_run` (dir 0700, setup
+/// code 0600), is left alone with everything under it. The old recursive
+/// chmod made that code world-readable, and the setup-code check (which
+/// requires 0700/0600) then refused every code. Symlinks are never followed.
+pub(crate) fn widen_public(path: &std::path::Path, is_root: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mode = meta.permissions().mode() & 0o7777;
+    if meta.is_dir() && !is_root && mode & 0o077 == 0 {
+        return;
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o777));
+    if !meta.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        widen_public(&entry.path(), false);
+    }
+}
+
+#[cfg(test)]
+mod widen_public_tests {
+    use super::widen_public;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(path: &std::path::Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// The bus dir and its public files become a+rwx; a private subdirectory
+    /// (the first-run setup code) keeps 0700/0600.
+    #[test]
+    fn a_private_subdirectory_is_never_widened() {
+        let root = std::env::temp_dir().join(format!("lqos-bus-widen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let private = root.join("first_run");
+        fs::create_dir_all(&private).unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(private.join("setup-code"), "x").unwrap();
+        fs::set_permissions(private.join("setup-code"), fs::Permissions::from_mode(0o600))
+            .unwrap();
+        fs::write(root.join("lqosd.lock"), "1").unwrap();
+        fs::set_permissions(root.join("lqosd.lock"), fs::Permissions::from_mode(0o644)).unwrap();
+        let shared = root.join("shared");
+        fs::create_dir_all(&shared).unwrap();
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(shared.join("f"), "1").unwrap();
+        fs::set_permissions(shared.join("f"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        // The bus server's own chmod leaves the dir at 1411 (owner r only);
+        // set it last so the fixture files above could still be created.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o1411)).unwrap();
+        widen_public(&root, true);
+
+        assert_eq!(mode(&root), 0o1777, "the bus dir keeps sticky and gains a+rwx");
+        assert_eq!(mode(&root.join("lqosd.lock")), 0o777);
+        assert_eq!(mode(&shared), 0o777, "a non-private subdirectory is widened");
+        assert_eq!(mode(&shared.join("f")), 0o777);
+        assert_eq!(mode(&private), 0o700, "the private dir is untouched");
+        assert_eq!(mode(&private.join("setup-code")), 0o600, "the code stays root-only");
+        let _ = fs::remove_dir_all(&root);
     }
 }

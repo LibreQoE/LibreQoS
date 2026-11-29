@@ -1,5 +1,6 @@
 import {saveConfig, loadConfig, loadQooProfiles, renderConfigMenu} from "./config/config_helper";
 import {t, tHtml} from "./i18n/index.js";
+import {listedLocales} from "./i18n/switcher.mjs";
 
 let qooProfiles = null;
 
@@ -168,7 +169,53 @@ function renderQooProfilesTable() {
     }).join("");
 }
 
+function updateEcoCapVisibility() {
+    const eco = document.getElementById("powerProfile").value === "eco";
+    document.getElementById("powerEcoCapGroup").classList.toggle("d-none", !eco);
+}
+
+function populateHost(config) {
+    const power = config.power || {};
+    document.getElementById("powerProfile").value = power.profile || "balanced";
+    document.getElementById("powerEcoCap").value = power.eco_max_freq_pct ?? 65;
+    updateEcoCapVisibility();
+    document.getElementById("powerProfile").addEventListener("change", updateEcoCapVisibility);
+
+    const select = document.getElementById("uiLanguage");
+    select.textContent = "";
+    const browser = document.createElement("option");
+    browser.value = "";
+    browser.textContent = t("config.general.language.browser_default");
+    select.appendChild(browser);
+    const current = config.ui_language || "";
+    const listed = listedLocales();
+    for (const entry of listed) {
+        const option = document.createElement("option");
+        option.value = entry.tag;
+        option.textContent = entry.name;
+        select.appendChild(option);
+    }
+    if (current && !listed.some((entry) => entry.tag === current)) {
+        const option = document.createElement("option");
+        option.value = current;
+        option.textContent = current;
+        select.appendChild(option);
+    }
+    select.value = current;
+}
+
+function validateHost() {
+    if (document.getElementById("powerProfile").value !== "eco") return true;
+    const cap = Number(document.getElementById("powerEcoCap").value);
+    if (!Number.isInteger(cap) || cap < 10 || cap > 100) {
+        alert(t("config.general.power.validation"));
+        return false;
+    }
+    return true;
+}
+
 function validateConfig() {
+    if (!validateHost()) return false;
     // Validate required fields
     const nodeName = document.getElementById("nodeName").value.trim();
     if (!nodeName) {
@@ -206,6 +253,12 @@ function updateConfig() {
     window.config.enable_site_heatmaps = document.getElementById("enableSiteHeatmaps").checked;
     window.config.enable_asn_heatmaps = document.getElementById("enableAsnHeatmaps").checked;
     window.config.display_cobrand = document.getElementById("displayCobrand").checked;
+    window.config.power = {
+        ...(window.config.power || {}),
+        profile: document.getElementById("powerProfile").value,
+        eco_max_freq_pct: Number(document.getElementById("powerEcoCap").value),
+    };
+    window.config.ui_language = document.getElementById("uiLanguage").value || null;
 
     const selectedProfileId = selectedQooProfileId();
     window.config.qoo_profile_id = selectedProfileId ? selectedProfileId : null;
@@ -241,6 +294,7 @@ loadConfig(() => {
     // window.config now contains the configuration.
     // Populate form fields with config values
     if (window.config) {
+        populateHost(window.config);
         // Required fields
         if (window.config.node_id) {
             document.getElementById("nodeId").value = window.config.node_id;

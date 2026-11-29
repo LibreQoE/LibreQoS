@@ -52,7 +52,11 @@ fn is_completion(flow: &FlowRow) -> bool {
 
 /// The circuit-hash for a flow's SUBSCRIBER ip (the retired producer's
 /// fallback chain ended at the shaped-devices LPM lookup). 0 = unknown.
-fn circuit_hash_for(subscriber_ip: IpAddr) -> i64 {
+///
+/// `pub(crate)`: the streaming-circuit flow list (`lts2_sys::control_channel`)
+/// attributes its rows through the SAME resolver, so the on-demand stream and
+/// the completed-flow export can never disagree about a flow's circuit.
+pub(crate) fn circuit_hash_for(subscriber_ip: IpAddr) -> i64 {
     lqos_network_devices::shaped_devices_catalog()
         .circuit_hash_for_ip(&lqos_utils::XdpIpAddress::from_ip(subscriber_ip))
         .unwrap_or(0)
@@ -62,7 +66,10 @@ fn circuit_hash_for(subscriber_ip: IpAddr) -> i64 {
 /// the median of the direction's raw samples.  `None` when the direction's ring
 /// is empty: an ABSENT leg, not a zero (`lqos-74t.2.5`); the caller then carries
 /// the connection's other leg (a DELIBERATE product divergence — see `build_flow`).
-fn median_us(samples: &[u32]) -> Option<f32> {
+///
+/// `pub(crate)`: the streaming-circuit flow list reuses this median so the
+/// on-demand stream and the completed-flow export agree on the statistic.
+pub(crate) fn median_us(samples: &[u32]) -> Option<f32> {
     if samples.is_empty() {
         return None;
     }

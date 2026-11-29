@@ -6,8 +6,11 @@
   separate.**
   - **Configured SQM.** Each circuit's queue comes from its `sqm_override`, or
     else `[queues] default_sqm` in `lqos.conf` (default `cake diffserv4`). A
-    `cake…` value gives a CAKE leaf; `none` or any other value, including
-    `fq_codel`, gives a FIFO leaf.
+    `cake…` value gives a CAKE leaf. `fq_codel` has no v3 dataplane
+    implementation: a per-circuit `sqm_override` of `fq_codel` is rewritten to
+    `cake` before compile, and a v2 `default_sqm = "fq_codel"` is migrated to
+    `cake` (with a backup). `none` or any other non-CAKE value gives a FIFO
+    leaf.
   - **Static CAKE (CakeCore).** When every circuit resolves to CAKE, every leaf
     runs CAKE all the time. This is the default.
   - **Mixed or empty trees.** If circuits resolve to different kinds, the
@@ -18,20 +21,24 @@
     to opt in). It applies only to an all-CAKE tree booted from a transaction:
     idle circuits then hold a FIFO leaf and switch to CAKE when they carry
     traffic. Otherwise the bridge keeps static CAKE and logs a warning.
-- **AF_XDP is not supported.** The v3 dataplane is DPDK, on supported PCI NICs or
-  virtio (`net_virtio`).
+- **LibreQoS v3 is DPDK-only (AF_XDP is not supported).** The v3 dataplane
+  requires DPDK on a supported PCI NIC or modern virtio (`net_virtio`). If a
+  NIC has no DPDK PMD, `lqos_setup` may warn about an unfinished compatibility
+  fallback (`AF_XDP` / `af_packet`); that path is unsupported and must not be
+  used for production.
 - **Worker count.** For links above 1070 Mbps, setup picks
   `workers = min(cores − 2, NIC queues, max(shaped ceiling, ceil(link / 250)))`,
   where `link` is the larger of the download and upload rates in Mbps. Core or
   queue limits can hold it below the target; setup warns when they do. Override
   it with `[queues] workers` in `lqos.conf` before first activation.
 - **Changing the worker count after activation.** On a running host,
-  `lqos_setup ports-plan --queues N` may fail with
-  `NIC queue count undetectable`. Do not hand-edit
+  `lqos_setup ports-plan --wan <WAN_BDF> --lan <LAN_BDF> --queues N` may fail
+  with `NIC queue count undetectable`. Do not hand-edit
   `/etc/libreqos/bridge.env.d/50-ports.conf`; contact support if you need a
   different count.
-- **`bridge.env` is transitional.** Settings are moving into `lqos.conf`; the
-  files under `bridge.env.d/` are generated.
+- **`bridge.env` is transitional.** Settings are moving into `lqos.conf` and
+  `bridge.conf`; `50-*.conf` files under `bridge.env.d/` are generated (custom
+  operator drop-ins belong in `60-*.conf`).
 - **Throughput depends on the number of active circuits.** Quote throughput
   together with the circuit count and hardware.
 - **Rolling back to v2 needs the v2 repository.** Keep `repo.libreqos.com` and

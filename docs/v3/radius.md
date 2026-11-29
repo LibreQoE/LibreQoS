@@ -120,7 +120,7 @@ LibreQoS normalizes `Calling-Station-Id` MAC formats. With username matching
 enabled, it compares RADIUS `User-Name` to the same field verbatim. Do not add a
 separate username column to new files.
 
-```csv
+```text
 Circuit ID,Circuit Name,Device ID,Device Name,Parent Node,Parent Node ID,Anchor Node ID,MAC,IPv4,IPv6,Download Min Mbps,Upload Min Mbps,Download Max Mbps,Upload Max Mbps,Comment
 pppoe-42,Customer 42,pppoe-42,Customer 42,BNG Access,bng-access,core,customer42@example.net,,,10,5,60,20,PPPoE username identity
 ```
@@ -142,7 +142,7 @@ a RADIUS proxy. The proxy forwards Access-Request traffic to AAA and forwards
 Accounting packets to LibreQoS. Configure LibreQoS to trust the proxy's stable
 source address, not the BNG address.
 
-```routeros
+```text
 /ip pool add name=pppoe-subscribers ranges=100.64.0.2-100.64.255.254
 /ppp profile add name=pppoe-radius local-address=100.64.0.1 remote-address=pppoe-subscribers use-encryption=no
 /interface pppoe-server server add interface=ether3 service-name=internet default-profile=pppoe-radius authentication=pap one-session-per-host=yes disabled=no

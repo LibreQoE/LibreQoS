@@ -2,25 +2,26 @@
 
 **Versión: LibreQoS v3.** Qué necesita un host v3 y cómo prepararlo.
 `libreqos-v3-preflight` comprueba la mayor parte de esto; consulte
-[Instalar LibreQoS v3 (en inglés)](https://libreqos.readthedocs.io/en/latest/docs/v3/install.html).
+[Instalar LibreQoS v3](install-es.md).
 
 LibreQoS v3 funciona en un servidor físico dedicado o en una VM.
 
 ## Sistema operativo
 
-- Ubuntu Server 24.04 LTS o posterior (preflight bloquea versiones anteriores).
-  Consulte [Instalar Ubuntu Server](ubuntu-server-es.md).
+- Ubuntu Server 26.04 LTS (recomendado). 24.04 LTS sigue estando soportado;
+  preflight bloquea versiones anteriores. Consulte
+  [Instalar Ubuntu Server](ubuntu-server-es.md).
 - Acceso root o sudo.
 - Unos 50 GB de disco.
 
 ## CPU
 
-El bridge DPDK ejecuta un worker por núcleo de CPU, y cada worker sondea sus
-colas de la NIC sin pausa. La configuración reserva dos núcleos físicos para el
-sistema operativo, `lqosd` y los hilos de control del bridge, y usa el resto
-para workers:
+El bridge DPDK ejecuta un worker por núcleo físico disponible tras reservar
+dos núcleos para el sistema operativo, `lqosd` y los hilos de control del
+bridge, y cada worker sondea sus colas de la NIC sin pausa:
 
 `workers = min(núcleos físicos − 2, colas de la NIC, objetivo según la velocidad del enlace)`
+(por encima de 1.070 Mbps el objetivo usa `ceil(enlace / 250)`).
 
 - **Más núcleos físicos significan más workers** y más capacidad. La
   configuración cuenta solo núcleos físicos; los hilos de Hyper-Threading (SMT)
@@ -40,10 +41,14 @@ indique siempre ambos juntos.
 
 ## Memoria
 
-- El bridge necesita **3072 hugepages de 2 MiB (6 GiB)**. El instalador las
-  reserva; si no puede, agregue `default_hugepagesz=2M hugepages=3072` a la línea
-  de comandos del kernel y reinicie. Preflight bloquea cuando las páginas no
-  están reservadas ni hay memoria libre para reservarlas.
+- El bridge necesita al menos **3072 hugepages de 2 MiB (6 GiB)**. Al arranque,
+  `libreqos-hugepages-numa` reserva hugepages en el nodo NUMA de la NIC de
+  dataplane (escalando según el número de circuitos:
+  `min(75% RAM, max(6 GiB, circuitos × 256 KiB))`) y pone a cero los demás
+  nodos. Si la reserva inicial falla, agregue
+  `default_hugepagesz=2M hugepages=3072` a la línea de comandos del kernel y
+  reinicie. Preflight bloquea cuando las páginas no están reservadas ni hay
+  memoria libre para reservarlas.
 - Sume la memoria del sistema operativo, `lqosd` y la WebUI a las hugepages.
 
 ## Interfaces de red
@@ -56,15 +61,15 @@ indique siempre ambos juntos.
 - **No se admiten interfaces bond en el dataplane.**
 - **AF_XDP no está soportado.** v3 usa DPDK en las NIC siguientes.
 
-Familias de NIC de dataplane soportadas (los drivers que acepta preflight):
+Niveles de NIC de dataplane soportados (`lqos_setup` / `port_class.rs`):
 
-| Driver | Familia de NIC | Ejemplos |
+| Nivel | Drivers | Familias de NIC / Ejemplos |
 |---|---|---|
-| `mlx5_core` | NVIDIA/Mellanox ConnectX-4 Lx y posteriores | ConnectX-4 Lx, ConnectX-5, ConnectX-6, ConnectX-7 |
-| `i40e` | Intel serie 700 | X710, XL710, XXV710 |
-| `ice` | Intel serie 800 | E810 |
-| `ixgbe` | Intel 10G | X520, X540, X550 |
-| `igb` | Intel 1G | I350 |
+| **Nivel 1 (soporte oficial)** | `mlx5_core`, `i40e`, `ixgbe`, `virtio_net` | NVIDIA/Mellanox ConnectX-4 Lx / 5 / 6 / 7; Intel serie 700 (X710, XL710, XXV710); Intel 10G (X520, X540, X550); virtio moderno (`1af4:1041`) |
+| **Nivel 2 (PMD DPDK comunitario)** | `ice`, `igb`, `e1000e`, `vmxnet3`, `mlx4_core`, `ena`, `bnxt_en`, `qede`, `sfc` | Intel serie 800 (E810), Intel 1G (I350) y otros PMD PCI de DPDK — detectados con aviso comunitario |
+
+LibreQoS v3 es **exclusivamente DPDK**; las NIC sin PMD DPDK no están
+soportadas para producción.
 
 Intel suele bloquear los módulos SFP+ por proveedor; compruebe la
 compatibilidad de los módulos antes de comprar. Las tarjetas Mellanox no tienen
@@ -120,6 +125,25 @@ medio de paquete) y compárela.
 **El perfil de energía importa.** Con el perfil `eco` (frecuencia limitada al
 65 %), el mismo host perdió el 16,6 % del tráfico de bajada a 40 Gbps, frente
 al 0,03 % de `balanced`. Consulte [Perfil de energía de la CPU](power-es.md).
+
+## Planificación de capacidad y escala
+
+Use estas reglas prácticas al dimensionar un nuevo host:
+
+- **Presupuesto de núcleos:** `workers = max(1, min(núcleos físicos − 2, colas de la NIC, objetivo del enlace))`.
+  Reserve 2 núcleos físicos para Linux, `lqosd` y los hilos de control, y
+  planifique **~2,5–3,2 Gbps por núcleo moderno rápido** (o ~380k–400k
+  pps/worker) bajo tráfico ISP tipo producción con CakeCore activo.
+- **Techo de colas de la NIC:** Una NIC con menos colas RX/TX que el número
+  deseado de workers limita los workers activos independientemente de los
+  núcleos de CPU.
+- **Margen de circuitos:** Memoria y CPU escalan con los circuitos moldeados
+  activos. Deje siempre al menos un 25–30 % de margen en hora pico y recuerde
+  el límite *fail-closed* de 1.000 circuitos sin licencia (consulte
+  [Licenciamiento, Copias de Seguridad y Recuperación ante Desastres](backup-restore-licensing-es.md)).
+- **Cite el rendimiento junto al número de circuitos:** Evalúe siempre el
+  hardware junto con la tasa pico de paquetes y los circuitos activos (véase
+  [Limitaciones conocidas](known-limitations-es.md)).
 
 ## Hardware de ejemplo
 

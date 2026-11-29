@@ -14,7 +14,7 @@ use lqos_config::{
     TopologyEditorNode, TopologyEditorStateFile, TopologyEffectiveAttachmentState,
     TopologyEffectiveNodeState, TopologyEffectiveStateFile,
     TopologyRuntimeStatusFile, TopologyShapingCircuitInput, TopologyShapingDeviceInput,
-    TopologyShapingInputsFile, TopologyShapingResolutionSource, TunnelCircuitsFile,
+    TopologyShapingInputsFile, TopologyShapingResolutionSource,
     compute_effective_network_generation, detect_shaping_cpus, load_shaping_inputs_at_path,
     plan_top_level_assignments,
     topology_auto_attachment_option,
@@ -44,6 +44,7 @@ pub use circuit_capacity::{
 };
 
 include!("common.rs");
+include!("commit_fit.rs");
 pub use lqos_dataplane_types::*;
 pub mod dataplane_compiler;
 pub use dataplane_compiler::{

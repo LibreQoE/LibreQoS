@@ -244,12 +244,12 @@ export class LiveTrafficPulseDash extends DashletBaseInsight {
             // The chart band keeps its normal alpha; its height already
             // encodes the unmapped volume.
             let opacity;
-            if (pct <= 2.5) {
-                opacity = 0.15 + (pct / 2.5) * 0.10;
+            if (unmappedTotal <= 0) {
+                opacity = 0.55;
+            } else if (pct <= 2.5) {
+                opacity = 0.85 + (pct / 2.5) * 0.05;
             } else if (pct <= 5) {
-                opacity = 0.25 + ((pct - 2.5) / 2.5) * 0.25;
-            } else if (pct <= 10) {
-                opacity = 0.5 + ((pct - 5) / 5) * 0.5;
+                opacity = 0.90 + ((pct - 2.5) / 2.5) * 0.05;
             } else {
                 opacity = 1;
             }

@@ -700,6 +700,36 @@ fn projected_outputs(
     }
 }
 
+/// For a world whose compatibility tree is empty (the `libreqos_network.json`
+/// v2 format), copies each imported canonical node's `rate_input` — and its
+/// `node_kind` when the rebuild left it blank — onto the rebuilt canonical
+/// node with the same id. Nodes the import did not rate are left as they are.
+fn carry_imported_canonical_rates(
+    canonical: &mut TopologyCanonicalStateFile,
+    imported: &TopologyCanonicalStateFile,
+) {
+    let by_id: HashMap<&str, &TopologyCanonicalNode> = imported
+        .nodes
+        .iter()
+        .map(|node| (node.node_id.as_str(), node))
+        .collect();
+    for node in &mut canonical.nodes {
+        let Some(source) = by_id.get(node.node_id.as_str()) else {
+            continue;
+        };
+        let rated = source.rate_input.intrinsic_download_mbps.is_some()
+            || source.rate_input.intrinsic_upload_mbps.is_some()
+            || source.rate_input.legacy_imported_download_mbps.is_some()
+            || source.rate_input.legacy_imported_upload_mbps.is_some();
+        if rated {
+            node.rate_input = source.rate_input.clone();
+        }
+        if node.node_kind.trim().is_empty() && !source.node_kind.trim().is_empty() {
+            node.node_kind = source.node_kind.clone();
+        }
+    }
+}
+
 fn compile_full_like(
     imported: ImportedTopologyBundle,
     mode: TopologyCompileMode,
@@ -726,6 +756,14 @@ fn compile_full_like(
         .map(|map| map.is_empty())
         .unwrap_or(true)
     {
+        // The rebuild above reads node rates from the (empty) compatibility
+        // tree, so every node lost the rate the import carried and exported
+        // at the 1-Mbps floor — every circuit then clamped to ~1 Mbps (found
+        // on .12 with a vxlan+ip world). Carry the imported canonical rate
+        // input (and kind) over before exporting.
+        if let Some(imported_canonical) = imported.native_canonical.as_ref() {
+            carry_imported_canonical_rates(&mut canonical, imported_canonical);
+        }
         compatibility_network_json = canonical.insight_topology_network_json();
         canonical.compatibility_network_json = compatibility_network_json.clone();
     }
@@ -813,6 +851,13 @@ fn compile_ap_only(imported: ImportedTopologyBundle) -> Result<CompiledTopologyB
     ))
 }
 
+/// The generated parent-site id for an AP with no site ancestor:
+/// `libreqos:generated:ap_site:<AP stable id>`. A pure function of the AP id,
+/// so it is identical across compiles, processes and input orderings.
+fn synthetic_ap_site_id(ap_id: &str) -> String {
+    format!("libreqos:generated:ap_site:{ap_id}")
+}
+
 fn compile_ap_site(imported: ImportedTopologyBundle) -> Result<CompiledTopologyBundle> {
     let source = compiled_source(&imported.source, TopologyCompileMode::ApSite);
     let mut projection = circuit_projection_map(&imported, |nodes_by_id, node_id| {
@@ -836,7 +881,6 @@ fn compile_ap_site(imported: ImportedTopologyBundle) -> Result<CompiledTopologyB
         }
     }
     let mut groups = BTreeMap::<String, (ExportedNode, BTreeMap<String, Value>)>::new();
-    let mut synthetic_counter = 0usize;
     let mut seen = HashSet::new();
     for parent in projection.values() {
         if !seen.insert(parent.node_id.clone()) {
@@ -848,9 +892,13 @@ fn compile_ap_site(imported: ImportedTopologyBundle) -> Result<CompiledTopologyB
         let site_entry = nearest_site_parent(&nodes_by_id, &ap.id)
             .and_then(|site_id| nodes_by_id.get(&site_id).cloned())
             .unwrap_or_else(|| {
-                synthetic_counter += 1;
+                // lqos-74t (deterministic synthetic site id): keyed on the AP's
+                // stable id, never a counter over `projection` (a HashMap with a
+                // per-process random seed). A counter made two siteless APs swap
+                // `:1`/`:2` between refreshes, forcing a reparent rebuild that
+                // defeated the maintenance gate (the PLACEMENT_STALE latch).
                 ExportedNode {
-                    id: format!("libreqos:generated:ap_site:{synthetic_counter}"),
+                    id: synthetic_ap_site_id(&ap.id),
                     name: ap.name.clone(),
                     kind: "Site".to_string(),
                     parent_id: None,
@@ -1319,6 +1367,88 @@ mod tests {
             .expect("unresolved circuit should still be emitted");
         assert!(device.parent_node.is_empty());
         assert!(device.parent_node_id.is_none());
+    }
+
+    /// Two APs with no site ancestor, as root nodes.
+    fn siteless_aps_bundle(reverse: bool) -> ImportedTopologyBundle {
+        let network = json!({
+            "AP East": {
+                "children": {}, "id": "uisp:device:ap-east", "name": "AP East", "type": "AP",
+                "downloadBandwidthMbps": 100, "uploadBandwidthMbps": 50
+            },
+            "AP West": {
+                "children": {}, "id": "uisp:device:ap-west", "name": "AP West", "type": "AP",
+                "downloadBandwidthMbps": 80, "uploadBandwidthMbps": 40
+            }
+        });
+        let mut canonical = TopologyCanonicalStateFile::from_legacy_network_json(&network);
+        let mut rows = vec![
+            sample_device("circuit-e", "AP East", Some("uisp:device:ap-east")),
+            sample_device("circuit-w", "AP West", Some("uisp:device:ap-west")),
+        ];
+        if reverse {
+            canonical.nodes.reverse();
+            rows.reverse();
+        }
+        let mut imported = imported_bundle();
+        imported.native_canonical = Some(canonical);
+        imported.compatibility_network_json = json!({});
+        imported.shaped_devices = shaped_devices(rows);
+        imported.circuit_anchors.anchors.clear();
+        imported
+    }
+
+    /// The generated site ids of a compiled ap_site world, by site name.
+    fn generated_site_ids(imported: ImportedTopologyBundle) -> Vec<(String, String)> {
+        let compiled = compile_topology(imported, TopologyCompileMode::ApSite)
+            .expect("ap_site compilation should succeed");
+        let mut ids: Vec<(String, String)> = compiled
+            .compatibility_network_json
+            .as_object()
+            .expect("compiled ap_site network should be an object")
+            .iter()
+            .filter_map(|(name, site)| {
+                let id = site.get("id")?.as_str()?;
+                id.starts_with("libreqos:generated:ap_site:")
+                    .then(|| (name.clone(), id.to_string()))
+            })
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// Two siteless APs get ids keyed on their own stable id — not a counter
+    /// over HashMap order — so they never swap between compiles.
+    #[test]
+    fn siteless_aps_get_stable_generated_site_ids() {
+        let expected = vec![
+            (
+                "AP East".to_string(),
+                "libreqos:generated:ap_site:uisp:device:ap-east".to_string(),
+            ),
+            (
+                "AP West".to_string(),
+                "libreqos:generated:ap_site:uisp:device:ap-west".to_string(),
+            ),
+        ];
+        assert_eq!(generated_site_ids(siteless_aps_bundle(false)), expected);
+        assert_eq!(
+            generated_site_ids(siteless_aps_bundle(false)),
+            expected,
+            "a second compile of the same projection keeps every id"
+        );
+    }
+
+    /// Every compile builds fresh HashMaps (a new random seed each), and the
+    /// shuffled variant reverses the node and device insertion order: the
+    /// generated ids must not move.
+    #[test]
+    fn generated_site_ids_ignore_map_and_insertion_order() {
+        let first = generated_site_ids(siteless_aps_bundle(false));
+        assert_eq!(first.len(), 2);
+        for round in 0..32 {
+            assert_eq!(generated_site_ids(siteless_aps_bundle(round % 2 == 1)), first);
+        }
     }
 
     #[test]

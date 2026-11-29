@@ -2,7 +2,8 @@
 
 **Versión: LibreQoS v3.**
 
-LibreQoS v3 necesita Ubuntu Server 24.04 LTS o posterior. Descárguelo desde
+LibreQoS v3 recomienda Ubuntu Server 26.04 LTS (24.04 LTS sigue estando
+soportado). Descárguelo desde
 [ubuntu.com](https://ubuntu.com/download/server), arránquelo desde una USB y
 siga el instalador. Las capturas son de 24.04.
 

@@ -1,5 +1,5 @@
 use crate::{
-    Config, TOPOLOGY_CANONICAL_STATE_FILENAME, TUNNEL_CIRCUITS_SNAPSHOT_FILENAME,
+    Config, TOPOLOGY_CANONICAL_STATE_FILENAME,
     TopologyAttachmentHealthStatus, TopologyCanonicalStateFile,
 };
 use serde::{Deserialize, Serialize};
@@ -269,14 +269,28 @@ pub struct TunnelIdentity {
     pub vlan: u16,
 }
 
+/// lqos-74t.207.3 (`vxlan+ip`): a circuit's subscriber prefixes, scoped to one
+/// VXLAN VNI. The prefixes are matched ONLY inside that VNI — they never enter
+/// the device rows (whose prefixes compile to global `Map`s, where the same
+/// /24 reused by two MDUs would collide).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TunnelPrefixScope {
+    /// 24-bit VXLAN VNI.
+    pub vni: u32,
+    /// IPv4/IPv6 CIDRs (a bare address is a host route), validated by the reader.
+    pub prefixes: Vec<String>,
+}
+
 /// Phase C S3: the resolved per-circuit match identity carried from the
 /// standard integration format to the runtime circuit input. `ip` mode has no
 /// identity (prefixes ride the device rows) and so contributes no entry.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum TopologyCircuitMatchIdentity {
     /// `vxlan` / `vxlan+vlan`: the tunnel classification identity.
     Tunnel(TunnelIdentity),
+    /// `vxlan+ip`: the VNI plus the subscriber prefixes matched inside it.
+    TunnelPrefixes(TunnelPrefixScope),
     /// `vlan`: the service VLAN id (the first non-steering tag).
     Vlan(u16),
     /// `mpls`: the top-of-stack label.
@@ -342,6 +356,11 @@ pub struct TopologyShapingCircuitInput {
     /// present, the compiler emits a `MapVlan` for this circuit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vlan_identity: Option<u16>,
+    /// lqos-74t.207.3 (`vxlan+ip`): the VNI-scoped subscriber prefixes. When
+    /// present, the compiler emits one `MapTunnelPrefix` per prefix (and no
+    /// global `Map` for them).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tunnel_prefixes: Option<TunnelPrefixScope>,
     /// Phase C S2: the `mpls` match identity (the top-of-stack label). When
     /// present, the compiler emits a `MapMpls` for this circuit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -707,8 +726,6 @@ pub fn compute_topology_source_generation(
     let topology_import_path = config.topology_state_read_path(TOPOLOGY_IMPORT_FILENAME);
     let topology_compiled_shaping_path =
         config.shaping_state_read_path(TOPOLOGY_COMPILED_SHAPING_FILENAME);
-    let tunnel_circuits_snapshot_path =
-        config.topology_state_read_path(TUNNEL_CIRCUITS_SNAPSHOT_FILENAME);
 
     // Phase C S4: ONE ingest contract — the compiled import is the source for
     // every world (the producer materializes the manual pair into it), so the
@@ -737,14 +754,6 @@ pub fn compute_topology_source_generation(
         &mut hasher,
         TOPOLOGY_COMPILED_SHAPING_FILENAME,
         &topology_compiled_shaping_path,
-    )?;
-    // T-arc: the validated tunnel-circuits snapshot is a first-class shaping
-    // input in BOTH ingress modes — a rate-only reprovision must move the
-    // generation even when the canonical/site set is unchanged.
-    hash_file_state(
-        &mut hasher,
-        TUNNEL_CIRCUITS_SNAPSHOT_FILENAME,
-        &tunnel_circuits_snapshot_path,
     )?;
     // K1 §1.1 (the #12-HIGH trigger): the dynamic-circuit store is a
     // first-class publish-trigger input. A RADIUS upsert/expiry write must

@@ -1,43 +1,28 @@
-<style>
-  .chat-wrap { max-width: 900px; margin: 0 auto; }
-  .chat-log { min-height: 300px; max-height: 65vh; overflow-y: auto; padding: 16px; }
-  .msg { display: flex; gap: 10px; margin-bottom: 10px; align-items: flex-end; }
-  .msg.me { justify-content: flex-end; }
-  .bubble { padding: 10px 12px; border-radius: 12px; max-width: 75%; }
-  .me .bubble { background: var(--bs-primary); color: white; border-bottom-right-radius: 4px; }
-  .bot .bubble { background: #2c2f36; color: #eaeaea; border-bottom-left-radius: 4px; }
-  .avatar { width: 28px; height: 28px; border-radius: 50%; }
-  .bot .avatar { background: transparent; }
-  .bot .meta { font-size: 0.8rem; opacity: 0.75; margin-bottom: 2px; }
-  .reason { font-style: italic; font-size: 0.9rem; opacity: 0.8; white-space: pre-wrap; }
-  .content { white-space: pre-wrap; }
-  .content h1 { font-size: 1.35rem; font-weight: 700; margin: 0.4rem 0; }
-  .content h2 { font-size: 1.25rem; font-weight: 700; margin: 0.35rem 0; }
-  .content h3 { font-size: 1.15rem; font-weight: 700; margin: 0.3rem 0; }
-  .composer { position: sticky; bottom: 0; background: var(--bs-body-bg); padding: 8px; }
-  .muted { color: #9aa0a6; }
-  .card-elev { border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; }
-</style>
-
-<div class="container mt-3 chat-wrap">
-  <h4 class="mb-3"><img src="libby.png" class="me-2" style="width:28px;height:28px;" alt="Libby assistant" data-i18n-alt="chatbot.avatar_alt">Ask Libby</h4>
-  <div id="libbyInsightNotice" class="alert alert-info d-none" role="alert">
+<div class="lqos-page chat-wrap">
+  <header class="lqos-page-header">
+    <div class="lqos-page-heading">
+      <h1><i class="fa fa-comments"></i><img src="libby.png" style="width:22px;height:22px;" alt="Libby assistant" data-i18n-alt="chatbot.avatar_alt"> Ask Libby</h1>
+    </div>
+  </header>
+  <div id="libbyInsightNotice" class="lqos-config-note d-none" role="alert">
     <div class="d-flex align-items-center">
       <div class="me-2 text-info"><i class="fa fa-circle-info fa-lg"></i></div>
       <div>
         <div class="fw-semibold" data-i18n="chatbot.notice.entitled_required">Libby requires an entitled license.</div>
-        <a class="alert-link" href="config_lts.html" data-i18n="help.tickets.open_license">Open License &amp; Services</a> <span data-i18n="chatbot.notice.link_tail">to review availability for this node.</span>
-        <a class="alert-link ms-2" href="lts_trial.html" data-i18n="common.nav.buy_license">Buy License</a>.
+        <a class="fw-semibold" href="config_lts.html" data-i18n="help.tickets.open_license">Open License &amp; Services</a> <span data-i18n="chatbot.notice.link_tail">to review availability for this node.</span>
+        <a class="fw-semibold ms-2" href="lts_trial.html" data-i18n="common.nav.buy_license">Buy License</a>.
       </div>
     </div>
   </div>
-  <div id="chatLog" class="chat-log card-elev mb-2"></div>
-  <div class="composer input-group">
-    <input id="chatInput" type="text" class="form-control" placeholder="Ask something..." data-i18n-placeholder="chatbot.composer.placeholder" aria-label="Message Libby" data-i18n-aria-label="chatbot.composer.input_label" />
-    <button id="sendBtn" class="btn btn-primary" type="button" aria-label="Send message to Libby" data-i18n-aria-label="chatbot.composer.send_to_libby" title="Send message" data-i18n-title="chatbot.composer.send_title">
-      <i class="fa fa-paper-plane" aria-hidden="true"></i>
-      <span class="visually-hidden" data-i18n="help.ticket.send">Send</span>
-    </button>
-  </div>
+  <section class="lqos-panel lqos-panel-flush">
+    <div id="chatLog" class="chat-log"></div>
+    <div class="composer input-group">
+      <input id="chatInput" type="text" class="form-control" placeholder="Ask something..." data-i18n-placeholder="chatbot.composer.placeholder" aria-label="Message Libby" data-i18n-aria-label="chatbot.composer.input_label" />
+      <button id="sendBtn" class="btn btn-primary" type="button" aria-label="Send message to Libby" data-i18n-aria-label="chatbot.composer.send_to_libby" title="Send message" data-i18n-title="chatbot.composer.send_title">
+        <i class="fa fa-paper-plane" aria-hidden="true"></i>
+        <span class="visually-hidden" data-i18n="help.ticket.send">Send</span>
+      </button>
+    </div>
+  </section>
 </div>
 <script src="chatbot.js%CACHEBUSTERS%"></script>

@@ -43,6 +43,7 @@ pub(super) fn broker_state(
         bad_layout_reported: false,
         attach_polls: 0,
         liveness_polls: 0,
+        seam_replaced: None,
         rejects_consecutive: 0,
         backoff_until: None,
         report_reread_at: None,

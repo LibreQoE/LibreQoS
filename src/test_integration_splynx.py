@@ -198,6 +198,38 @@ class TestIntegrationSplynxStableIds(unittest.TestCase):
             "Tower South Sector",
         )
 
+    def test_missing_override_is_flagged_as_an_integration_default(self):
+        # lqos-74t.209: the 10000/10000 fallback is a default, not a rate.
+        self.assertEqual(
+            integrationSplynx.bandwidth_for_node_name_with_source({}, "AP 1"),
+            (10000, 10000, True),
+        )
+
+    def test_an_operator_10g_override_is_not_a_default(self):
+        # A genuine 10G operator rate stays an operator rate (no literal check).
+        self.assertEqual(
+            integrationSplynx.bandwidth_for_node_name_with_source(
+                {"AP 1": {"download": 10000, "upload": 10000}}, "AP 1"
+            ),
+            (10000, 10000, False),
+        )
+
+    def test_network_json_marks_only_defaulted_nodes(self):
+        common = integrationCommon
+        graph = common.NetworkGraph()
+        graph.addRawNode(common.NetworkNode(id="s1", displayName="Site", type=common.NodeType.site,
+            download=10000, upload=10000, rateIsDefault=True, networkJsonId="s1"))
+        graph.addRawNode(common.NetworkNode(id="ap1", displayName="AP Default", parentId="s1",
+            type=common.NodeType.ap, networkJsonId="ap1"))
+        graph.addRawNode(common.NetworkNode(id="ap2", displayName="AP Operator", parentId="s1",
+            type=common.NodeType.ap, download=10000, upload=10000, networkJsonId="ap2"))
+        graph.prepareTree()
+        tree = graph.buildNetworkJson()
+        site = tree["Site"]
+        self.assertEqual(site.get("rateSource"), "integration_default")
+        self.assertEqual(site["children"]["AP Default"].get("rateSource"), "integration_default")
+        self.assertNotIn("rateSource", site["children"]["AP Operator"])
+
     def test_disambiguated_name_can_use_original_bandwidth_key(self):
         download, upload = integrationSplynx.bandwidth_for_node_name(
             {

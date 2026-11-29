@@ -1,4 +1,6 @@
 #![allow(dead_code)] // K3-B carve-out: LTS2/Insight stats payload builders are retained for 3a/GA; the kernel feed that invoked them is retired.
+use crate::bridge_analytics::BridgeStatsSnapshot;
+use crate::bridge_analytics::translate::CircuitLiveRow;
 use crate::lts2_sys::shared_types::{CircuitCakeDrops, CircuitCakeMarks};
 use crate::system_stats::SystemStats;
 use crate::throughput_tracker::flow_data::{FlowbeeEffectiveDirection, live_active_flow_count};
@@ -127,6 +129,30 @@ fn lts2_rtt_millis_from_nanos(field: &str, nanos: u64) -> f32 {
     }
 }
 
+/// Splits the `system_stats` per-core CPU samples into `(average, peak)`
+/// percentages.
+///
+/// `cpu_usage` holds ONE percentage per logical CPU (the sampler keeps a
+/// separate value per core), so `peak` is the BUSIEST CORE's percent. It is
+/// never a total: summing the samples reads up to `100 * cores` and is the
+/// long-standing `peak_cpu` value defect this helper replaces. That sum
+/// predates the v3 bridge/kernel split (it arrived with the LTS2 client in
+/// 2024), so it is a value defect, not a v3 regression.
+///
+/// Each entry is a percentage (`0..=100`), so the `u32` sum is safe even at
+/// the sampler's core-count bound. An empty slice returns `(0.0, 0.0)` so a
+/// caller can never emit NaN.
+///
+/// PURE: no I/O, no globals, no allocation.
+fn cpu_utilization_summary(cpu_usage: &[u32]) -> (f32, f32) {
+    if cpu_usage.is_empty() {
+        return (0.0, 0.0);
+    }
+    let average = cpu_usage.iter().sum::<u32>() as f32 / cpu_usage.len() as f32;
+    let peak = cpu_usage.iter().copied().max().unwrap_or_default();
+    (average, peak as f32)
+}
+
 fn queue_metrics_available(config: &lqos_config::Config) -> bool {
     !config.queues.queue_mode.is_observe() && !queue_stats_stale()
 }
@@ -157,11 +183,379 @@ fn bridge_spike_guard(
         || shaped_up_bytes_per_second.saturating_mul(8) > uplink_mbps.saturating_mul(1_000_000)
 }
 
+/// `insight-g6`: the bridge `ShaperThroughput` packet fields for one
+/// submission, already scaled into the payload's units.
+#[derive(Debug, PartialEq, Eq)]
+struct BridgePacketFields {
+    packets: DownUpOrder<u64>,
+    tcp_packets: DownUpOrder<u64>,
+    udp_packets: DownUpOrder<u64>,
+    icmp_packets: DownUpOrder<u64>,
+}
+
+/// `insight-g6`: sources the bridge row's packet fields — the packet TOTAL and
+/// the UDP/ICMP splits from the bridge's own SENT (post-shaper) series, and
+/// `tcp_packets` from the retransmit DENOMINATOR fold (a different measurement
+/// on a different unit, see below).
+///
+/// The total and the UDP/ICMP splits are per-second SENT (post-shaper) rates
+/// from ONE base: `total_sent_packets_per_second` folds every transport, while
+/// `snapshot.protocol_packets_per_second` buckets only the classified 6/17/1
+/// transports — so `packets` counts every transport and the splits a subset of
+/// that same base.
+///
+/// `tcp_packets` is the ONE field that is neither part of that base nor a
+/// per-second rate. The caller passes the retransmit-DENOMINATOR fold:
+/// `HostDelta.tcp_packets` is the raw difference of the wire's COMBINED
+/// `tcp_sent_packets` (both directions summed), so the fold is a per-POLL
+/// COUNT whose `down` cell carries both directions (its `up` stays 0 on the
+/// bridge path). It keeps that source because `tcp_retransmits / tcp_packets`
+/// must stay a same-base ratio (the numerator is folded the same way); the
+/// per-FLOW `protocol_packets_per_second.tcp` bucket is a different
+/// source/convention and mixing it in would skew that percentage.
+///
+/// The four fields are therefore NOT a partition of the traffic: `packets` and
+/// the udp/icmp splits are one SENT series, `tcp_packets` another measurement
+/// entirely — never sum or difference them against one another.
+///
+/// PURE: reads only `snapshot`; no I/O, no globals, no allocation.
+fn bridge_packet_fields(
+    snapshot: &crate::bridge_analytics::BridgeStatsSnapshot,
+    tcp_denominator_packets: DownUpOrder<u64>,
+    scale: f64,
+) -> BridgePacketFields {
+    let sent = crate::bridge_analytics::total_sent_packets_per_second(&snapshot.by_ip);
+    let protocol = snapshot.protocol_packets_per_second;
+    let scaled = |rate: DownUpOrder<u64>| {
+        DownUpOrder::new(
+            scale_u64_by_f64(rate.down, scale),
+            scale_u64_by_f64(rate.up, scale),
+        )
+    };
+    BridgePacketFields {
+        packets: scaled(sent),
+        tcp_packets: scaled(tcp_denominator_packets),
+        udp_packets: scaled(protocol.udp),
+        icmp_packets: scaled(protocol.icmp),
+    }
+}
+
+/// `insight-g13`: the bridge SENT (post-shaper) packet totals for one
+/// per-circuit or per-site payload row, already scaled into payload units.
+///
+/// The packet columns pair with the delivered byte columns of the same row —
+/// `CircuitLiveRow.sent_packets_per_second` / `TreeLiveView.current_packets`
+/// are rolled up from the same SENT window as `shaped_bytes_per_second` /
+/// `current_throughput` — so the two columns of a row never disagree about
+/// which traffic they describe.
+///
+/// PURE: no I/O, no globals, no allocation.
+fn sent_packet_totals(rate: DownUpOrder<u64>, scale: f64) -> DownUpOrder<u64> {
+    DownUpOrder::new(
+        scale_u64_by_f64(rate.down, scale),
+        scale_u64_by_f64(rate.up, scale),
+    )
+}
+
+/// `insight-g13`: one LTS `CircuitThroughput` row for a bridge circuit.
+///
+/// `packets_down/up` is the circuit's per-second SENT (post-shaper) pps — the
+/// same SENT window as the emitted `download_bytes/upload_bytes` columns.
+/// `tcp_packets_*` is NOT that base: it is the per-POLL retransmit DENOMINATOR
+/// — the wire's combined-direction count, DUPLICATED into both
+/// `tcp_packets_down` and `tcp_packets_up` (`translate::join_by_circuit`), so
+/// each per-direction `tcp_retransmits / tcp_packets` ratio stays same-base. A
+/// per-second rate and that per-poll count coincide at the default 1 s poll
+/// interval, which is why that Insight ratio holds; the columns are not a
+/// partition and must not be summed.
+///
+/// PURE: reads only `row`; no I/O, no globals, no allocation.
+fn bridge_circuit_throughput_row(
+    timestamp: u64,
+    circuit_hash: i64,
+    row: &CircuitLiveRow,
+    scale: f64,
+) -> crate::lts2_sys::shared_types::CircuitThroughput {
+    let sample = row.tcp_retransmit_sample;
+    let packets = sent_packet_totals(row.sent_packets_per_second, scale);
+    let udp_packets = sent_packet_totals(row.udp_packets_per_second, scale);
+    let icmp_packets = sent_packet_totals(row.icmp_packets_per_second, scale);
+    crate::lts2_sys::shared_types::CircuitThroughput {
+        timestamp,
+        circuit_hash,
+        download_bytes: scale_u64_by_f64(row.shaped_bytes_per_second.down, scale),
+        upload_bytes: scale_u64_by_f64(row.shaped_bytes_per_second.up, scale),
+        packets_down: packets.down,
+        packets_up: packets.up,
+        tcp_packets_down: scale_u64_by_f64(sample.down.packets.get(), scale),
+        tcp_packets_up: scale_u64_by_f64(sample.up.packets.get(), scale),
+        udp_packets_down: udp_packets.down,
+        udp_packets_up: udp_packets.up,
+        icmp_packets_down: icmp_packets.down,
+        icmp_packets_up: icmp_packets.up,
+    }
+}
+
+/// `insight-g24`: the four per-node packet series one LTS site row carries —
+/// all four from the same SENT window (`TreeLiveView`), with the protocol split
+/// beside the all-protocol total. Bundled so the builder keeps one argument
+/// per measured concept instead of six positional rates.
+struct SitePacketSeries {
+    /// `TreeLiveView.current_packets` (the all-protocol SENT total).
+    sent: DownUpOrder<u64>,
+    /// `TreeLiveView.current_tcp_retransmit_packets` (the per-POLL denominator,
+    /// NOT a rate from this window — see the builder doc).
+    tcp: DownUpOrder<u64>,
+    /// `TreeLiveView.current_udp_packets` / `current_icmp_packets`.
+    udp: DownUpOrder<u64>,
+    icmp: DownUpOrder<u64>,
+}
+
+/// `insight-g24` (REV-T1): the four per-node packet series one bridge site row
+/// emits, read in ONE place — the production call site and its test both call
+/// this, so the wiring cannot drift from what the test exercises.
+///
+/// `sent`/`udp`/`icmp` are the SENT-window rollups (`current_packets`,
+/// `current_udp_packets`, `current_icmp_packets`). `tcp` is the per-POLL
+/// retransmit DENOMINATOR (`current_tcp_retransmit_packets`) — the same fold the
+/// tree roll-up writes beside the retransmit numerator (`lqos-74t.2.4`), so the
+/// site ratio stays base-exact; see [`bridge_site_throughput_row`] for why it is
+/// a count rather than a rate. A node absent from any map reads zero — never a
+/// fabricated rate.
+///
+/// PURE: reads the published tree view only; no I/O, no globals.
+fn site_packet_series(
+    view: &crate::bridge_analytics::TreeLiveView,
+    idx: usize,
+) -> SitePacketSeries {
+    SitePacketSeries {
+        sent: view.current_packets.get(&idx).copied().unwrap_or_default(),
+        tcp: view
+            .current_tcp_retransmit_packets
+            .get(&idx)
+            .map(|(down, up)| DownUpOrder::new(*down, *up))
+            .unwrap_or_default(),
+        udp: view
+            .current_udp_packets
+            .get(&idx)
+            .copied()
+            .unwrap_or_default(),
+        icmp: view
+            .current_icmp_packets
+            .get(&idx)
+            .copied()
+            .unwrap_or_default(),
+    }
+}
+
+/// `insight-g13`/`insight-g24`: one LTS `SiteThroughput` row for a bridge tree
+/// node.
+///
+/// `packets_down/up` is the node's rolled-up per-second SENT pps
+/// (`TreeLiveView.current_packets`) and pairs with the `throughput` byte
+/// columns — one SENT window; `udp`/`icmp` are the per-protocol split of that
+/// same window (per direction, rolled up the identical self-inclusive parents
+/// chain). `tcp` is the per-POLL retransmit DENOMINATOR carried by
+/// `TreeLiveView.current_tcp_retransmit_packets`: it is written in the SAME tree
+/// roll-up loop as `current_retransmits` (the numerator), so the site ratio
+/// stays base-exact. The per-circuit sample puts the identical
+/// combined-direction count in both direction cells
+/// (`translate::join_by_circuit`), and it is a count, not a rate — the two
+/// coincide at the default 1 s poll, so the Insight ratios hold; the columns
+/// are not a partition.
+///
+/// PURE: no I/O, no globals, no allocation.
+fn bridge_site_throughput_row(
+    timestamp: u64,
+    site_hash: i64,
+    throughput: DownUpOrder<u64>,
+    packets: SitePacketSeries,
+    scale: f64,
+) -> crate::lts2_sys::shared_types::SiteThroughput {
+    let sent = sent_packet_totals(packets.sent, scale);
+    let udp = sent_packet_totals(packets.udp, scale);
+    let icmp = sent_packet_totals(packets.icmp, scale);
+    crate::lts2_sys::shared_types::SiteThroughput {
+        timestamp,
+        site_hash,
+        download_bytes: scale_u64_by_f64(throughput.down, scale),
+        upload_bytes: scale_u64_by_f64(throughput.up, scale),
+        packets_down: sent.down,
+        packets_up: sent.up,
+        packets_tcp_down: scale_u64_by_f64(packets.tcp.down, scale),
+        packets_tcp_up: scale_u64_by_f64(packets.tcp.up, scale),
+        packets_udp_down: udp.down,
+        packets_udp_up: udp.up,
+        packets_icmp_down: icmp.down,
+        packets_icmp_up: icmp.up,
+    }
+}
+
+/// `insight-g5`: DESCENDANT ROLLUP for the bridge's per-site CAKE rows.
+///
+/// Each `(node_idx, drops, marks)` delta — one per circuit, its queue-interval
+/// deltas from [`ALL_QUEUE_SUMMARY`] — is added to `parents_by_node[node_idx]`:
+/// that node's SELF-INCLUSIVE `parents` chain from the network.json store, the
+/// same chain `build_tree_live_view` walks. A bridge box has no per-site qdisc,
+/// so a site's value is the SUM OF ITS DESCENDANT LEAF drops/marks, not a site
+/// qdisc's own counter.
+///
+/// A delta whose two counters are both zero contributes nothing (kernel parity:
+/// a zero site emits no row). An out-of-range `node_idx` cannot belong to this
+/// tree and is skipped. Returns the accumulated nodes sorted by index.
+///
+/// PURE: no I/O, no globals, no allocation beyond the returned map/vector.
+fn rollup_node_totals(
+    parents_by_node: &[Vec<usize>],
+    deltas: &[(usize, DownUpOrder<u64>, DownUpOrder<u64>)],
+) -> Vec<(usize, DownUpOrder<u64>, DownUpOrder<u64>)> {
+    let mut totals: FxHashMap<usize, (DownUpOrder<u64>, DownUpOrder<u64>)> = FxHashMap::default();
+    for (node_idx, drops, marks) in deltas {
+        if !drops.not_zero() && !marks.not_zero() {
+            continue;
+        }
+        let Some(chain) = parents_by_node.get(*node_idx) else {
+            continue;
+        };
+        for &idx in chain {
+            let entry = totals
+                .entry(idx)
+                .or_insert_with(|| (DownUpOrder::zeroed(), DownUpOrder::zeroed()));
+            // Saturating: the emit clamps to u32 anyway, and a wrapped sum would
+            // report a SMALLER site total than its own child.
+            entry.0.down = entry.0.down.saturating_add(drops.down);
+            entry.0.up = entry.0.up.saturating_add(drops.up);
+            entry.1.down = entry.1.down.saturating_add(marks.down);
+            entry.1.up = entry.1.up.saturating_add(marks.up);
+        }
+    }
+    let mut totals: Vec<_> = totals
+        .into_iter()
+        .map(|(idx, (drops, marks))| (idx, drops, marks))
+        .collect();
+    totals.sort_unstable_by_key(|(idx, _, _)| *idx);
+    totals
+}
+
+/// `insight-g5`: join the queue summary's per-circuit deltas onto TREE NODE
+/// indexes, the input [`rollup_node_totals`] consumes.
+///
+/// `circuit_parents` is [`circuit_parent_node_by_id`] (circuit id -> the applied
+/// parent node NAME) and `queue_deltas` are `(circuit_hash, drops, marks)` from
+/// [`ALL_QUEUE_SUMMARY`], whose key is `hash_to_i64(circuit_id)`. A circuit whose
+/// parent names no node in this tree is dropped (it has nothing to roll up into),
+/// as is a queue row whose hash matches no known circuit. ONE entry per circuit.
+///
+/// PURE: no I/O, no globals; hashing is deterministic.
+fn circuit_deltas_by_node(
+    node_names: &[&str],
+    circuit_parents: &FxHashMap<String, String>,
+    queue_deltas: &[(i64, DownUpOrder<u64>, DownUpOrder<u64>)],
+) -> Vec<(usize, DownUpOrder<u64>, DownUpOrder<u64>)> {
+    let index_by_name: FxHashMap<&str, usize> = node_names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (*name, idx))
+        .collect();
+    let circuit_node: FxHashMap<i64, usize> = circuit_parents
+        .iter()
+        .filter_map(|(circuit_id, parent)| {
+            let idx = *index_by_name.get(parent.as_str())?;
+            Some((hash_to_i64(circuit_id), idx))
+        })
+        .collect();
+    queue_deltas
+        .iter()
+        .filter_map(|(circuit_hash, drops, marks)| {
+            circuit_node
+                .get(circuit_hash)
+                .map(|&idx| (idx, *drops, *marks))
+        })
+        .collect()
+}
+
+/// `insight-g5` (REV-T1 repair): build the per-site CAKE wire rows for ONE
+/// node's rolled-up descendant totals — the emitter the site emit block used to
+/// build inline, so the row construction is reachable from a test.
+///
+/// `site_hash` is [`hash_to_i64`] of the node name, the identity the submitted
+/// `Lts2NetJs` tree carries. Each family emits only when its own counter is
+/// non-zero (kernel parity: a zero site emits no row), and each counter is
+/// clamped through [`clamp_lts2_u64_to_u32`], never truncated.
+fn site_cake_rows(
+    now: u64,
+    node_name: &str,
+    drops: DownUpOrder<u64>,
+    marks: DownUpOrder<u64>,
+) -> (
+    Option<crate::lts2_sys::shared_types::SiteCakeDrops>,
+    Option<crate::lts2_sys::shared_types::SiteCakeMarks>,
+) {
+    let site_hash = hash_to_i64(node_name);
+    let drops_row = if drops.not_zero() {
+        Some(crate::lts2_sys::shared_types::SiteCakeDrops {
+            timestamp: now,
+            site_hash,
+            cake_drops_down: clamp_lts2_u64_to_u32("site cake_drops_down", drops.get_down()),
+            cake_drops_up: clamp_lts2_u64_to_u32("site cake_drops_up", drops.get_up()),
+        })
+    } else {
+        None
+    };
+    let marks_row = if marks.not_zero() {
+        Some(crate::lts2_sys::shared_types::SiteCakeMarks {
+            timestamp: now,
+            site_hash,
+            cake_marks_down: clamp_lts2_u64_to_u32("site cake_marks_down", marks.get_down()),
+            cake_marks_up: clamp_lts2_u64_to_u32("site cake_marks_up", marks.get_up()),
+        })
+    } else {
+        None
+    };
+    (drops_row, marks_row)
+}
+
+/// `insight-g10`: the value for the LTS `flow_count` series.
+///
+/// The wire's [`active_flow_count`](crate::bridge_analytics::BridgeStatsSnapshot::active_flow_count)
+/// is the bridge's TRACKED active-flow count at capture — the count BEFORE the
+/// export row cap; the exported flow rows may be shorter. `active_flow_ips` is
+/// the DISTINCT SUBSCRIBER IP count of those exported rows, so it under-reports
+/// both multi-flow subscribers and any flow beyond the row limit. A bridge older
+/// than the wire field sends no count (decoded `0`), so fall back to the IP
+/// count — the pre-g10 series — never a silent 0.
+///
+/// PURE: reads the snapshot only.
+fn lts_flow_count(snapshot: &BridgeStatsSnapshot) -> u64 {
+    if snapshot.active_flow_count != 0 {
+        snapshot.active_flow_count
+    } else {
+        snapshot.active_flow_ips.len() as u64
+    }
+}
+
 /// 3a LTS repoint: the bridge-source submission. Global + per-circuit from the
 /// analytics snapshot, per-site from the tree live-view, CAKE from the queue
-/// summary (bridge-fed since K2 slice 2). The kernel-only per-protocol packet
-/// splits and the kernel network.json live writes are honest-empty on a bridge
-/// box (zero, disclosed) — never fabricated.
+/// summary (bridge-fed since K2 slice 2). The shaper row's packet total and
+/// its UDP/ICMP splits are the bridge's own SENT series, while `tcp_packets_*`
+/// is the retransmit-denominator COUNT, not a rate and not part of that base
+/// (`insight-g6`: the three are not a partition). The per-circuit and per-site
+/// packet totals are that same SENT series rolled up (`insight-g13`), and their
+/// UDP/ICMP columns are its per-protocol split (`insight-g24`), so a row's
+/// packet and byte columns describe one window. The per-circuit/per-site TCP
+/// column stays the retransmit DENOMINATOR (a per-poll count, see below) and
+/// the kernel network.json live writes stay kernel-exclusive — never
+/// fabricated on a bridge box.
+///
+/// UNIT CONTRACT (`insight-g13` REV-C1): in the per-circuit and per-site rows,
+/// `packets_*`/`udp`/`icmp` are per-second SENT (post-shaper) rates, while
+/// `tcp_packets_*`/`packets_tcp_*` remain the per-POLL retransmit DENOMINATOR.
+/// The combined-direction count is DUPLICATED into both the `_down` and `_up`
+/// cells (`translate::join_by_circuit`), so each per-direction ratio stays
+/// same-base. A per-second rate and that per-poll count coincide at the default
+/// 1 s poll interval — which is why the Insight `tcp_retransmits / packets_tcp`
+/// and `cake_drops / packets_down` ratios hold — but the columns are NOT a
+/// partition and must not be summed.
 fn submit_bridge_throughput_stats(
     config: &lqos_config::Config,
     scale: f64,
@@ -211,13 +605,23 @@ fn submit_bridge_throughput_stats(
     // ingestor never registered the shaper — 0 time-series rows).
     submit_topology_to_lts_if_changed(now);
 
-    let packets = crate::bridge_analytics::total_enqueued_packets_per_second(&snapshot.by_ip);
-    let (packets_down, packets_up) = (packets.down, packets.up);
     let (min_rtt, max_rtt, median_rtt) = match min_max_median_rtt() {
         Some(rtt) => (Some(rtt.min), Some(rtt.max), Some(rtt.median)),
         None => (None, None, None),
     };
     let tcp_retransmits = min_max_median_tcp_retransmits();
+    // `insight-g6`: the packet TOTAL and the UDP/ICMP splits are the bridge's
+    // own SENT (post-shaper) per-second series, so they pair with the delivered
+    // byte series. `tcp_packets_*` is deliberately a different measurement —
+    // the retransmit-DENOMINATOR fold, a per-POLL COUNT with both directions in
+    // `down`, neither a rate nor part of the SENT base — so the four fields are
+    // not a partition; never sum or difference them against each other. See
+    // `bridge_packet_fields` for why the per-flow TCP split must not replace it.
+    let packet_fields = bridge_packet_fields(
+        &snapshot,
+        DownUpOrder::new(tcp_retransmits.tcp_down, tcp_retransmits.tcp_up),
+        scale,
+    );
     // 3b display semantics (rev 846): customer-facing throughput = the
     // DELIVERED (shaped) rate — kernel parity, where the headline was the
     // observed/delivered rate. The bridge ingress DEMAND is a separate labeled
@@ -228,24 +632,14 @@ fn submit_bridge_throughput_stats(
         bytes_per_second_up: scale_u64_by_f64(shaped.up, scale) as i64,
         shaped_bytes_per_second_down: scale_u64_by_f64(shaped.down, scale) as i64,
         shaped_bytes_per_second_up: scale_u64_by_f64(shaped.up, scale) as i64,
-        packets_down: scale_u64_by_f64(packets_down, scale) as i64,
-        packets_up: scale_u64_by_f64(packets_up, scale) as i64,
-        // lqos-74t.2.4 (Root cause B): the shaper denominator is the BASE-EXACT
-        // by_ip TCP-packet sum — the SAME source + down-only convention as the
-        // numerator (`tcp_retransmits.down`/`.up`, from `by_ip[*].tcp_retransmits`).
-        // `min_max_median_tcp_retransmits()` sums `by_ip[*].tcp_packets` into
-        // `tcp_down`/`tcp_up` in that same loop
-        // (throughput_tracker/mod.rs:1340-1343), so retransmits/tcp_packets is a
-        // same-base ratio.  (The kernel `THROUGHPUT_TRACKER.*` stores are never
-        // written on a bridge box; the per-FLOW
-        // `snapshot.protocol_packets_per_second.tcp` split is a DIFFERENT
-        // source/convention and MUST NOT be mixed in here — it would skew the %.)
-        tcp_packets_down: scale_u64_by_f64(tcp_retransmits.tcp_down, scale) as i64,
-        tcp_packets_up: scale_u64_by_f64(tcp_retransmits.tcp_up, scale) as i64,
-        udp_packets_down: 0,
-        udp_packets_up: 0,
-        icmp_packets_down: 0,
-        icmp_packets_up: 0,
+        packets_down: packet_fields.packets.down as i64,
+        packets_up: packet_fields.packets.up as i64,
+        tcp_packets_down: packet_fields.tcp_packets.down as i64,
+        tcp_packets_up: packet_fields.tcp_packets.up as i64,
+        udp_packets_down: packet_fields.udp_packets.down as i64,
+        udp_packets_up: packet_fields.udp_packets.up as i64,
+        icmp_packets_down: packet_fields.icmp_packets.down as i64,
+        icmp_packets_up: packet_fields.icmp_packets.up as i64,
         max_rtt,
         min_rtt,
         median_rtt,
@@ -274,7 +668,7 @@ fn submit_bridge_throughput_stats(
     }) {
         warn!("Error sending message to LTS2. {e:?}");
     }
-    if let Err(e) = crate::lts2_sys::flow_count(now, snapshot.active_flow_ips.len() as u64) {
+    if let Err(e) = crate::lts2_sys::flow_count(now, lts_flow_count(&snapshot)) {
         debug!("Error sending message to LTS2. {e:?}");
     }
 
@@ -306,20 +700,7 @@ fn submit_bridge_throughput_stats(
             continue; // crazy values: skip, matching the kernel guard
         }
         let sample = row.tcp_retransmit_sample;
-        circuit_throughput.push(crate::lts2_sys::shared_types::CircuitThroughput {
-            timestamp: now,
-            circuit_hash,
-            download_bytes: scale_u64_by_f64(row.shaped_bytes_per_second.down, scale),
-            upload_bytes: scale_u64_by_f64(row.shaped_bytes_per_second.up, scale),
-            packets_down: 0,
-            packets_up: 0,
-            tcp_packets_down: scale_u64_by_f64(sample.down.packets.get(), scale),
-            tcp_packets_up: scale_u64_by_f64(sample.up.packets.get(), scale),
-            udp_packets_down: 0,
-            udp_packets_up: 0,
-            icmp_packets_down: 0,
-            icmp_packets_up: 0,
-        });
+        circuit_throughput.push(bridge_circuit_throughput_row(now, circuit_hash, row, scale));
         let retransmits_down = sample.down.retransmits.get();
         let retransmits_up = sample.up.retransmits.get();
         if retransmits_down != 0 || retransmits_up != 0 {
@@ -402,11 +783,15 @@ fn submit_bridge_throughput_stats(
         warn!("Error sending message to LTS2.");
     }
 
-    // Per-site throughput / retransmits / RTT from the tree live-view.
+    // Per-site throughput / retransmits / RTT from the tree live-view, and the
+    // per-site CAKE rows (a descendant rollup of the per-circuit queue deltas —
+    // the bridge has no per-site qdisc; see `rollup_node_totals`).
     if let Some(view) = crate::bridge_analytics::tree_live_view() {
         let mut site_throughput: Vec<crate::lts2_sys::shared_types::SiteThroughput> = Vec::new();
         let mut site_retransmits: Vec<crate::lts2_sys::shared_types::SiteRetransmits> = Vec::new();
         let mut site_rtt: Vec<crate::lts2_sys::shared_types::SiteRtt> = Vec::new();
+        let mut site_cake_drops: Vec<crate::lts2_sys::shared_types::SiteCakeDrops> = Vec::new();
+        let mut site_cake_marks: Vec<crate::lts2_sys::shared_types::SiteCakeMarks> = Vec::new();
         // `lqos-74t.56` instrument (removal gate 2026-12-31, DRIVER-owned): the
         // SiteRetransmits gap. One cold-path line per collation. It proves
         // whether a non-zero SITE idx exists in the live view (not a sample),
@@ -439,38 +824,13 @@ fn submit_bridge_throughput_stats(
                 if let Some(tp) = view.current_throughput.get(&idx)
                     && (tp.down != 0 || tp.up != 0)
                 {
-                    site_throughput.push(crate::lts2_sys::shared_types::SiteThroughput {
-                        timestamp: now,
+                    site_throughput.push(bridge_site_throughput_row(
+                        now,
                         site_hash,
-                        download_bytes: scale_u64_by_f64(tp.down, scale),
-                        upload_bytes: scale_u64_by_f64(tp.up, scale),
-                        packets_down: 0,
-                        packets_up: 0,
-                        // lqos-74t.2.4 (Root cause B): the per-node TCP packet
-                        // counts the tree live-view carries —
-                        // `current_tcp_retransmit_packets`, written in the tree
-                        // roll-up (bridge_analytics/mod.rs:1903-1905:
-                        // `packets.i += row.tcp_retransmit_sample.<dir>.packets`),
-                        // from the SAME loop that writes the numerator's
-                        // `current_retransmits` ⇒ a base-exact site ratio.  (v2's
-                        // `network_json.rs::add_retransmit_cycle` is DEAD in v3 —
-                        // no production caller.)  0 only when this node has no
-                        // view entry.
-                        packets_tcp_down: view
-                            .current_tcp_retransmit_packets
-                            .get(&idx)
-                            .map(|(down, _up)| scale_u64_by_f64(*down, scale))
-                            .unwrap_or(0),
-                        packets_tcp_up: view
-                            .current_tcp_retransmit_packets
-                            .get(&idx)
-                            .map(|(_down, up)| scale_u64_by_f64(*up, scale))
-                            .unwrap_or(0),
-                        packets_udp_down: 0,
-                        packets_udp_up: 0,
-                        packets_icmp_down: 0,
-                        packets_icmp_up: 0,
-                    });
+                        *tp,
+                        site_packet_series(&view, idx),
+                        scale,
+                    ));
                 }
                 if let Some((down, up)) = view.current_retransmits.get(&idx)
                     && (*down != 0 || *up != 0)
@@ -506,6 +866,40 @@ fn submit_bridge_throughput_stats(
                         site_hash,
                         median_rtt: median,
                     });
+                }
+            }
+            // `insight-g5`: per-site CAKE on the bridge path. The bridge has no
+            // per-site qdisc, so these rows are a DESCENDANT ROLLUP: each
+            // circuit's queue-interval drops/marks are summed into its parent
+            // node and every ancestor — the sum of descendant leaf drops/marks,
+            // never a site qdisc's own counter.
+            if queue_metrics_available {
+                let node_names: Vec<&str> = nodes.iter().map(|node| node.name.as_str()).collect();
+                let parents_by_node: Vec<Vec<usize>> =
+                    nodes.iter().map(|node| node.parents.clone()).collect();
+                // `circuit_parent_node_by_id` is the applied (effective)
+                // attribution the tree view joins on; the queue summary keys its
+                // rows by `hash_to_i64(circuit_id)`, the same hash the per-circuit
+                // CAKE rows are emitted under.
+                let circuit_parents = crate::bridge_analytics::circuit_parent_node_by_id();
+                // ONE delta per circuit: `iterate_queues` yields each circuit's
+                // interval difference once, so no leaf can be counted twice.
+                let mut queue_deltas: Vec<(i64, DownUpOrder<u64>, DownUpOrder<u64>)> = Vec::new();
+                ALL_QUEUE_SUMMARY.iterate_queues(|circuit_hash, drops, marks| {
+                    queue_deltas.push((circuit_hash, *drops, *marks));
+                });
+                let deltas = circuit_deltas_by_node(&node_names, &circuit_parents, &queue_deltas);
+                for (idx, drops, marks) in rollup_node_totals(&parents_by_node, &deltas) {
+                    let Some(node) = nodes.get(idx) else {
+                        continue;
+                    };
+                    let (drops_row, marks_row) = site_cake_rows(now, &node.name, drops, marks);
+                    if let Some(row) = drops_row {
+                        site_cake_drops.push(row);
+                    }
+                    if let Some(row) = marks_row {
+                        site_cake_marks.push(row);
+                    }
                 }
             }
         });
@@ -560,6 +954,16 @@ fn submit_bridge_throughput_stats(
         if !site_rtt.is_empty() && crate::lts2_sys::site_rtt(&site_rtt).is_err() {
             warn!("Error sending message to LTS2.");
         }
+        if !site_cake_drops.is_empty()
+            && crate::lts2_sys::site_cake_drops(&site_cake_drops).is_err()
+        {
+            warn!("Error sending message to LTS2.");
+        }
+        if !site_cake_marks.is_empty()
+            && crate::lts2_sys::site_cake_marks(&site_cake_marks).is_err()
+        {
+            warn!("Error sending message to LTS2.");
+        }
     }
 
     // Shaper utilization (unchanged cadence/threshold).
@@ -568,11 +972,9 @@ fn submit_bridge_throughput_stats(
         if system_usage_actor.send(tx).is_ok()
             && let Ok(reply) = rx.blocking_recv()
         {
-            let avg_cpu = reply.cpu_usage.iter().sum::<u32>() as f32 / reply.cpu_usage.len() as f32;
-            let peak_cpu: u32 = reply.cpu_usage.iter().copied().sum();
+            let (avg_cpu, peak_cpu) = cpu_utilization_summary(&reply.cpu_usage);
             let memory = reply.ram_used as f32 / reply.total_ram as f32;
-            if let Err(e) = crate::lts2_sys::shaper_utilization(now, avg_cpu, peak_cpu as f32, memory)
-            {
+            if let Err(e) = crate::lts2_sys::shaper_utilization(now, avg_cpu, peak_cpu, memory) {
                 warn!("Error sending message to LTS2: {e:?}");
             }
         }
@@ -609,6 +1011,30 @@ fn median_f32(values: &[f32]) -> Option<f32> {
     } else {
         Some((sorted[midpoint - 1] + sorted[midpoint]) / 2.0)
     }
+}
+
+/// Builds the Insight allow/ignore IP policy lists from an already-loaded
+/// config.
+///
+/// PURE: reads only `config` — no I/O, no globals, no allocation beyond the
+/// returned clones. Returns `(allow, ignore)` where `allow` is
+/// `ip_ranges.allow_subnets` verbatim and `ignore` is
+/// `ip_ranges.ignore_subnets` followed by the `[flows]` do-not-track CIDRs
+/// (the v2 "Do-Not-Track Subnets" set — §`lqos-74t.31` W1), in that order.
+/// Entries are never deduplicated, normalized, or reordered here: the returned
+/// lists are exactly the configured order and spelling. The ingest queue drops
+/// exact-string repeats within a session
+/// (`lts2_client/ingestor/message_queue`), so the SHIPPED payload is the
+/// first-seen SET of these lists and can be SHORTER than them. Its order is the
+/// queue's drain order — reverse of the enqueue order, because `general_queue`
+/// is a LIFO `pop()` drain (`general.rs add_general`) — not the configured
+/// order returned here.
+fn lts_ip_policy_lists(config: &lqos_config::Config) -> (Vec<String>, Vec<String>) {
+    let mut ignore = config.ip_ranges.ignore_subnets.clone();
+    if let Some(flows) = config.flows.as_ref() {
+        ignore.extend(flows.do_not_track_cidrs().iter().cloned());
+    }
+    (config.ip_ranges.allow_subnets.clone(), ignore)
 }
 
 pub(crate) fn submit_throughput_stats(
@@ -658,6 +1084,18 @@ pub(crate) fn submit_throughput_stats(
 
     if !crate::lts2_sys::can_submit_long_term_stats() {
         return;
+    }
+
+    // `insight-g9`: the allow/ignore policy lists are idempotent, session-level
+    // registrations, so they are emitted once per submission — ABOVE the bridge
+    // early return, so BOTH dataplane paths send them. This previously lived in
+    // the hash-gated topology push (`submit_topology_to_lts_if_changed`), which
+    // fired only on a topology change even though v2.2 sent them every tick.
+    // The ingest queue drops repeats per session (`message_queue/general.rs`), so
+    // a per-tick emit cannot bloat the session.
+    let (allow_subnets, ignore_subnets) = lts_ip_policy_lists(config.as_ref());
+    if let Err(e) = crate::lts2_sys::ip_policies(&allow_subnets, &ignore_subnets) {
+        debug!("Error sending message to LTS2. {e:?}");
     }
 
     // 3a LTS repoint: on a bridge box every payload comes from the actor's
@@ -1097,13 +1535,10 @@ pub(crate) fn submit_throughput_stats(
             if system_usage_actor.send(tx).is_ok()
                 && let Ok(reply) = rx.blocking_recv()
             {
-                let avg_cpu =
-                    reply.cpu_usage.iter().sum::<u32>() as f32 / reply.cpu_usage.len() as f32;
-                let peak_cpu: u32 = reply.cpu_usage.iter().copied().sum();
+                let (avg_cpu, peak_cpu) = cpu_utilization_summary(&reply.cpu_usage);
                 let memory = reply.ram_used as f32 / reply.total_ram as f32;
 
-                if let Err(e) =
-                    crate::lts2_sys::shaper_utilization(now, avg_cpu, peak_cpu as f32, memory)
+                if let Err(e) = crate::lts2_sys::shaper_utilization(now, avg_cpu, peak_cpu, memory)
                 {
                     warn!("Error sending message to LTS2: {e:?}");
                 }
@@ -1178,8 +1613,8 @@ fn topology_hash_changed(stored_hash: i64, new_hash: i64) -> bool {
 
 static LTS2_HASH: AtomicI64 = AtomicI64::new(0);
 
-/// 3b (rev 846): push the Insight topology (`network_tree`, `shaped_devices`,
-/// and IP policies) when the combined devices/network hash changed. Shared by
+/// 3b (rev 846): push the Insight topology (`network_tree` and
+/// `shaped_devices`) when the combined devices/network hash changed. Shared by
 /// the kernel AND bridge LTS paths: the bridge path used to return before the
 /// kernel-only topology block, so a bridge shaper never registered with the
 /// ingestor (0 time-series rows, empty Traffic Overview history) while the live
@@ -1272,17 +1707,6 @@ fn submit_topology_to_lts_if_changed(now: u64) -> bool {
         }
     }
 
-    // Send permitted IP ranges at the same time. §`lqos-74t.31` W1: the
-    // do-not-track subnets join the ignore set so hosted Insight honors them.
-    if let Ok(config) = lqos_config::load_config() {
-        let mut ignore = config.ip_ranges.ignore_subnets.clone();
-        if let Some(flows) = config.flows.as_ref() {
-            ignore.extend(flows.do_not_track_cidrs().iter().cloned());
-        }
-        if let Err(e) = crate::lts2_sys::ip_policies(&config.ip_ranges.allow_subnets, &ignore) {
-            debug!("Error sending message to LTS2. {e:?}");
-        }
-    }
     true
 }
 
@@ -1351,6 +1775,28 @@ mod tests {
         assert_eq!(rate_for_submission(100.5), 101);
         assert_eq!(rate_for_submission(1000.2), 1000);
         assert_eq!(rate_for_submission(1000.8), 1001);
+    }
+
+    /// `system_stats` samples are per-core percentages: an empty sample set
+    /// reads as zero rather than NaN.
+    #[test]
+    fn cpu_utilization_summary_empty_is_zero() {
+        assert_eq!(cpu_utilization_summary(&[]), (0.0, 0.0));
+    }
+
+    /// Average is the mean across cores, peak is the busiest core. A single
+    /// sampled core reports its own percent for both.
+    #[test]
+    fn cpu_utilization_summary_averages_and_peaks() {
+        assert_eq!(cpu_utilization_summary(&[10, 90, 50]), (50.0, 90.0));
+        assert_eq!(cpu_utilization_summary(&[73]), (73.0, 73.0));
+    }
+
+    /// The `peak_cpu` defect this replaces summed the cores: two half-busy
+    /// cores must report a 50% peak (one busiest core), not 100%.
+    #[test]
+    fn cpu_utilization_summary_peak_is_not_a_sum() {
+        assert_eq!(cpu_utilization_summary(&[50, 50]), (50.0, 50.0));
     }
 
     /// `lqos-74t.56` step-1: the trace's site classification must accept the
@@ -1505,6 +1951,568 @@ mod tests {
         assert!(bridge_spike_guard(0, 200_000_000, 1_000, 1_000));
     }
 
+    /// `insight-g6` (review round 2): the bridge row's packet TOTAL and
+    /// UDP/ICMP splits come from the bridge's own SENT series — the total from
+    /// the by-IP sent fold (never the pre-shaper enqueued fold), the splits
+    /// from the per-protocol sent buckets. `tcp_packets` is the
+    /// passed-through retransmit-DENOMINATOR fold, which is a per-poll COUNT
+    /// (both directions in `down`), not a rate: it is asserted as a verbatim
+    /// pass-through and deliberately NOT bounded against the SENT columns.
+    #[test]
+    fn bridge_packet_fields_read_the_sent_series_and_pass_the_tcp_denominator_through() {
+        use crate::bridge_analytics::{BridgeStatsSnapshot, IpLiveRow, ProtocolPacketRates};
+        use std::net::IpAddr;
+
+        let mut snapshot = BridgeStatsSnapshot {
+            protocol_packets_per_second: ProtocolPacketRates {
+                tcp: DownUpOrder::new(1_200, 250),
+                udp: DownUpOrder::new(600, 200),
+                icmp: DownUpOrder::new(150, 100),
+            },
+            ..BridgeStatsSnapshot::default()
+        };
+        snapshot.by_ip.insert(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1)),
+            IpLiveRow {
+                packets_sent_per_second: DownUpOrder::new(1_500, 450),
+                // A DIFFERENT series (pre-shaper enqueued demand): these fields
+                // must never read it.
+                packets_per_second: DownUpOrder::new(9_000, 9_000),
+                ..IpLiveRow::default()
+            },
+        );
+        snapshot.by_ip.insert(
+            IpAddr::V4(Ipv4Addr::new(100, 64, 0, 2)),
+            IpLiveRow {
+                packets_sent_per_second: DownUpOrder::new(500, 150),
+                ..IpLiveRow::default()
+            },
+        );
+
+        // The denominator fold is not the protocol TCP bucket and not a rate:
+        // both directions arrive folded into `down`.
+        let tcp_denominator = DownUpOrder::new(40, 0);
+        let fields = bridge_packet_fields(&snapshot, tcp_denominator, 1.0);
+
+        assert_eq!(
+            fields.packets,
+            DownUpOrder::new(2_000, 600),
+            "the total is the SENT fold (1500+500 / 450+150), not the enqueued fold"
+        );
+        assert_eq!(fields.udp_packets, DownUpOrder::new(600, 200));
+        assert_eq!(fields.icmp_packets, DownUpOrder::new(150, 100));
+        assert_eq!(
+            fields.tcp_packets, tcp_denominator,
+            "tcp is the passed-through denominator fold, per-poll and down-folded"
+        );
+        assert_ne!(
+            fields.tcp_packets, snapshot.protocol_packets_per_second.tcp,
+            "the per-flow TCP bucket must never replace the denominator"
+        );
+
+        let idle =
+            bridge_packet_fields(&BridgeStatsSnapshot::default(), DownUpOrder::new(0, 0), 1.0);
+        assert_eq!(idle.udp_packets, DownUpOrder::new(0, 0));
+        assert_eq!(idle.icmp_packets, DownUpOrder::new(0, 0));
+        assert_eq!(idle.tcp_packets, DownUpOrder::new(0, 0));
+    }
+
+    /// `insight-g13`/`insight-g24` (REV-T1): the emitted `CircuitThroughput` row
+    /// carries the circuit's SENT pps in `packets_down/up` (scaled like the byte
+    /// columns), the per-poll retransmit denominator in `tcp_packets_*`, and the
+    /// per-protocol split in `udp_packets_*`/`icmp_packets_*`. Reverting either
+    /// packet field to `0` fails its assertion.
+    #[test]
+    fn bridge_circuit_throughput_row_ships_the_circuit_packet_rate() {
+        use lqos_utils::units::TcpRetransmitSample;
+
+        let row = CircuitLiveRow {
+            shaped_bytes_per_second: DownUpOrder::new(1_250, 625),
+            sent_packets_per_second: DownUpOrder::new(900, 120),
+            udp_packets_per_second: DownUpOrder::new(90, 12),
+            icmp_packets_per_second: DownUpOrder::new(9, 3),
+            tcp_retransmit_sample: DownUpOrder {
+                down: TcpRetransmitSample::new(3, 40),
+                up: TcpRetransmitSample::new(3, 40),
+            },
+            ..Default::default()
+        };
+
+        let emitted = bridge_circuit_throughput_row(7, 42, &row, 2.0);
+        assert_eq!(emitted.timestamp, 7);
+        assert_eq!(emitted.circuit_hash, 42);
+        assert_eq!(emitted.download_bytes, 2_500, "bytes take the same scale");
+        assert_eq!(emitted.upload_bytes, 1_250);
+        assert_eq!(
+            (emitted.packets_down, emitted.packets_up),
+            (1_800, 240),
+            "the circuit's SENT pps (900/120) x scale 2 — non-zero, never a literal 0"
+        );
+        assert_eq!(
+            (emitted.tcp_packets_down, emitted.tcp_packets_up),
+            (80, 80),
+            "the per-poll retransmit denominator (40) x scale 2, unchanged in kind"
+        );
+        assert_eq!(
+            (emitted.udp_packets_down, emitted.udp_packets_up),
+            (180, 24),
+            "the circuit's UDP SENT split (90/12) x scale 2, PER DIRECTION"
+        );
+        assert_eq!(
+            (emitted.icmp_packets_down, emitted.icmp_packets_up),
+            (18, 6),
+            "the circuit's ICMP SENT split (9/3) x scale 2"
+        );
+
+        // A pre-split bridge frame carries no UDP/ICMP counters at all: the
+        // default row must emit zeros, never a fabricated split.
+        let pre_split = bridge_circuit_throughput_row(7, 43, &CircuitLiveRow::default(), 2.0);
+        assert_eq!(
+            (
+                pre_split.udp_packets_down,
+                pre_split.udp_packets_up,
+                pre_split.icmp_packets_down,
+                pre_split.icmp_packets_up,
+            ),
+            (0, 0, 0, 0),
+            "no wire counters => zero split"
+        );
+    }
+
+    /// `insight-g13`/`insight-g24` (REV-T1): the emitted `SiteThroughput` row
+    /// carries the node's packet rollup and its per-protocol split. The input is
+    /// built through `build_tree_live_view`, so the `current_packets` /
+    /// `current_udp_packets` / `current_icmp_packets` → payload wiring is what is
+    /// under test (a hand-built view would pass with the rollup deleted).
+    /// Reverting any packet field to `0` fails its assertion.
+    #[test]
+    fn bridge_site_throughput_row_ships_the_tree_packet_rollup() {
+        use crate::bridge_analytics::tree_fixtures::{
+            hold_network_json_lock, store_node, write_store_nodes,
+        };
+        use lqos_utils::units::TcpRetransmitSample;
+
+        let _network = hold_network_json_lock();
+        let _store = write_store_nodes(vec![
+            store_node("Root", vec![], None),
+            store_node("site", vec![0, 1], Some(0)),
+        ]);
+        let mut parents: FxHashMap<String, String> = FxHashMap::default();
+        parents.insert("c1".to_string(), "site".to_string());
+        let mut joined = FxHashMap::default();
+        joined.insert(
+            "c1".to_string(),
+            CircuitLiveRow {
+                shaped_bytes_per_second: DownUpOrder::new(1_250, 625),
+                sent_packets_per_second: DownUpOrder::new(900, 120),
+                udp_packets_per_second: DownUpOrder::new(90, 12),
+                icmp_packets_per_second: DownUpOrder::new(9, 3),
+                tcp_retransmit_sample: DownUpOrder {
+                    down: TcpRetransmitSample::new(3, 40),
+                    up: TcpRetransmitSample::new(3, 40),
+                },
+                ..Default::default()
+            },
+        );
+        let view = crate::bridge_analytics::build_tree_live_view_for_tests(&joined, &parents);
+        assert_eq!(view.unmatched_circuits, 0, "the fixture's parent resolves");
+
+        let site_idx = 1; // Fixture order: Root is 0, "site" is 1.
+        // REV-T1: the SAME helper the production call site uses — not a
+        // re-typed map lookup that could drift from it.
+        let series = site_packet_series(&view, site_idx);
+        assert_eq!(
+            (series.sent, series.udp, series.icmp),
+            (
+                DownUpOrder::new(900, 120),
+                DownUpOrder::new(90, 12),
+                DownUpOrder::new(9, 3)
+            ),
+            "the helper reads the site's SENT window and its protocol split"
+        );
+        assert_eq!(
+            series.tcp,
+            DownUpOrder::new(40, 40),
+            "the helper reads the per-poll denominator from the same view entry"
+        );
+        let emitted = bridge_site_throughput_row(
+            7,
+            99,
+            *view.current_throughput.get(&site_idx).expect("site rate"),
+            series,
+            2.0,
+        );
+        assert_eq!(emitted.timestamp, 7);
+        assert_eq!(emitted.site_hash, 99);
+        assert_eq!(emitted.download_bytes, 2_500);
+        assert_eq!(emitted.upload_bytes, 1_250);
+        assert_eq!(
+            (emitted.packets_down, emitted.packets_up),
+            (1_800, 240),
+            "the tree-rolled SENT pps (900/120) x scale 2 — the wiring under test"
+        );
+        assert_eq!(
+            (emitted.packets_tcp_down, emitted.packets_tcp_up),
+            (80, 80),
+            "the per-poll denominator the rollup carried (40) x scale 2"
+        );
+        assert_eq!(
+            (emitted.packets_udp_down, emitted.packets_udp_up),
+            (180, 24),
+            "the tree-rolled UDP split (90/12) x scale 2"
+        );
+        assert_eq!(
+            (emitted.packets_icmp_down, emitted.packets_icmp_up),
+            (18, 6),
+            "the tree-rolled ICMP split (9/3) x scale 2"
+        );
+
+        // A node absent from the view emits zeros, never a fabricated rate.
+        let absent = bridge_site_throughput_row(
+            7,
+            98,
+            DownUpOrder::new(1, 1),
+            site_packet_series(&view, usize::MAX),
+            1.0,
+        );
+        assert_eq!((absent.packets_down, absent.packets_up), (0, 0));
+        assert_eq!(
+            (
+                absent.packets_udp_down,
+                absent.packets_udp_up,
+                absent.packets_icmp_down
+            ),
+            (0, 0, 0),
+            "an absent node's protocol split is zero, never fabricated"
+        );
+    }
+
+    /// `insight-g5`: the join from the queue summary's `hash_to_i64(circuit_id)`
+    /// key through `circuit_parent_node_by_id` onto node indexes — the wiring the
+    /// site emit depends on. A circuit whose parent is not a node in this tree,
+    /// and a queue row for an unknown circuit, are both dropped.
+    #[test]
+    fn site_cake_join_resolves_circuits_through_their_parent_node() {
+        let node_names = ["root", "region", "ap", "leaf", "sibling"];
+        let mut circuit_parents: FxHashMap<String, String> = FxHashMap::default();
+        circuit_parents.insert("c1".to_string(), "leaf".to_string());
+        circuit_parents.insert("c2".to_string(), "sibling".to_string());
+        circuit_parents.insert("c3".to_string(), "no-such-node".to_string());
+        let c1 = (
+            hash_to_i64("c1"),
+            DownUpOrder::new(10, 1),
+            DownUpOrder::new(4, 2),
+        );
+        let c2 = (
+            hash_to_i64("c2"),
+            DownUpOrder::new(2, 2),
+            DownUpOrder::zeroed(),
+        );
+        let orphan_parent = (
+            hash_to_i64("c3"),
+            DownUpOrder::new(9, 9),
+            DownUpOrder::new(9, 9),
+        );
+        let unknown_circuit = (
+            hash_to_i64("c-not-in-the-catalog"),
+            DownUpOrder::new(7, 7),
+            DownUpOrder::new(7, 7),
+        );
+
+        let deltas = circuit_deltas_by_node(
+            &node_names,
+            &circuit_parents,
+            &[c1, c2, orphan_parent, unknown_circuit],
+        );
+
+        assert_eq!(
+            deltas,
+            vec![(3usize, c1.1, c1.2), (4usize, c2.1, c2.2)],
+            "c1 -> leaf (3), c2 -> sibling (4); the orphaned parent and the unknown circuit contribute nothing"
+        );
+    }
+
+    /// `insight-g5`: the per-site CAKE rows are a DESCENDANT ROLLUP — a circuit's
+    /// queue-interval drops/marks land on its own node AND every ancestor, each
+    /// level carrying the exact sum, and a sibling branch stays untouched.
+    #[test]
+    fn site_cake_rollup_sums_descendants_and_never_leaks_to_a_sibling() {
+        // root(0) -> region(1) -> ap(2) -> leaf(3); sibling(4) hangs off root.
+        // Self-inclusive chains, exactly the network.json `parents` shape.
+        let parents_by_node = vec![
+            vec![0],
+            vec![0, 1],
+            vec![0, 1, 2],
+            vec![0, 1, 2, 3],
+            vec![0, 4],
+        ];
+        let leaf_drops = DownUpOrder::new(10, 1);
+        let leaf_marks = DownUpOrder::new(4, 2);
+        let sibling_drops = DownUpOrder::new(2, 2);
+        let deltas = vec![
+            (3usize, leaf_drops, leaf_marks),
+            (4usize, sibling_drops, DownUpOrder::zeroed()),
+        ];
+
+        let totals = rollup_node_totals(&parents_by_node, &deltas);
+
+        let get = |idx: usize| {
+            totals
+                .iter()
+                .find(|(node, _, _)| *node == idx)
+                .map(|(_, drops, marks)| (*drops, *marks))
+                .expect("node present in the rollup")
+        };
+        for idx in 1..=3 {
+            assert_eq!(
+                get(idx),
+                (leaf_drops, leaf_marks),
+                "node {idx} carries the leaf circuit's exact drops/marks"
+            );
+        }
+        assert_eq!(
+            get(0),
+            (DownUpOrder::new(12, 3), DownUpOrder::new(4, 2)),
+            "root sums BOTH branches (10+2 / 1+2 drops, 4/2 marks)"
+        );
+        assert_eq!(
+            get(4),
+            (sibling_drops, DownUpOrder::zeroed()),
+            "the sibling carries only its own circuit"
+        );
+        assert_eq!(
+            totals.iter().map(|(idx, _, _)| *idx).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4],
+            "sorted by node index, one entry per accumulated node"
+        );
+    }
+
+    /// `insight-g5`: a circuit whose interval delta is zero contributes nothing
+    /// (kernel parity: a zero site emits no row), and an index outside the tree
+    /// cannot manufacture a node.
+    #[test]
+    fn site_cake_rollup_ignores_zero_and_out_of_range_deltas() {
+        let parents_by_node = vec![vec![0], vec![0, 1], vec![0, 1, 2]];
+        let deltas = vec![
+            (2usize, DownUpOrder::zeroed(), DownUpOrder::zeroed()),
+            (9usize, DownUpOrder::new(1, 1), DownUpOrder::new(1, 1)),
+        ];
+        assert!(
+            rollup_node_totals(&parents_by_node, &deltas).is_empty(),
+            "a zero delta and an unknown node emit no site rows"
+        );
+    }
+
+    /// `insight-g5` REV-T1 repair: the site-row EMISSION. A node whose rolled-up
+    /// totals carry non-zero drops AND marks yields both wire rows, stamped with
+    /// the node's `hash_to_i64` identity and the exact per-direction counters.
+    #[test]
+    fn site_cake_rows_emits_both_families_with_the_node_hash() {
+        let (drops, marks) = site_cake_rows(
+            1_700_000_000,
+            "site-a",
+            DownUpOrder::new(10, 1),
+            DownUpOrder::new(4, 2),
+        );
+
+        let drops = drops.expect("non-zero drops must emit a SiteCakeDrops row");
+        assert_eq!(
+            (
+                drops.timestamp,
+                drops.site_hash,
+                drops.cake_drops_down,
+                drops.cake_drops_up
+            ),
+            (1_700_000_000, hash_to_i64("site-a"), 10, 1),
+            "the drops row carries the poll timestamp, the node hash, and both directions"
+        );
+
+        let marks = marks.expect("non-zero marks must emit a SiteCakeMarks row");
+        assert_eq!(
+            (
+                marks.timestamp,
+                marks.site_hash,
+                marks.cake_marks_down,
+                marks.cake_marks_up
+            ),
+            (1_700_000_000, hash_to_i64("site-a"), 4, 2),
+            "the marks row carries the same timestamp and node hash"
+        );
+    }
+
+    /// `insight-g5` REV-T1 repair: the two families gate INDEPENDENTLY — a node
+    /// with drops but no marks emits only the drops row.
+    #[test]
+    fn site_cake_rows_emits_only_the_nonzero_family() {
+        let (drops, marks) =
+            site_cake_rows(7, "site-b", DownUpOrder::new(3, 0), DownUpOrder::zeroed());
+
+        let drops = drops.expect("non-zero drops must emit a SiteCakeDrops row");
+        assert_eq!((drops.cake_drops_down, drops.cake_drops_up), (3, 0));
+        assert!(
+            marks.is_none(),
+            "zero marks must not manufacture a SiteCakeMarks row"
+        );
+    }
+
+    /// `insight-g5` REV-T1 repair: an oversized counter CLAMPS to `u32::MAX`; a
+    /// truncating cast would wrap it to zero and report a busy site as idle.
+    #[test]
+    fn site_cake_rows_clamps_oversized_counters() {
+        let over = u64::from(u32::MAX) + 1;
+        let (drops, marks) = site_cake_rows(
+            7,
+            "site-c",
+            DownUpOrder::new(over, u64::MAX),
+            DownUpOrder::new(u64::MAX, over),
+        );
+
+        let drops = drops.expect("non-zero drops must emit a SiteCakeDrops row");
+        assert_eq!(
+            (drops.cake_drops_down, drops.cake_drops_up),
+            (u32::MAX, u32::MAX),
+            "drops clamp, never wrap"
+        );
+        let marks = marks.expect("non-zero marks must emit a SiteCakeMarks row");
+        assert_eq!(
+            (marks.cake_marks_down, marks.cake_marks_up),
+            (u32::MAX, u32::MAX),
+            "marks clamp, never wrap"
+        );
+    }
+
+    /// `insight-g5` REV-T1 repair: kernel parity — a node with no drops and no
+    /// marks emits neither row.
+    #[test]
+    fn site_cake_rows_emits_nothing_for_zero_totals() {
+        let (drops, marks) =
+            site_cake_rows(7, "site-d", DownUpOrder::zeroed(), DownUpOrder::zeroed());
+        assert!(
+            drops.is_none() && marks.is_none(),
+            "a zero site must emit no CAKE rows at all"
+        );
+    }
+
+    /// `insight-g5` REV-T1 repair: the site CAKE rows are EMITTED — a POSITION
+    /// and CONTENT guard, not a token count. The emit block needs a live bridge
+    /// snapshot, network.json and the LTS channel, so a source-position guard is
+    /// the only cheap way to pin the production path (the same reasoning as the
+    /// `insight-g9` REV-T1 emit-ordering guard above). It pins, in the ONE
+    /// brace-matched `queue_metrics_available` block that follows the per-site
+    /// CAKE comment:
+    /// - the builder call, with `drops` before `marks` (a transposed argument
+    ///   list loses the token and fails),
+    /// - the call INSIDE that gate (moving it out removes it from the block and
+    ///   fails),
+    /// - both pushes, bound to the matching family and in drops-then-marks order
+    ///   (deleting a push, or swapping the `Some(row) = …` bindings, fails).
+    #[test]
+    fn site_cake_emit_calls_the_tested_builder() {
+        /// The brace-matched body of the block that starts at `start` (an
+        /// `if … {`), so an assertion cannot drift into a neighbouring block.
+        fn block_body(source: &str, start: usize) -> &str {
+            let mut depth = 0usize;
+            for (offset, ch) in source[start..].char_indices() {
+                match ch {
+                    '{' => depth += 1,
+                    '}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return &source[start..start + offset];
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            panic!("unbalanced braces around the site CAKE emit block");
+        }
+
+        let source = include_str!("stats_submission.rs");
+        let production = &source[..source.find("\nmod tests {").expect("test module present")];
+        let marker = production
+            .find("`insight-g5`: per-site CAKE on the bridge path")
+            .expect("the per-site CAKE comment is present");
+        let gate = marker
+            + production[marker..]
+                .find("if queue_metrics_available {")
+                .expect("the site CAKE emit is gated on queue metrics");
+        let body = block_body(production, gate);
+
+        let call = body
+            .find("site_cake_rows(now, &node.name, drops, marks)")
+            .expect("the gated emit must call the tested builder with drops then marks");
+        let after_call = &body[call..];
+        let drops_binding = after_call
+            .find("Some(row) = drops_row")
+            .expect("the drops row must be bound");
+        let drops_push = after_call
+            .find("site_cake_drops.push(row)")
+            .expect("the drops row must be pushed");
+        let marks_binding = after_call
+            .find("Some(row) = marks_row")
+            .expect("the marks row must be bound");
+        let marks_push = after_call
+            .find("site_cake_marks.push(row)")
+            .expect("the marks row must be pushed");
+        assert!(
+            drops_binding < drops_push && drops_push < marks_binding && marks_binding < marks_push,
+            "the emit pushes the drops row then the marks row, each from its own binding"
+        );
+    }
+
+    /// `insight-g10`: the emit uses the TRACKED flow count from the wire, not
+    /// the exported row/IP count — the subscription has more flows than
+    /// subscribers, and the row list is capped.
+    #[test]
+    fn lts_flow_count_prefers_the_wire_count() {
+        let snapshot = BridgeStatsSnapshot {
+            active_flow_count: 900,
+            active_flow_ips: (1..=5)
+                .map(|last| std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            lts_flow_count(&snapshot),
+            900,
+            "the pre-truncation tracked count wins over the 5 exported subscriber IPs"
+        );
+    }
+
+    /// `insight-g10`: an OLDER bridge sends no count (decoded 0), so the series
+    /// falls back to the pre-g10 IP count — never a silent zero.
+    #[test]
+    fn lts_flow_count_falls_back_to_the_ip_count_for_an_old_bridge() {
+        let snapshot = BridgeStatsSnapshot {
+            active_flow_count: 0,
+            active_flow_ips: (1..=5)
+                .map(|last| std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, last)))
+                .collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            lts_flow_count(&snapshot),
+            5,
+            "an absent wire count keeps the subscriber-IP count, not 0"
+        );
+    }
+
+    /// `insight-g10`: the EMIT must call `lts_flow_count`, not a mirrored
+    /// expression — the review pattern that bounced the last two units. The emit
+    /// block needs a live bridge snapshot and the LTS channel, so a
+    /// source-position guard pins the call (precedent:
+    /// `site_cake_emit_calls_the_tested_builder`).
+    #[test]
+    fn flow_count_emit_calls_the_tested_helper() {
+        let source = include_str!("stats_submission.rs");
+        let production = &source[..source.find("\nmod tests {").expect("test module present")];
+        assert_eq!(
+            production.matches("lts_flow_count").count(),
+            2,
+            "exactly one definition plus one production call site (the bridge emit)"
+        );
+    }
+
     /// 3b rev 846: the topology push fires only on a hash change (startup
     /// included) and is silent on unchanged collation ticks.
     #[test]
@@ -1528,6 +2536,129 @@ mod tests {
         assert!(
             !lts_flush_after(false),
             "a skipped/suppressed submission must not flush"
+        );
+    }
+
+    /// `insight-g9`: the allow set passes through verbatim, and the ignore set
+    /// is `ip_ranges.ignore_subnets` followed by the `[flows]` do-not-track
+    /// CIDRs in that order, with duplicates preserved (no dedupe).
+    #[test]
+    fn lts_ip_policy_lists_keeps_allow_and_appends_do_not_track() {
+        let mut config = lqos_config::Config::default();
+        config.ip_ranges.allow_subnets = vec!["100.64.0.0/10".to_string()];
+        config.ip_ranges.ignore_subnets =
+            vec!["192.168.0.0/16".to_string(), "10.99.0.0/16".to_string()];
+        config.flows = Some(
+            serde_json::from_value(serde_json::json!({
+                "netflow_enabled": false,
+                "netflow_port": null,
+                "netflow_ip": null,
+                "netflow_version": null,
+                // Deliberately repeats an `ignore_subnets` entry: the policy
+                // payload must not dedupe it.
+                "do_not_track_subnets": ["203.0.113.0/24", "192.168.0.0/16"],
+            }))
+            .expect("[flows] do-not-track fixture must deserialize"),
+        );
+
+        let (allow, ignore) = lts_ip_policy_lists(&config);
+
+        assert_eq!(allow, vec!["100.64.0.0/10".to_string()]);
+        assert_eq!(
+            ignore,
+            vec![
+                "192.168.0.0/16".to_string(),
+                "10.99.0.0/16".to_string(),
+                "203.0.113.0/24".to_string(),
+                "192.168.0.0/16".to_string(),
+            ],
+            "ignore_subnets first, then do-not-track CIDRs; duplicates kept"
+        );
+    }
+
+    /// `insight-g9`: a `[flows]` section without do-not-track CIDRs leaves the
+    /// ignore set exactly as `ip_ranges.ignore_subnets` configured it.
+    #[test]
+    fn lts_ip_policy_lists_flows_without_do_not_track_does_not_widen_ignore() {
+        let mut config = lqos_config::Config::default();
+        config.ip_ranges.ignore_subnets = vec!["192.0.2.0/24".to_string()];
+        config.flows = Some(
+            serde_json::from_value(serde_json::json!({
+                "netflow_enabled": true,
+                "netflow_port": 2055,
+                "netflow_ip": "192.0.2.10",
+                "netflow_version": 9,
+                "do_not_track_subnets": null,
+            }))
+            .expect("[flows] fixture must deserialize"),
+        );
+
+        let (_, ignore) = lts_ip_policy_lists(&config);
+
+        assert_eq!(ignore, vec!["192.0.2.0/24".to_string()]);
+    }
+
+    /// `insight-g9`: a config with neither list configured yields empty policy
+    /// vectors.
+    #[test]
+    fn lts_ip_policy_lists_is_empty_when_nothing_is_configured() {
+        let mut config = lqos_config::Config::default();
+        config.ip_ranges.allow_subnets.clear();
+        config.ip_ranges.ignore_subnets.clear();
+
+        let (allow, ignore) = lts_ip_policy_lists(&config);
+
+        assert!(allow.is_empty());
+        assert!(ignore.is_empty());
+    }
+
+    /// `insight-g9` REV-T1 (round 3): the per-submission policy emit must stay
+    /// ABOVE the dataplane dispatch gate (a bridge box never reaches the kernel
+    /// tail) and below the config/license gates. The search is restricted to
+    /// the PRE-test source and anchored on the emit's call-site-unique needle,
+    /// so this test's own body (which quotes the gate) can neither make the
+    /// guard pass vacuously nor satisfy it on a decoy. The dispatch ordering
+    /// also keeps the emit out of the hash-gated `submit_topology_to_lts_if_changed`
+    /// body, which sits after the gate in this file. Pinning emitted ORDER live
+    /// needs a config, an ingest channel and a shaper; a source-position guard
+    /// is the only cheap way to pin an ordering property.
+    #[test]
+    fn ip_policies_emit_stays_above_the_dataplane_dispatch() {
+        let source = include_str!("stats_submission.rs");
+        let pre_test = source
+            .split("#[cfg(test)]")
+            .next()
+            .expect("split always yields the pre-test prefix");
+        assert!(
+            pre_test.len() < source.len(),
+            "the pre-test slice must exclude the test body"
+        );
+
+        let emit_offsets: Vec<usize> = pre_test
+            .match_indices("crate::lts2_sys::ip_policies(&allow_subnets")
+            .map(|(offset, _)| offset)
+            .collect();
+        assert_eq!(
+            emit_offsets.len(),
+            1,
+            "the policy emit call site must occur exactly once in the non-test source"
+        );
+        let emit = emit_offsets[0];
+
+        let submit = pre_test
+            .find("pub(crate) fn submit_throughput_stats(")
+            .expect("submission entry point present");
+        assert!(
+            emit > submit,
+            "the policy emit must live inside the submission entry point"
+        );
+
+        let dispatch = pre_test
+            .find("if crate::bridge_analytics::is_active() {")
+            .expect("dataplane dispatch gate present");
+        assert!(
+            emit < dispatch,
+            "the policy emit must precede the bridge/kernel dispatch gate"
         );
     }
 }

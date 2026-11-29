@@ -89,6 +89,21 @@ pub fn compile_dataplane_transaction_with_sqm(
                 circuit: circuit.circuit_id.clone(),
             });
         }
+        // lqos-74t.207.3 (`vxlan+ip`): the VNI-scoped subscriber prefixes
+        // compile to `MapTunnelPrefix` ONLY — never a global `Map`, where the
+        // same /24 reused by two MDUs would collide.
+        if let Some(scope) = &circuit.tunnel_prefixes {
+            for cidr in &scope.prefixes {
+                if let Some((prefix_len, ip)) = parse_cidr(cidr) {
+                    mapping_ops.push(DataplaneMappingOp::MapTunnelPrefix {
+                        vni: scope.vni,
+                        prefix_len,
+                        ip,
+                        circuit: circuit.circuit_id.clone(),
+                    });
+                }
+            }
+        }
         // Phase C S2: the vlan / mpls identities compile to their exact-match
         // ops (the modes are mutually exclusive per circuit; the classifier
         // fronts key on them).

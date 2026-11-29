@@ -86,6 +86,7 @@ RUSTPROGS=(
   libreqos-power-profile
   uisp_integration
   lqos_overrides
+  lqos_convert_tunnel_circuits
 )
 
 ####################################################
@@ -100,6 +101,7 @@ RUSTPROGS=(
 BRIDGE_PKG="${BRIDGE_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}/packaging"
 for f in systemd/libreqos-lqosd.service systemd/libreqos-setup.service \
          systemd/libreqos-power.service systemd/libreqos-hugepages-numa.service \
+         systemd/libreqos-bridge-boot.path systemd/libreqos-bridge-boot.service \
          libexec/libreqos-hugepages-numa \
          libexec/libreqos-setup-check libexec/libreqos-support-bundle \
          libexec/libreqos-api-legacy-cleanup libexec/libreqos-v3-rollback \
@@ -175,7 +177,8 @@ cargo build --release \
   -p uisp_integration \
   -p lqos_python \
   -p lqos_overrides \
-  -p lqos_topology
+  -p lqos_topology \
+  -p lqos_topology_compile
 popd > /dev/null || exit
 
 # The dataplane (bridge_rs + its DPDK closure + the EAL PMDs) is NOT built or
@@ -398,6 +401,13 @@ if [ -e /etc/systemd/system/libreqos-hugepages-numa.service ]; then
   /bin/systemctl enable libreqos-hugepages-numa.service 2>/dev/null || true
 fi
 
+# Boot-gate recovery (card setup_bound_ports_and_boot_gate 4b): the path unit
+# restarts a gate-failed, ENABLED bridge when the transaction is written. Its
+# helper never touches a running, stopped, or disabled bridge.
+if [ -e /etc/systemd/system/libreqos-bridge-boot.path ]; then
+  /bin/systemctl enable --now libreqos-bridge-boot.path 2>/dev/null || true
+fi
+
 # There is no API unit and no API binary any more: the API is a library inside
 # lqosd. The FILES below are the only thing left to sweep, and they belong to
 # the unofficially-installed world: the floating `api3.zip` fetch (via the old
@@ -457,8 +467,8 @@ EOF
 cat <<EOF > postrm
 #!/bin/bash
 set +e
-/bin/systemctl stop libreqos-bridge libreqos-lqosd libreqos-scheduler libreqos-setup libreqos-power libreqos-hugepages-numa || true
-/bin/systemctl disable libreqos-bridge libreqos-lqosd libreqos-scheduler libreqos-setup libreqos-power libreqos-hugepages-numa || true
+/bin/systemctl stop libreqos-bridge libreqos-lqosd libreqos-scheduler libreqos-setup libreqos-power libreqos-hugepages-numa libreqos-bridge-boot.path || true
+/bin/systemctl disable libreqos-bridge libreqos-lqosd libreqos-scheduler libreqos-setup libreqos-power libreqos-hugepages-numa libreqos-bridge-boot.path || true
 # A legacy `libreqos-api.service` is removed by the postinst's cleanup helper on
 # the next install/upgrade; nothing here depends on it existing.
 /bin/rm -f /etc/systemd/system/lqos_netplan_helper.service || true
@@ -693,6 +703,8 @@ install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-setup.service"  "$DPKG_DIR/etc/
 install -D -m 0755 "$LQOS_DIR/bin/libreqos-power-profile"        "$DPKG_DIR/usr/libexec/libreqos/libreqos-power-profile"
 install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-power.service"  "$DPKG_DIR/etc/systemd/system/libreqos-power.service"
 install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-hugepages-numa.service"  "$DPKG_DIR/etc/systemd/system/libreqos-hugepages-numa.service"
+install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-bridge-boot.path"     "$DPKG_DIR/etc/systemd/system/libreqos-bridge-boot.path"
+install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-bridge-boot.service"  "$DPKG_DIR/etc/systemd/system/libreqos-bridge-boot.service"
 install -D -m 0755 "$BRIDGE_PKG/libexec/libreqos-hugepages-numa"  "$DPKG_DIR/usr/libexec/libreqos-hugepages-numa"
 mkdir -p "$DPKG_DIR/usr/bin"
 ln -sf /usr/libexec/libreqos/libreqos-power-profile "$DPKG_DIR/usr/bin/libreqos-power-profile"

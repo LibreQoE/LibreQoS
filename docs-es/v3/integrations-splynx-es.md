@@ -16,7 +16,7 @@ Use esta integración cuando Splynx sea su fuente de verdad CRM/NMS.
 
 Base recomendada:
 
-- `strategy = "ap_only"` (menos confusión inicial)
+- `topology.compile_mode = "ap_site"` (valor predeterminado recomendado)
 - `enable_splynx = true`
 - `network.json` queda reservado para despliegues DIY o manuales
 

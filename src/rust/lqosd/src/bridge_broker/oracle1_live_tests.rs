@@ -664,6 +664,14 @@ fn map_identity(op: &DataplaneMappingOp) -> String {
         DataplaneMappingOp::Del { prefix_len, ip } => format!("prefix:{prefix_len}:{ip}"),
         DataplaneMappingOp::MapTunnel { vni, vlan, .. } => format!("tunnel:{vni}:{vlan}"),
         DataplaneMappingOp::DelTunnel { vni, vlan } => format!("tunnel:{vni}:{vlan}"),
+        DataplaneMappingOp::MapTunnelPrefix {
+            vni, prefix_len, ip, ..
+        } => format!("tunnel_prefix:{vni}:{prefix_len}:{ip}"),
+        DataplaneMappingOp::DelTunnelPrefix {
+            vni,
+            prefix_len,
+            ip,
+        } => format!("tunnel_prefix:{vni}:{prefix_len}:{ip}"),
         DataplaneMappingOp::MapVlan { vlan, .. } => format!("vlan:{vlan}"),
         DataplaneMappingOp::DelVlan { vlan } => format!("vlan:{vlan}"),
         DataplaneMappingOp::MapMpls { label, .. } => format!("mpls:{label}"),

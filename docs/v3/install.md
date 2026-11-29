@@ -77,6 +77,39 @@ The setup wizard picks the NIC pair, writes the rates to
 `/etc/libreqos/lqos.conf`, and starts the services. Then
 {ref}`verify the install <v3-verify>`.
 
+### First-run `lqos_setup` walkthrough
+
+Inside `sudo lqos_setup tui`, complete these screens in order before saving:
+
+1. **Bridge / Network Mode:** Choose two-port inline bridge or single-interface
+   on-a-stick trunk (with `lan_vlan` / `wan_vlan`).
+2. **Interfaces:** Pick the Internet-facing (`to_internet`) and
+   subscriber-facing (`to_network`) DPDK ports. Never select the management NIC.
+3. **Link Rates:** Enter your root download and upload capacity in Mbps.
+4. **Allowed IP Ranges:** Confirm the subscriber IPv4/IPv6 prefixes to shape.
+5. **Users:** Create your initial Node Manager admin account. (Optional Caddy
+   HTTPS is configured afterward in the WebUI under **Configuration → SSL
+   Setup**.)
+6. **Save & Activate:** Writes `/etc/libreqos/lqos.conf`, generates
+   `/etc/libreqos/bridge.env.d/50-ports.conf`, binds the dataplane NICs to DPDK,
+   and starts the v3 services.
+
+Useful non-TUI subcommands for inspection and automation:
+
+- `sudo lqos_setup ports-plan --wan <WAN_BDF> --lan <LAN_BDF> --dry-run` —
+  preview worker count and port plan (for example `0000:01:00.0`).
+- `sudo lqos_setup bind-nics --unbind` — release bound DPDK ports back to their
+  original kernel drivers (stops shaping).
+- `sudo lqos_setup power-apply --dry-run` — inspect the CPU power profile plan.
+
+### Package lifecycle and updates
+
+- Always upgrade `libreqos-preflight`, `libreqos`, and `libreqos-dataplane`
+  together at the exact same version.
+- Disable unattended automatic upgrades for `libreqos*` packages on production
+  shapers (or pin versions) so dataplane restarts only happen during planned
+  maintenance windows with traffic drained to your bypass path.
+
 (v3-verify)=
 ## Verify
 

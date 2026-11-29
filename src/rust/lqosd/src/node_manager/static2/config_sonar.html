@@ -35,7 +35,11 @@
 
             <div class="mb-3">
                 <label for="snmpCommunity" class="form-label" data-i18n="config.sonar.snmp_community">SNMP Community</label>
-                <input type="text" class="form-control" id="snmpCommunity" value="public">
+                <div class="input-group">
+                    <input type="password" class="form-control" id="snmpCommunity" autocomplete="new-password">
+                    <button type="button" class="btn btn-outline-secondary" id="clearSnmpCommunity" data-i18n="common.action.clear">Clear</button>
+                </div>
+                <div class="form-text" id="snmpCommunityStatus"></div>
                 <div class="form-text" data-i18n="config.sonar.snmp_community_help">SNMP community string for device polling</div>
             </div>
 
@@ -65,8 +69,8 @@
 
             <div class="mb-3">
                 <label class="form-label" data-i18n="config.sonar.rate_overrides">Recurring Service Rate Overrides</label>
-                <div class="table-responsive">
-                    <table class="table table-sm align-middle">
+                <div class="table-responsive lqos-table-wrap">
+                    <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
                         <thead>
                             <tr>
                                 <th scope="col" data-i18n="config.sonar.rates.enabled">Enabled</th>

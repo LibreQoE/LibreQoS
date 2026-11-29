@@ -10,6 +10,7 @@
 #![deny(clippy::unwrap_used)]
 #![warn(missing_docs)]
 pub mod authentication;
+pub mod bridge_env;
 mod circuit_anchors;
 mod circuit_ethernet_metadata;
 mod cpu_topology;
@@ -21,6 +22,8 @@ mod hex_encoding;
 mod mikrotik_ipv6_credentials;
 mod network_json;
 mod planner;
+mod port_aliases;
+pub use port_aliases::{PORT_ALIAS_MAX_CHARS, is_pci_bdf, port_alias, validate_port_aliases};
 mod program_control;
 mod qoo_profiles;
 mod runtime_state_migration;
@@ -54,7 +57,7 @@ pub use dynamic_circuits::{
     DynamicCircuitsFile, dynamic_circuits_path, dynamic_circuits_state_path,
 };
 pub use etc::{
-    ApPollingConfig, BridgeConfig, Config, DEFAULT_ANALYTICS_SOCKET, DEFAULT_CONFIG_PATH,
+    ApPollingConfig, ApPollingMode, BridgeConfig, Config, DEFAULT_ANALYTICS_SOCKET, DEFAULT_CONFIG_PATH,
     DataplaneBridgeConfig, DynamicCircuitRangeRule, DynamicCircuitsConfig, LocalApiKeyConfig,
     MAX_LOCAL_API_KEYS, MaintenanceWindowConfig, MikrotikIpv6Config, PowerConfig, PowerProfile,
     QueueMode, RadiusAccountingClient, RadiusAccountingConfig, RadiusClientSource,
@@ -93,6 +96,7 @@ pub use topology_canonical_state::{
     TopologyCanonicalNode, TopologyCanonicalRateInput, TopologyCanonicalRateInputSource,
     TopologyCanonicalStateError, TopologyCanonicalStateFile, repair_stale_topology_state,
     topology_canonical_state_path, topology_ingress_identity_from_tokens,
+    RATE_SOURCE_INTEGRATION_DEFAULT, network_node_rate_is_integration_default,
 };
 pub use topology_operator_view::{
     topology_operator_view_path, TOPOLOGY_OPERATOR_VIEW_FILENAME, OperatorRateSource,
@@ -127,7 +131,7 @@ pub use topology_runtime_state::{
     TopologyEffectiveNodeState, TopologyEffectiveStateFile, TopologyRuntimeShapingPayloadIdentity,
     TopologyRuntimeStateError, TopologyRuntimeStatusFile, TopologyShapingCircuitInput,
     TopologyShapingDeviceInput, TopologyShapingInputsFile, TopologyShapingResolutionSource,
-    TunnelIdentity,
+    TunnelIdentity, TunnelPrefixScope,
     active_runtime_shaping_inputs_path, active_runtime_shaping_inputs_path_from_status,
     compute_effective_network_file_generation, compute_effective_network_generation,
     compute_topology_source_generation,

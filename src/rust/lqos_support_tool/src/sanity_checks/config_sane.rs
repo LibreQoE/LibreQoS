@@ -3,7 +3,8 @@ use lqos_config::load_config;
 use std::path::Path;
 
 pub fn config_exists(results: &mut Vec<SanityCheck>) {
-    let path = Path::new("/etc/lqos.conf");
+    let config_path = lqos_config::config_path();
+    let path = Path::new(&config_path);
     let mut result = SanityCheck {
         name: "Config File Exists".to_string(),
         ..Default::default()
@@ -12,7 +13,7 @@ pub fn config_exists(results: &mut Vec<SanityCheck>) {
         result.success = true;
     } else {
         result.success = false;
-        result.comments = "/etc/lqos.conf could not be opened".to_string();
+        result.comments = format!("{config_path} could not be opened");
     }
 
     results.push(result);

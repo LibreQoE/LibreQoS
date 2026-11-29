@@ -5,7 +5,7 @@ pub use top_config::Config;
 pub use top_config::RttThresholds;
 pub use top_config::{SslConfig, normalize_external_hostname};
 mod ap_polling;
-pub use ap_polling::ApPollingConfig;
+pub use ap_polling::{ApPollingConfig, ApPollingMode};
 mod bridge;
 mod dataplane;
 mod dataplane_bridge;
