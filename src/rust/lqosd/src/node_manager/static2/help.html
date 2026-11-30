@@ -9,6 +9,42 @@
 <section class="lqos-panel">
     <div class="lqos-panel-header">
         <div>
+            <h2 class="lqos-panel-title" data-i18n="help.diagnostics.title">
+                <i class="fa fa-box-archive"></i> Diagnostics &amp; Support Bundle
+            </h2>
+            <p class="lqos-panel-subtitle" data-i18n="help.diagnostics.subtitle">
+                Download a redacted diagnostics archive for Zulip or support tickets, or copy a concise health summary.
+            </p>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+            <button class="btn btn-sm btn-outline-secondary" type="button" id="btnCopySupportSummary" data-i18n="help.diagnostics.copy_summary">
+                <i class="fa fa-copy"></i> Copy summary
+            </button>
+            <button class="btn btn-sm btn-primary" type="button" id="btnDownloadSupportBundle" data-i18n="help.diagnostics.download">
+                <i class="fa fa-download"></i> Download diagnostics
+            </button>
+        </div>
+    </div>
+    <div class="lqos-panel-body">
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+            <div class="form-check form-switch mb-0">
+                <input class="form-check-input" type="checkbox" id="chkIncludeHotcore">
+                <label class="form-check-label small" for="chkIncludeHotcore" data-i18n="help.diagnostics.include_hotcore">
+                    Include 60s CPU/hot-core capture (takes ~1 minute)
+                </label>
+            </div>
+            <span class="small text-body-secondary" data-i18n="help.diagnostics.redaction_note">
+                Tokens and passwords are automatically redacted. Includes logs, redacted config, and unredacted topology/device files (ShapedDevices.csv, network.json, libreqos_network.json, compiled shaping state) — share in private support rather than public channels.
+            </span>
+        </div>
+        <div id="supportBundleStatus" class="small mt-2 d-none" role="status" aria-live="polite"></div>
+        <div id="supportBundleManifest" class="mt-2 d-none"></div>
+    </div>
+</section>
+
+<section class="lqos-panel">
+    <div class="lqos-panel-header">
+        <div>
             <h2 class="lqos-panel-title" data-i18n="help.tickets.title">
                 <i class="fa fa-life-ring"></i> Support Tickets
             </h2>

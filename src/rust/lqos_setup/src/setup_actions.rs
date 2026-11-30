@@ -12,6 +12,11 @@ pub(crate) struct CommitSuccess {
 pub(crate) fn build_candidate_config(existing: Option<lqos_config::Config>) -> lqos_config::Config {
     let mut config = existing.unwrap_or_default();
     let existing_bridge_mtu = config.bridge.as_ref().and_then(|bridge| bridge.mtu);
+    let existing_bridge_wires = config
+        .bridge
+        .as_ref()
+        .map(|bridge| bridge.wires.clone())
+        .unwrap_or_default();
     let existing_single_interface_mtu = config
         .single_interface
         .as_ref()
@@ -28,6 +33,7 @@ pub(crate) fn build_candidate_config(existing: Option<lqos_config::Config>) -> l
             config.bridge = Some(lqos_config::BridgeConfig {
                 to_internet: new_config.to_internet.clone(),
                 to_network: new_config.to_network.clone(),
+                wires: existing_bridge_wires,
                 mtu: existing_bridge_mtu,
             });
         }

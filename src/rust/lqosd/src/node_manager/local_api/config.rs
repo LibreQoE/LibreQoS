@@ -244,6 +244,15 @@ pub struct DataplanePortView {
     /// The port's own MAC address.
     #[serde(default)]
     pub mac: Option<String>,
+    /// lqos-74t.205 (W6): 0-based transparent wire index in multi-wire mode.
+    #[serde(default)]
+    pub wire_index: Option<u16>,
+    /// lqos-74t.205 (W6): partner DPDK port id on the opposite side of this wire.
+    #[serde(default)]
+    pub partner_port_id: Option<u16>,
+    /// lqos-74t.205 (L3): packets dropped because the wire's partner was down.
+    #[serde(default)]
+    pub wire_down_drops: u64,
 }
 
 /// The bridge's last reported link state for `bdf` (matched on the ethdev
@@ -321,14 +330,33 @@ fn nic_identity(bdf: &str) -> (Option<String>, Option<String>) {
     )
 }
 
-/// The effective dataplane ports, WAN then LAN. A single-interface box records
+/// The effective dataplane ports, WAN then LAN (or all `2*N` transparent wire
+/// ports when `LQOS_DPDK_WIRE_BDFS` is set). A single-interface box records
 /// the same BDF in both keys; it is listed once.
 fn dataplane_ports(config: &Config) -> Vec<DataplanePortView> {
+    let mut role_bdfs: Vec<(String, String, Option<u16>)> = Vec::new();
+    if let Some(raw_wires) = lqos_config::bridge_env::bridge_env_value("LQOS_DPDK_WIRE_BDFS") {
+        for (idx, entry) in raw_wires.split(',').enumerate() {
+            if let Some((wan, lan)) = entry.trim().split_once('/') {
+                let wan = wan.trim();
+                let lan = lan.trim();
+                if !wan.is_empty() && !lan.is_empty() {
+                    let wire_idx = Some(idx as u16);
+                    role_bdfs.push((format!("Wire {idx} WAN"), wan.to_string(), wire_idx));
+                    role_bdfs.push((format!("Wire {idx} LAN"), lan.to_string(), wire_idx));
+                }
+            }
+        }
+    }
+    if role_bdfs.is_empty() {
+        for (role, key) in [("WAN", "LQOS_DPDK_WAN_BDF"), ("LAN", "LQOS_DPDK_LAN_BDF")] {
+            if let Some(bdf) = lqos_config::bridge_env::bridge_env_value(key) {
+                role_bdfs.push((role.to_string(), bdf, None));
+            }
+        }
+    }
     let mut ports: Vec<DataplanePortView> = Vec::new();
-    for (role, key) in [("WAN", "LQOS_DPDK_WAN_BDF"), ("LAN", "LQOS_DPDK_LAN_BDF")] {
-        let Some(bdf) = lqos_config::bridge_env::bridge_env_value(key) else {
-            continue;
-        };
+    for (role, bdf, fallback_wire_index) in role_bdfs {
         if ports.iter().any(|p| p.bdf.eq_ignore_ascii_case(&bdf)) {
             continue;
         }
@@ -342,7 +370,7 @@ fn dataplane_ports(config: &Config) -> Vec<DataplanePortView> {
         let (vendor, model) = nic_identity(&bdf);
         let health = bridge_port_health(&bdf);
         ports.push(DataplanePortView {
-            role: role.to_string(),
+            role,
             bdf,
             driver,
             bound_to_dpdk,
@@ -351,7 +379,13 @@ fn dataplane_ports(config: &Config) -> Vec<DataplanePortView> {
             model,
             link_up: health.as_ref().map(|port| port.link_up),
             link_text: health.as_ref().map(|port| port.link_text.clone()),
-            mac: health.and_then(|port| port.mac),
+            mac: health.as_ref().and_then(|port| port.mac.clone()),
+            wire_index: health
+                .as_ref()
+                .and_then(|port| port.wire_index)
+                .or(fallback_wire_index),
+            partner_port_id: health.as_ref().and_then(|port| port.partner_port_id),
+            wire_down_drops: health.as_ref().map_or(0, |port| port.wire_down_drops),
         });
     }
     ports

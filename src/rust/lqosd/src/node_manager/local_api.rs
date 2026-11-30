@@ -34,6 +34,7 @@ pub(crate) mod search;
 pub(crate) mod shaped_device_api;
 pub(crate) mod shaped_devices_page;
 pub(crate) mod ssl;
+pub(crate) mod support_bundle;
 pub(crate) mod throughput_attribution_debug;
 pub(crate) mod topology_manager;
 pub(crate) mod topology_probes;
@@ -79,6 +80,12 @@ pub fn local_api(shaper_query: tokio::sync::mpsc::Sender<ShaperQueryCommand>) ->
         .route("/ssl/status", get(ssl::status))
         .route("/ssl/setup", post(ssl::setup))
         .route("/ssl/disable", post(ssl::disable))
+        .route("/support/summary", get(support_bundle::get_summary))
+        .route("/support/bundle", post(support_bundle::create_bundle))
+        .route(
+            "/support/bundle/{id}/download",
+            get(support_bundle::download_bundle),
+        )
         .with_state(network_mode::NetworkModeApiState::default())
         .layer(Extension(shaper_query))
         .route_layer(axum::middleware::from_fn(auth_layer))

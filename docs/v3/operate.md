@@ -34,6 +34,13 @@ lqosd --print-seam-state
 A healthy result shows the bridge attached and the control and analytics
 channels live. The same data is in `/run/libreqos/seam_state.json`.
 
+In **transparent multi-wire** deployments (`[[bridge.wires]]`), the WebUI
+**Dataplane ports** panel displays each wire port's wire/side role, link
+carrier state, and `wire_down_drops` counter, and the bridge health / API
+payload also exposes `wire_index` and `partner_port_id`. Non-zero
+`wire_down_drops` deltas are also logged in `journalctl -u libreqos-bridge`
+whenever one side of a wire loses link while traffic arrives on its partner.
+
 ## Files you may edit
 
 - **`/etc/libreqos/lqos.conf`**: the main config (integrations, queues,

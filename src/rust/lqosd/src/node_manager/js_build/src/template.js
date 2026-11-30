@@ -2,6 +2,7 @@ import {clearDiv, safeRelativeHref} from "./helpers/builders";
 import {initRedact} from "./helpers/redact";
 import {initDayNightMode} from "./helpers/dark_mode";
 import {initColorBlind} from "./helpers/colorblind";
+import {initLiveTableStabilizer} from "./helpers/table_stabilizer";
 import {listenOnceMatchingWithTimeout as listenWsOnceMatchingWithTimeout} from "./pubsub/listeners";
 import {get_ws_client} from "./pubsub/ws";
 import {clearOperationalNetworkModeStorage} from "./config/network_mode_storage.mjs";
@@ -662,6 +663,68 @@ function renderSchedulerStatus(container, state, progress, labelOverride = null)
     $("#schedulerStatus").off("click").on("click", "#schedulerStatusLink", (e) => {
         e.preventDefault();
         openSchedulerModal();
+    });
+
+    $("#btnSchedulerCopySummary").off("click").on("click", async () => {
+        const statusEl = document.getElementById("schedulerDiagnosticsStatus");
+        const btn = document.getElementById("btnSchedulerCopySummary");
+        if (btn) btn.disabled = true;
+        try {
+            const res = await fetch("/local-api/support/summary", { credentials: "same-origin" });
+            if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
+            const data = await res.json();
+            await navigator.clipboard.writeText(data.summary_text || "");
+            if (statusEl) {
+                statusEl.className = "small text-success";
+                statusEl.textContent = t("help.diagnostics.summary_copied");
+            }
+        } catch (err) {
+            if (statusEl) {
+                statusEl.className = "small text-danger";
+                statusEl.textContent = t("help.diagnostics.error", { message: String(err?.message || err) });
+            }
+        } finally {
+            if (btn) btn.disabled = false;
+        }
+    });
+
+    $("#btnSchedulerDownloadDiagnostics").off("click").on("click", async () => {
+        const statusEl = document.getElementById("schedulerDiagnosticsStatus");
+        const btn = document.getElementById("btnSchedulerDownloadDiagnostics");
+        if (btn) btn.disabled = true;
+        if (statusEl) {
+            statusEl.className = "small text-body-secondary";
+            statusEl.textContent = t("help.diagnostics.collecting");
+        }
+        try {
+            const res = await fetch("/local-api/support/bundle", {
+                method: "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ include_hotcore: false }),
+            });
+            if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
+            const data = await res.json();
+            if (statusEl) {
+                statusEl.className = "small text-success";
+                statusEl.textContent = t("help.diagnostics.ready_short", { filename: data.filename });
+            }
+            if (data.download_url) {
+                const a = document.createElement("a");
+                a.href = data.download_url;
+                a.download = data.filename || "libreqos-support.tar.gz";
+                document.body.appendChild(a);
+                a.click();
+                a.remove();
+            }
+        } catch (err) {
+            if (statusEl) {
+                statusEl.className = "small text-danger";
+                statusEl.textContent = t("help.diagnostics.error", { message: String(err?.message || err) });
+            }
+        } finally {
+            if (btn) btn.disabled = false;
+        }
     });
 }
 
@@ -1861,6 +1924,7 @@ initLogout();
 initDayNightMode();
 initRedact();
 initColorBlind();
+initLiveTableStabilizer();
 getDeviceCounts();
 setupSearch();
 initObserveShapeToggle();

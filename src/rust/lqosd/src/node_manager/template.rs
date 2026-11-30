@@ -489,8 +489,10 @@ mod tests {
     /// when `develop`'s first-run security card added the setup-code row and its
     /// help sentence: that copy is a deliberate operator-visible addition, and
     /// the shell and login pins still hold across the merge.
+    /// The shell pin moved again when PR #291 (`b9fbdac57`) added the "Copy
+    /// summary" and "Download diagnostics" buttons to the System Health modal.
     const SHELL_VISIBLE_TEXT_SHA256: &str =
-        "1966e381f540878d9bc087f7f622ca81d99c83d28f054a252fc0bbbc7a55c36f";
+        "cc3680cf31a6420112eb44aa8a634acc4b3dcabf500902c1cd733c4b4ca71e91";
     const LOGIN_VISIBLE_TEXT_SHA256: &str =
         "81f7d23abffff681a08ce4d7db74cea0a11b613242db18f5d772f1d2c8d8f2cb";
     const FIRST_RUN_VISIBLE_TEXT_SHA256: &str =

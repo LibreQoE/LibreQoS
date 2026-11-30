@@ -800,13 +800,17 @@ mod tests {
     ) {
         let topology_dir = config.resolved_state_directory().join("topology");
         std::fs::create_dir_all(&topology_dir).expect("topology directory creates");
+        let node_id = device_ref
+            .get("node_id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("node-ap-1");
         let canonical = json!({
             "schema_version": 2,
             "source": "test",
             "nodes": nodes,
             "compatibility_network_json": {
                 "AP": {
-                    "id": "node-ap-1",
+                    "id": node_id,
                     "device_ref": device_ref,
                     "children": {}
                 }

@@ -65,11 +65,39 @@ Mantenga ambos pares de valores alineados al cambiar la capacidad del enlace.
 | `override_available_queues` | Anulación opcional del recuento de colas CAKE/placement (no colas físicas de NIC) | Dejar sin definir salvo indicación de soporte |
 | `use_binpacking` | Preferencia de empaquetado en workers | Opcional |
 
+## `[bridge]` — Bridge de dos puertos y multi-cable transparente (`etc/v15/bridge.rs`)
+
+Para un bridge estándar de dos puertos, `[bridge]` define `to_internet` y
+`to_network`. Para despliegues con paso transparente de LAG / LACP (`1..=8`
+pares WAN↔LAN en un solo nodo NUMA), defina `[[bridge.wires]]`:
+
+```toml
+[bridge]
+# Los campos clásicos siguen siendo válidos; para multi-cable use [[bridge.wires]]:
+[[bridge.wires]]
+to_internet = "ens1f0"
+to_network = "ens1f1"
+
+[[bridge.wires]]
+to_internet = "ens2f0"
+to_network = "ens2f1"
+```
+
+Cada entrada puede indicar un nombre de interfaz Linux (que `lqos_setup`
+resuelve a su PCI BDF antes de vincular a DPDK) o directamente un PCI BDF (por
+ejemplo `"0000:01:00.0"`). Todas las interfaces deben ser distintas y residir
+en el mismo nodo NUMA. Cuando `[[bridge.wires]]` está presente, tiene prioridad
+sobre `to_internet`/`to_network` (y `lqos_setup tui` conserva la lista
+`[[bridge.wires]]`, por lo que los cambios en el par único desde la TUI no
+tienen efecto mientras `[[bridge.wires]]` siga configurado). Consulte
+[Despliegue en Red](network-deployment-es.md) para las reglas de cableado
+multi-cable, NUMA, dimensionamiento de workers y LACP/BFD.
+
 ## Otras secciones activas en `lqos.conf`
 
 | Sección | Fuente (`etc/v15/`) | Propósito |
 |---|---|---|
-| `[bridge]` / `[dataplane_bridge]` / `[single_interface]` | `bridge.rs`, `dataplane_bridge.rs` | Bridge de dos puertos o modo *on-a-stick* (gestionado por `lqos_setup`). |
+| `[bridge]` / `[dataplane_bridge]` / `[single_interface]` | `bridge.rs`, `dataplane_bridge.rs` | Bridge de dos puertos, multi-cable transparente (`[[bridge.wires]]`) o modo *on-a-stick* (gestionado por `lqos_setup`). |
 | `[power]` | `power.rs` | Perfil de energía de CPU (`balanced`, `performance`, `eco`) aplicado por `libreqos-power` al arranque. Véase [Perfil de energía](power-es.md). |
 | `[ip_ranges]` | `ip_ranges.rs` | `ignore_subnets` y `allow_subnets` para controlar qué tráfico se rastrea y moldea. |
 | `[flows]` | `flows.rs` | `do_not_track_subnets` y exportador NetFlow v5/v9 (`flow_timeout_seconds` está retirado/ignorado). |

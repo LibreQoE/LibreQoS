@@ -65,11 +65,39 @@ and `[queues]` bandwidth values aligned when changing link capacity.
 | `override_available_queues` | Optional CAKE/placement queue-build count override (not NIC hardware queues) | Leave unset unless instructed |
 | `use_binpacking` | Placement packing preference | Optional |
 
+## `[bridge]` — Two-Port and Transparent Multi-Wire Bridge (`etc/v15/bridge.rs`)
+
+For standard two-port bridges, `[bridge]` sets `to_internet` and `to_network`.
+For LAG / LACP pass-through deployments (`1..=8` transparent WAN↔LAN pairs on
+one NUMA node), define `[[bridge.wires]]` instead:
+
+```toml
+[bridge]
+# Standard single-wire fields remain valid; for multi-wire use [[bridge.wires]]:
+[[bridge.wires]]
+to_internet = "ens1f0"
+to_network = "ens1f1"
+
+[[bridge.wires]]
+to_internet = "ens2f0"
+to_network = "ens2f1"
+```
+
+Each entry may name a kernel netdev (resolved to its PCI BDF by `lqos_setup`
+before DPDK bind) or a PCI BDF directly (for example `"0000:01:00.0"`). Every
+interface across all wires must be distinct and on the same NUMA node. When
+`[[bridge.wires]]` is present, it takes precedence over top-level
+`to_internet`/`to_network` (and `lqos_setup tui` preserves the existing
+`[[bridge.wires]]` list, so edits to single-pair interface fields in the TUI
+do not take effect while `[[bridge.wires]]` is configured). See
+[Network Deployment](network-deployment.md) for multi-wire wiring, NUMA,
+worker sizing, and LACP/BFD rules.
+
 ## Other Live Sections in `lqos.conf`
 
 | Section | Source (`etc/v15/`) | Purpose |
 |---|---|---|
-| `[bridge]` / `[dataplane_bridge]` / `[single_interface]` | `bridge.rs`, `dataplane_bridge.rs` | Two-port bridge vs on-a-stick VLAN configuration (managed by `lqos_setup`). |
+| `[bridge]` / `[dataplane_bridge]` / `[single_interface]` | `bridge.rs`, `dataplane_bridge.rs` | Two-port bridge, transparent multi-wire (`[[bridge.wires]]`), or on-a-stick VLAN configuration (managed by `lqos_setup`). |
 | `[power]` | `power.rs` | CPU power profile (`balanced`, `performance`, `eco`) applied by `libreqos-power` at boot. See [CPU power profile](power.md). |
 | `[ip_ranges]` | `ip_ranges.rs` | `ignore_subnets` and `allow_subnets` controlling which traffic is tracked/shaped. |
 | `[flows]` | `flows.rs` | `do_not_track_subnets` and NetFlow v5/v9 exporter settings (`flow_timeout_seconds` is retired/ignored). |

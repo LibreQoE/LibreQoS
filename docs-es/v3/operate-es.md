@@ -35,6 +35,13 @@ Un estado saludable muestra el bridge conectado y los canales de control y
 analítica activos. Los mismos datos se encuentran en
 `/run/libreqos/seam_state.json`.
 
+En despliegues **multi-cable transparente** (`[[bridge.wires]]`), el panel
+**Puertos del plano de datos** de la WebUI muestra el rol de cada cable/lado,
+el estado de enlace y el contador `wire_down_drops`, y la respuesta de salud /
+API del bridge también expone `wire_index` y `partner_port_id`. Los incrementos
+de `wire_down_drops` también se registran en `journalctl -u libreqos-bridge`
+cuando un extremo pierde enlace mientras llega tráfico por su socio.
+
 ## Archivos que puede editar
 
 - **`/etc/libreqos/lqos.conf`:** configuración principal (integraciones, colas,

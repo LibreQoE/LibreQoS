@@ -24,7 +24,7 @@ Campos principales verificados en `rust/libreqos_dpdk/bridge_rs/src/config.rs` (
 | Campo | Tipo | Valor predeterminado / Notas |
 |---|---|---|
 | `schema_version` | entero | Versión de esquema requerida. |
-| `interface_topology` | objeto | Topología de arranque `groups` o `stick` (`lan_vlan` / `wan_vlan`), gestionada por `lqos_setup`. |
+| `interface_topology` | objeto | Topología de arranque `groups`, `stick` (`lan_vlan` / `wan_vlan`) o `wires` (`{"mode": "wires", "wires": [{"wan": "<bdf>", "lan": "<bdf>"}, ...]}`), gestionada por `lqos_setup`. |
 | `queue_mode` | `"shape"` \| `"observe"` | Por defecto `"shape"`. Ajuste tipado autoritativo leído por `bridge_rs` (tiene prioridad sobre `LIBREQOS_DPDK_QUEUE_MODE`); requiere `systemctl restart libreqos-bridge`. |
 | `tunnel_classification` | booleano | Por defecto `false`. Habilita coincidencia `vxlan+ip`. |
 | `worker_utilization_interval_ms` | entero | Intervalo de resumen por worker en ms (`0` lo desactiva). |
@@ -50,6 +50,7 @@ enlace pertenecen a `[dataplane]` en `/etc/libreqos/lqos.conf`.
 | `LIBREQOS_DPDK_PLACEMENT_AUTOBALANCE` | `0` (inactivo) | `1` solo si un worker permanece desbalanceado de forma sostenida; cada movimiento pausa brevemente los workers. |
 | `LIBREQOS_DPDK_TUNNEL_CLASSIFICATION` | `0` (inactivo) | `1` para activar clasificación `vxlan+ip` desde `libreqos_network.json`. |
 | `LIBREQOS_DPDK_LEAF_QDISC` | `codel` | Cola uniforme de respaldo cuando un árbol mezcla tipos de SQM. |
+| `LQOS_DPDK_WIRE_BDFS` | Generada (`50-ports.conf`) | Lista de pares PCI BDF multi-cable (`wan0/lan0,wan1/lan1,...`) generada por `lqos_setup` para vinculación, restauración, EAL y estado por cable. No editar manualmente. |
 
 ## Aplicar cambios y verificar
 

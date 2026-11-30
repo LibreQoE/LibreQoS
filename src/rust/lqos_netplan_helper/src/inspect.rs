@@ -1187,6 +1187,7 @@ mod tests {
             bridge: Some(lqos_config::BridgeConfig {
                 to_internet: "ens19".to_string(),
                 to_network: "ens20".to_string(),
+                wires: Vec::new(),
                 mtu: None,
             }),
             single_interface: None,

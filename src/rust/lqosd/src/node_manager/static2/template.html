@@ -297,7 +297,16 @@
             <div class='modal-body'>
                 <div id='schedulerDetailsBody' class='lqos-scheduler-modal-body'></div>
             </div>
-            <div class='modal-footer'>
+            <div class='modal-footer justify-content-between flex-wrap gap-2'>
+                <div class='d-flex flex-wrap align-items-center gap-2'>
+                    <button type='button' class='btn btn-sm btn-outline-secondary' id='btnSchedulerCopySummary' data-i18n="help.diagnostics.copy_summary">
+                        <i class='fa fa-copy me-1'></i>Copy summary
+                    </button>
+                    <button type='button' class='btn btn-sm btn-primary' id='btnSchedulerDownloadDiagnostics' data-i18n="help.diagnostics.download">
+                        <i class='fa fa-download me-1'></i>Download diagnostics
+                    </button>
+                    <span class='small text-body-secondary d-none' id='schedulerDiagnosticsStatus' role='status' aria-live='polite'></span>
+                </div>
                 <button type='button' class='btn btn-secondary' data-bs-dismiss='modal' data-i18n="common.action.close">Close</button>
             </div>
         </div>

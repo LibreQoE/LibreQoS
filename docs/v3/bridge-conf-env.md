@@ -23,7 +23,7 @@ Key fields verified in `rust/libreqos_dpdk/bridge_rs/src/config.rs` (`RuntimeCon
 | Field | Type | Default / Notes |
 |---|---|---|
 | `schema_version` | integer | Required schema version. |
-| `interface_topology` | object | Optional startup-only `groups` or `stick` topology (`lan_vlan` / `wan_vlan`). Managed by `lqos_setup`. |
+| `interface_topology` | object | Optional startup-only `groups`, `stick` (`lan_vlan` / `wan_vlan`), or `wires` (`{"mode": "wires", "wires": [{"wan": "<bdf>", "lan": "<bdf>"}, ...]}`) topology. Managed by `lqos_setup`. |
 | `queue_mode` | `"shape"` \| `"observe"` | Defaults to `"shape"`. Authoritative typed setting read by `bridge_rs` (wins over `LIBREQOS_DPDK_QUEUE_MODE`); requires `systemctl restart libreqos-bridge`. |
 | `tunnel_classification` | boolean | Default `false`. Enables `vxlan+ip` tunnel matching. |
 | `worker_utilization_interval_ms` | integer | Per-worker utilization rollup interval in ms (`0` disables). |
@@ -49,6 +49,7 @@ Key fields verified in `rust/libreqos_dpdk/bridge_rs/src/config.rs` (`RuntimeCon
 | `LIBREQOS_DPDK_PLACEMENT_AUTOBALANCE` | `0` (off) | Set to `1` only if one worker stays heavily skewed for long periods; moves briefly pause workers. |
 | `LIBREQOS_DPDK_TUNNEL_CLASSIFICATION` | `0` (off) | Set to `1` to enable `vxlan+ip` classification from `libreqos_network.json`. |
 | `LIBREQOS_DPDK_LEAF_QDISC` | `codel` | Fallback uniform leaf qdisc used when a tree has mixed circuit SQM types. |
+| `LQOS_DPDK_WIRE_BDFS` | Generated (`50-ports.conf`) | Multi-wire PCI BDF pairs (`wan0/lan0,wan1/lan1,...`) written by `lqos_setup` for multi-wire bind, restore, EAL attach, and status reporting. Do not hand-edit. |
 
 ## Applying Changes and Verifying
 

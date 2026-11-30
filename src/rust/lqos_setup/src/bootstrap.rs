@@ -456,8 +456,39 @@ pub fn ensure_bridge_interface_topology_at_with_env_file(
     net_sysfs: &Path,
     env_file: &Path,
 ) -> Result<Option<PathBuf>> {
-    if config.single_interface.is_none() {
-        return Ok(None);
+    let is_multi_wire = config
+        .bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.is_multi_wire());
+    if config.single_interface.is_none() && !is_multi_wire {
+        // B-new-1: reverting from multi-wire back to a legacy 2-port bridge
+        // must remove any stale `mode: "wires"` topology from bridge.conf so
+        // libreqos-bridge does not fail at boot looking for old wire ports.
+        // Leave absent files and non-wires topologies (e.g. operator `groups`)
+        // completely untouched.
+        if !path.exists() {
+            return Ok(None);
+        }
+        let body = fs::read_to_string(path)
+            .with_context(|| format!("Unable to read {}", path.display()))?;
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&body) else {
+            return Ok(None);
+        };
+        let is_stale_wires = value
+            .as_object()
+            .and_then(|obj| obj.get("interface_topology"))
+            .and_then(|topo| topo.get("mode"))
+            .and_then(|mode| mode.as_str())
+            == Some("wires");
+        if !is_stale_wires {
+            return Ok(None);
+        }
+        if let Some(obj) = value.as_object_mut() {
+            obj.remove("interface_topology");
+        }
+        crate::port_class::write_managed_dropin_at(path, &format!("{value}\n"))
+            .with_context(|| format!("Unable to clear stale wires topology in {}", path.display()))?;
+        return Ok(Some(path.to_path_buf()));
     }
     let mut value: serde_json::Value = if path.exists() {
         let body = fs::read_to_string(path)
@@ -484,6 +515,54 @@ pub fn ensure_bridge_interface_topology_at_with_env_file(
         .get("interface_topology")
         .cloned()
         .filter(|topology| !topology.is_null());
+
+    // lqos-74t.205.1: transparent multi-wire topology (`[bridge] wires = [...]`).
+    if config
+        .bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.is_multi_wire())
+    {
+        let pairs = match resolve_bridge_wire_bdf_pairs_at(sysfs, config) {
+            Ok(pairs) => pairs,
+            Err(err) => {
+                let persisted = env_file_value(env_file, ENV_WIRE_BDFS)
+                    .map(|raw| parse_wire_bdfs(&raw))
+                    .unwrap_or_default();
+                if persisted.len() > 1 {
+                    validate_bridge_wire_bdf_pairs_at(sysfs, &persisted)
+                        .map_err(|e| anyhow::anyhow!("{err}; persisted {ENV_WIRE_BDFS} invalid: {e}"))?;
+                    persisted
+                } else {
+                    return Err(anyhow::Error::msg(err));
+                }
+            }
+        };
+        let desired_json = wires_topology_json(&pairs);
+        if existing.as_ref() == Some(&desired_json) {
+            return Ok(None);
+        }
+        if let Some(existing) = existing.as_ref() {
+            let repairable = existing.get("mode").and_then(|v| v.as_str()) == Some("wires");
+            if !repairable {
+                anyhow::bail!(
+                    "{} already carries a DIFFERENT interface_topology ({existing}); the \
+                     [bridge] wires config wants {desired_json} — refusing to overwrite a \
+                     deliberate topology",
+                    path.display()
+                );
+            }
+        }
+        if !object.contains_key("schema_version") {
+            object.insert(
+                "schema_version".to_string(),
+                serde_json::json!(BRIDGE_CONF_SCHEMA_VERSION),
+            );
+        }
+        object.insert("interface_topology".to_string(), desired_json);
+        crate::port_class::write_managed_dropin_at(path, &format!("{value}\n"))
+            .with_context(|| format!("Unable to write the wires topology to {}", path.display()))?;
+        return Ok(Some(path.to_path_buf()));
+    }
     let recorded = existing
         .as_ref()
         .and_then(|topology| topology.get("device"))
@@ -499,10 +578,12 @@ pub fn ensure_bridge_interface_topology_at_with_env_file(
             return Ok(None);
         }
         let existing_device = existing.get("device").and_then(|v| v.as_str());
-        let repairable = existing.get("mode").and_then(|v| v.as_str()) == Some("stick")
+        let existing_mode = existing.get("mode").and_then(|v| v.as_str());
+        let repairable = (existing_mode == Some("stick")
             && existing_device
                 .map(|d| !crate::port_class::is_pci_bdf(d))
-                .unwrap_or(true);
+                .unwrap_or(true))
+            || existing_mode == Some("wires");
         if !repairable {
             anyhow::bail!(
                 "{} already carries a DIFFERENT interface_topology ({existing}); the \
@@ -568,6 +649,144 @@ pub const BRIDGE_ENV_PATH: &str = "/etc/libreqos/bridge.env";
 pub const ENV_WAN_BDF: &str = "LQOS_DPDK_WAN_BDF";
 /// The explicit LAN device env key (a DPDK PCI BDF).
 pub const ENV_LAN_BDF: &str = "LQOS_DPDK_LAN_BDF";
+/// lqos-74t.205.1: explicit N-pair wire BDF list (`wan0/lan0,wan1/lan1,...`)
+/// emitted for multi-wire (`wires.len() > 1`) deployments.
+pub const ENV_WIRE_BDFS: &str = "LQOS_DPDK_WIRE_BDFS";
+
+/// Formats `pairs` as `wan0/lan0,wan1/lan1,...` for `LQOS_DPDK_WIRE_BDFS`.
+pub fn format_wire_bdfs(pairs: &[BridgeBdfPair]) -> String {
+    pairs
+        .iter()
+        .map(|p| format!("{}/{}", p.wan.trim(), p.lan.trim()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Parses `wan0/lan0,wan1/lan1,...` from `LQOS_DPDK_WIRE_BDFS`.
+pub fn parse_wire_bdfs(raw: &str) -> Vec<BridgeBdfPair> {
+    raw.split(',')
+        .filter_map(|entry| {
+            let (wan, lan) = entry.trim().split_once('/')?;
+            let wan = wan.trim();
+            let lan = lan.trim();
+            if wan.is_empty() || lan.is_empty() || wan.eq_ignore_ascii_case(lan) {
+                return None;
+            }
+            Some(BridgeBdfPair {
+                wan: wan.to_string(),
+                lan: lan.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Persisted multi-wire BDF pairs from `bridge.env` / `bridge.env.d/*.conf`.
+pub fn bridge_env_wire_bdfs() -> Vec<BridgeBdfPair> {
+    bridge_env_value(ENV_WIRE_BDFS)
+        .map(|raw| parse_wire_bdfs(&raw))
+        .unwrap_or_default()
+}
+
+fn wires_topology_json(pairs: &[BridgeBdfPair]) -> serde_json::Value {
+    let wires: Vec<serde_json::Value> = pairs
+        .iter()
+        .map(|p| serde_json::json!({ "wan": p.wan, "lan": p.lan }))
+        .collect();
+    serde_json::json!({
+        "mode": "wires",
+        "wires": wires
+    })
+}
+
+/// Reads `/sys/bus/pci/devices/<bdf>/numa_node` (returns `None` when absent or
+/// `< 0` on single-socket / virtual hosts).
+fn pci_numa_node_at(sysfs: &Path, bdf: &str) -> Option<i32> {
+    let text = fs::read_to_string(sysfs.join("bus/pci/devices").join(bdf).join("numa_node")).ok()?;
+    let node = text.trim().parse::<i32>().ok()?;
+    (node >= 0).then_some(node)
+}
+
+/// Validates a resolved multi-wire BDF list: 1..=8 pairs, valid distinct PCI
+/// BDFs, virtio class check, and L7 single-NUMA-node enforcement.
+pub fn validate_bridge_wire_bdf_pairs_at(
+    sysfs: &Path,
+    pairs: &[BridgeBdfPair],
+) -> Result<(), String> {
+    if pairs.is_empty() {
+        return Err("bridge.wires requires at least one wire pair".to_string());
+    }
+    if pairs.len() > lqos_config::MAX_BRIDGE_WIRES {
+        return Err(format!(
+            "bridge.wires supports at most {} wires (got {})",
+            lqos_config::MAX_BRIDGE_WIRES,
+            pairs.len()
+        ));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    let mut numa_node: Option<(String, i32)> = None;
+    for (idx, pair) in pairs.iter().enumerate() {
+        validate_bridge_bdf_pair(pair)?;
+        for (role, bdf) in [("WAN", &pair.wan), ("LAN", &pair.lan)] {
+            if !seen.insert(bdf.to_ascii_lowercase()) {
+                return Err(format!(
+                    "wire {idx} {role} PCI BDF '{bdf}' is used by more than one wire"
+                ));
+            }
+            if let Some(error) = crate::port_class::virtio_class_error_at(sysfs, bdf) {
+                return Err(format!("wire {idx} {role} {error}"));
+            }
+            if let Some(node) = pci_numa_node_at(sysfs, bdf) {
+                match &numa_node {
+                    None => numa_node = Some((bdf.clone(), node)),
+                    Some((first_bdf, first_node)) if *first_node != node => {
+                        return Err(format!(
+                            "all Wires dataplane NICs must share one NUMA node (L7): \
+                             {first_bdf} is on NUMA node {first_node}, {bdf} is on NUMA node {node}"
+                        ));
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Resolves every `[bridge] wires` pair to PCI BDFs (accepting already-valid
+/// PCI BDF strings directly or resolving kernel netdevs pre-bind).
+pub fn resolve_bridge_wire_bdf_pairs_at(
+    sysfs: &Path,
+    config: &lqos_config::Config,
+) -> Result<Vec<BridgeBdfPair>, String> {
+    let bridge = config.bridge.as_ref().ok_or("no [bridge] section")?;
+    bridge.validate_wires()?;
+    let net_sysfs = sysfs.join("class/net");
+    let mut pairs = Vec::with_capacity(bridge.effective_wires().len());
+    for (idx, wire) in bridge.effective_wires().into_iter().enumerate() {
+        let resolve_one = |role: &str, name: &str| -> Result<String, String> {
+            let trimmed = name.trim();
+            if crate::port_class::is_pci_bdf(trimmed) {
+                return Ok(trimmed.to_string());
+            }
+            dpdk_device_name_at(&net_sysfs, trimmed).ok_or_else(|| {
+                format!(
+                    "cannot resolve a PCI BDF for [bridge] wire {idx} {role} '{trimmed}' \
+                     (a netdev is required BEFORE the DPDK bind, or supply a PCI BDF directly)"
+                )
+            })
+        };
+        let wan = resolve_one("to_internet", &wire.to_internet)?;
+        let lan = resolve_one("to_network", &wire.to_network)?;
+        pairs.push(BridgeBdfPair { wan, lan });
+    }
+    validate_bridge_wire_bdf_pairs_at(sysfs, &pairs)?;
+    Ok(pairs)
+}
+
+/// Convenience host-sysfs wrapper for [`resolve_bridge_wire_bdf_pairs_at`].
+pub fn derive_bridge_wire_bdf_pairs(config: &lqos_config::Config) -> Option<Vec<BridgeBdfPair>> {
+    resolve_bridge_wire_bdf_pairs_at(Path::new("/sys"), config).ok()
+}
 
 /// The explicit dataplane WAN/LAN device pair (DPDK PCI BDFs).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -624,21 +843,34 @@ fn resolve_bridge_bdf_pair_at(
     config: &lqos_config::Config,
 ) -> Result<BridgeBdfPair, String> {
     let bridge = config.bridge.as_ref().ok_or("no [bridge] section")?;
+    let wire0 = bridge
+        .effective_wires()
+        .into_iter()
+        .next()
+        .ok_or("no [bridge] wire configured")?;
     let net_sysfs = sysfs.join("class/net");
-    let wan = dpdk_device_name_at(&net_sysfs, &bridge.to_internet).ok_or_else(|| {
-        format!(
-            "cannot resolve a PCI BDF for [bridge] to_internet '{}' (a netdev is required \
-             BEFORE the DPDK bind; after the bind only the persisted pair is available)",
-            bridge.to_internet
-        )
-    })?;
-    let lan = dpdk_device_name_at(&net_sysfs, &bridge.to_network).ok_or_else(|| {
-        format!(
-            "cannot resolve a PCI BDF for [bridge] to_network '{}' (a netdev is required \
-             BEFORE the DPDK bind; after the bind only the persisted pair is available)",
-            bridge.to_network
-        )
-    })?;
+    let wan = if crate::port_class::is_pci_bdf(wire0.to_internet.trim()) {
+        wire0.to_internet.trim().to_string()
+    } else {
+        dpdk_device_name_at(&net_sysfs, &wire0.to_internet).ok_or_else(|| {
+            format!(
+                "cannot resolve a PCI BDF for [bridge] to_internet '{}' (a netdev is required \
+                 BEFORE the DPDK bind; after the bind only the persisted pair is available)",
+                wire0.to_internet
+            )
+        })?
+    };
+    let lan = if crate::port_class::is_pci_bdf(wire0.to_network.trim()) {
+        wire0.to_network.trim().to_string()
+    } else {
+        dpdk_device_name_at(&net_sysfs, &wire0.to_network).ok_or_else(|| {
+            format!(
+                "cannot resolve a PCI BDF for [bridge] to_network '{}' (a netdev is required \
+                 BEFORE the DPDK bind; after the bind only the persisted pair is available)",
+                wire0.to_network
+            )
+        })?
+    };
     let pair = BridgeBdfPair { wan, lan };
     validate_bridge_bdf_pair(&pair)?;
     for (role, bdf) in [("WAN", &pair.wan), ("LAN", &pair.lan)] {
@@ -685,6 +917,7 @@ pub fn ensure_bridge_env_bdf_pair(config: &lqos_config::Config) -> Result<Option
         };
         crate::port_class::validate_single_device(&bdf)
             .map_err(|error| anyhow::anyhow!("[single_interface] {error}"))?;
+        let _ = clear_bridge_env_value(ENV_WIRE_BDFS)?;
         return ensure_bridge_env_bdf_pair_at(
             Path::new(BRIDGE_ENV_PATH),
             &BridgeBdfPair {
@@ -693,9 +926,34 @@ pub fn ensure_bridge_env_bdf_pair(config: &lqos_config::Config) -> Result<Option
             },
         );
     }
-    let Some(_bridge) = config.bridge.as_ref() else {
+    let Some(bridge) = config.bridge.as_ref() else {
         return Ok(None);
     };
+    if bridge.is_multi_wire() {
+        let pairs = match resolve_bridge_wire_bdf_pairs_at(Path::new("/sys"), config) {
+            Ok(pairs) => pairs,
+            Err(err) => {
+                let existing = bridge_env_wire_bdfs();
+                if existing.len() > 1 {
+                    validate_bridge_wire_bdf_pairs_at(Path::new("/sys"), &existing)
+                        .map_err(|e| anyhow::anyhow!("{err}; persisted {ENV_WIRE_BDFS} invalid: {e}"))?;
+                    existing
+                } else {
+                    anyhow::bail!(
+                        "{err}; no persisted {ENV_WIRE_BDFS} in {BRIDGE_ENV_PATH} either — run \
+                         setup BEFORE the DPDK bind so every wire's netdev→PCI-BDF fact is captured"
+                    );
+                }
+            }
+        };
+        let first = &pairs[0];
+        let written = ensure_bridge_env_bdf_pair_at(Path::new(BRIDGE_ENV_PATH), first)?;
+        set_bridge_env_value(ENV_WIRE_BDFS, &format_wire_bdfs(&pairs))?;
+        return Ok(written.or_else(|| Some(PathBuf::from(BRIDGE_ENV_PATH))));
+    }
+    // Reverting from multi-wire to a 2-port bridge must clear any stale
+    // LQOS_DPDK_WIRE_BDFS from bridge.env so bind/restore never acts on old BDFs.
+    let _ = clear_bridge_env_value(ENV_WIRE_BDFS)?;
     match resolve_bridge_bdf_pair(config) {
         Ok(pair) => ensure_bridge_env_bdf_pair_at(Path::new(BRIDGE_ENV_PATH), &pair),
         Err(err) => {
@@ -886,6 +1144,38 @@ pub fn set_bridge_env_value_at(path: &Path, key: &str, value: &str) -> Result<()
     }
     fs::write(path, out).with_context(|| format!("Unable to write {key} to {}", path.display()))?;
     Ok(())
+}
+
+/// Remove every `KEY=...` line from the shipped `bridge.env`, leaving other lines.
+pub fn clear_bridge_env_value(key: &str) -> Result<bool> {
+    clear_bridge_env_value_at(Path::new(BRIDGE_ENV_PATH), key)
+}
+
+/// The testable surface for [`clear_bridge_env_value`]. Returns `true` when at
+/// least one matching line was removed.
+pub fn clear_bridge_env_value_at(path: &Path, key: &str) -> Result<bool> {
+    if !path.exists() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path)
+        .with_context(|| format!("Unable to read {}", path.display()))?;
+    let prefix = format!("{key}=");
+    let mut out = String::new();
+    let mut removed = false;
+    for line in existing.lines() {
+        if line.trim_start().starts_with(&prefix) {
+            removed = true;
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !removed {
+        return Ok(false);
+    }
+    crate::port_class::write_managed_dropin_at(path, &out)
+        .with_context(|| format!("Unable to remove {key} from {}", path.display()))?;
+    Ok(true)
 }
 
 /// 74t168 §(1): the license-grant path the bridge reads via
@@ -1349,6 +1639,7 @@ mod tests {
             bridge: Some(BridgeConfig {
                 to_internet: wan.to_string(),
                 to_network: lan.to_string(),
+                wires: Vec::new(),
                 mtu: None,
             }),
             single_interface: None,
@@ -1982,5 +2273,182 @@ mod env_and_reselection_tests {
             .to_string();
         assert!(err.contains("bind-nics --unbind"), "{err}");
         assert!(err.contains("0000:b3:00.0"), "{err}");
+    }
+
+    #[test]
+    fn wire_bdfs_format_and_parse_round_trip() {
+        let pairs = vec![
+            BridgeBdfPair {
+                wan: "0000:01:00.0".into(),
+                lan: "0000:01:00.1".into(),
+            },
+            BridgeBdfPair {
+                wan: "0000:02:00.0".into(),
+                lan: "0000:02:00.1".into(),
+            },
+        ];
+        let encoded = super::format_wire_bdfs(&pairs);
+        assert_eq!(encoded, "0000:01:00.0/0000:01:00.1,0000:02:00.0/0000:02:00.1");
+        assert_eq!(super::parse_wire_bdfs(&encoded), pairs);
+        assert!(
+            super::parse_wire_bdfs("bad_entry,0000:01:00.0/,0000:03:00.0/0000:03:00.0").is_empty()
+        );
+
+        let root = scratch("clear-wire-env");
+        let env_path = root.join("bridge.env");
+        super::set_bridge_env_value_at(&env_path, super::ENV_WAN_BDF, "0000:01:00.0").unwrap();
+        super::set_bridge_env_value_at(&env_path, super::ENV_WIRE_BDFS, &encoded).unwrap();
+        assert!(super::clear_bridge_env_value_at(&env_path, super::ENV_WIRE_BDFS).unwrap());
+        assert!(!super::clear_bridge_env_value_at(&env_path, super::ENV_WIRE_BDFS).unwrap());
+        assert_eq!(
+            super::env_file_value(&env_path, super::ENV_WIRE_BDFS),
+            None
+        );
+        assert_eq!(
+            super::env_file_value(&env_path, super::ENV_WAN_BDF).as_deref(),
+            Some("0000:01:00.0")
+        );
+    }
+
+    #[test]
+    fn wire_validation_enforces_single_numa_and_writes_bridge_conf() {
+        let root = scratch("wires-numa");
+        for (iface, bdf, numa) in [
+            ("wan0", "0000:01:00.0", "0"),
+            ("lan0", "0000:01:00.1", "0"),
+            ("wan1", "0000:02:00.0", "0"),
+            ("lan1", "0000:02:00.1", "0"),
+            ("wan2", "0000:81:00.0", "1"),
+            ("lan2", "0000:81:00.1", "1"),
+        ] {
+            fake_pci_netdev(&root, iface, bdf);
+            let pci_dir = root.join("bus/pci/devices").join(bdf);
+            std::fs::write(pci_dir.join("numa_node"), numa).unwrap();
+            std::fs::write(pci_dir.join("class"), "0x020000\n").unwrap();
+        }
+        let same_numa = vec![
+            BridgeBdfPair {
+                wan: "0000:01:00.0".into(),
+                lan: "0000:01:00.1".into(),
+            },
+            BridgeBdfPair {
+                wan: "0000:02:00.0".into(),
+                lan: "0000:02:00.1".into(),
+            },
+        ];
+        assert!(super::validate_bridge_wire_bdf_pairs_at(&root, &same_numa).is_ok());
+
+        let cross_numa = vec![
+            same_numa[0].clone(),
+            BridgeBdfPair {
+                wan: "0000:81:00.0".into(),
+                lan: "0000:81:00.1".into(),
+            },
+        ];
+        let err = super::validate_bridge_wire_bdf_pairs_at(&root, &cross_numa).unwrap_err();
+        assert!(err.contains("NUMA"), "{err}");
+
+        let cfg = lqos_config::Config {
+            bridge: Some(lqos_config::BridgeConfig {
+                wires: vec![
+                    lqos_config::BridgeWireConfig {
+                        to_internet: "wan0".into(),
+                        to_network: "lan0".into(),
+                    },
+                    lqos_config::BridgeWireConfig {
+                        to_internet: "wan1".into(),
+                        to_network: "lan1".into(),
+                    },
+                ],
+                ..lqos_config::BridgeConfig::default()
+            }),
+            single_interface: None,
+            ..lqos_config::Config::default()
+        };
+        let conf_path = root.join("bridge.conf");
+        let env_path = root.join("bridge.env");
+        let written = super::ensure_bridge_interface_topology_at_with_env_file(
+            &conf_path,
+            &cfg,
+            &root,
+            &root.join("class/net"),
+            &env_path,
+        )
+        .unwrap();
+        assert_eq!(written.as_deref(), Some(conf_path.as_path()));
+        let parsed: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&conf_path).unwrap()).unwrap();
+        assert_eq!(parsed["interface_topology"]["mode"], "wires");
+        assert_eq!(parsed["interface_topology"]["wires"][0]["wan"], "0000:01:00.0");
+        assert_eq!(parsed["interface_topology"]["wires"][1]["lan"], "0000:02:00.1");
+        // Idempotent second call writes nothing.
+        assert_eq!(
+            super::ensure_bridge_interface_topology_at_with_env_file(
+                &conf_path,
+                &cfg,
+                &root,
+                &root.join("class/net"),
+                &env_path,
+            )
+            .unwrap(),
+            None
+        );
+
+        // B-new-1: reverting to a legacy 2-port bridge removes stale mode=wires.
+        let legacy_cfg = lqos_config::Config {
+            bridge: Some(lqos_config::BridgeConfig {
+                to_internet: "wan0".into(),
+                to_network: "lan0".into(),
+                wires: Vec::new(),
+                mtu: None,
+            }),
+            single_interface: None,
+            ..lqos_config::Config::default()
+        };
+        let reverted = super::ensure_bridge_interface_topology_at_with_env_file(
+            &conf_path,
+            &legacy_cfg,
+            &root,
+            &root.join("class/net"),
+            &env_path,
+        )
+        .unwrap();
+        assert_eq!(reverted.as_deref(), Some(conf_path.as_path()));
+        let after_revert: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&conf_path).unwrap()).unwrap();
+        assert!(after_revert.get("interface_topology").is_none());
+
+        // Switching from wires to single_interface replaces mode=wires with mode=stick.
+        super::ensure_bridge_interface_topology_at_with_env_file(
+            &conf_path,
+            &cfg,
+            &root,
+            &root.join("class/net"),
+            &env_path,
+        )
+        .unwrap();
+        let stick_cfg = lqos_config::Config {
+            bridge: None,
+            single_interface: Some(lqos_config::SingleInterfaceConfig {
+                interface: "wan0".into(),
+                internet_vlan: 100,
+                network_vlan: 200,
+                mtu: None,
+            }),
+            ..lqos_config::Config::default()
+        };
+        let switched = super::ensure_bridge_interface_topology_at_with_env_file(
+            &conf_path,
+            &stick_cfg,
+            &root,
+            &root.join("class/net"),
+            &env_path,
+        )
+        .unwrap();
+        assert_eq!(switched.as_deref(), Some(conf_path.as_path()));
+        let after_switch: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&conf_path).unwrap()).unwrap();
+        assert_eq!(after_switch["interface_topology"]["mode"], "stick");
+        assert_eq!(after_switch["interface_topology"]["device"], "0000:01:00.0");
     }
 }

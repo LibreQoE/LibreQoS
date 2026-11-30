@@ -320,7 +320,112 @@ function initSupportTickets() {
     refreshTickets();
 }
 
+function formatBundleBytes(bytes) {
+    const n = Number(bytes) || 0;
+    if (n >= 1024 * 1024) {
+        return `${(n / (1024 * 1024)).toFixed(2)} MiB`;
+    }
+    if (n >= 1024) {
+        return `${(n / 1024).toFixed(1)} KiB`;
+    }
+    return `${n} B`;
+}
+
+function setBundleStatus(message, tone = "muted") {
+    const el = document.getElementById("supportBundleStatus");
+    if (!el) return;
+    el.className = "small mt-2";
+    if (tone === "danger") {
+        el.classList.add("text-danger");
+    } else if (tone === "success") {
+        el.classList.add("text-success");
+    } else {
+        el.classList.add("text-body-secondary");
+    }
+    el.textContent = message;
+}
+
+async function copySupportSummary() {
+    const btn = document.getElementById("btnCopySupportSummary");
+    if (btn) btn.disabled = true;
+    try {
+        const res = await fetch("/local-api/support/summary", { credentials: "same-origin" });
+        if (!res.ok) {
+            throw new Error(await res.text() || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        await navigator.clipboard.writeText(data.summary_text || "");
+        setBundleStatus(t("help.diagnostics.summary_copied"), "success");
+    } catch (err) {
+        setBundleStatus(t("help.diagnostics.error", { message: String(err?.message || err) }), "danger");
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function downloadSupportBundle() {
+    const btn = document.getElementById("btnDownloadSupportBundle");
+    const hotcoreEl = document.getElementById("chkIncludeHotcore");
+    const manifestEl = document.getElementById("supportBundleManifest");
+    const includeHotcore = Boolean(hotcoreEl && hotcoreEl.checked);
+    if (btn) btn.disabled = true;
+    if (manifestEl) {
+        manifestEl.classList.add("d-none");
+        manifestEl.innerHTML = "";
+    }
+    setBundleStatus(
+        includeHotcore ? t("help.diagnostics.collecting_hotcore") : t("help.diagnostics.collecting"),
+        "muted"
+    );
+
+    try {
+        const res = await fetch("/local-api/support/bundle", {
+            method: "POST",
+            credentials: "same-origin",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ include_hotcore: includeHotcore }),
+        });
+        if (!res.ok) {
+            throw new Error(await res.text() || `HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        setBundleStatus(
+            t("help.diagnostics.ready", {
+                filename: data.filename,
+                size: formatBundleBytes(data.size_bytes),
+                redactions: String(data.total_redactions ?? 0),
+            }),
+            "success"
+        );
+        if (manifestEl && Array.isArray(data.files) && data.files.length > 0) {
+            const listItems = data.files
+                .map((f) => `<li><code>${escapeHtml(f.name)}</code> (${escapeHtml(formatBundleBytes(f.size_bytes))})</li>`)
+                .join("");
+            manifestEl.innerHTML = `<details class="small text-body-secondary">
+                <summary>${escapeHtml(t("help.diagnostics.manifest_toggle", { count: String(data.files.length) }))}</summary>
+                <div class="mt-1 mb-1"><code>SHA-256: ${escapeHtml(data.sha256 || "")}</code></div>
+                <ul class="mb-0">${listItems}</ul>
+            </details>`;
+            manifestEl.classList.remove("d-none");
+        }
+        if (data.download_url) {
+            const a = document.createElement("a");
+            a.href = data.download_url;
+            a.download = data.filename || "libreqos-support.tar.gz";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+        }
+    } catch (err) {
+        setBundleStatus(t("help.diagnostics.error", { message: String(err?.message || err) }), "danger");
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
 // Perform wireups
+$("#btnCopySupportSummary").on("click", copySupportSummary);
+$("#btnDownloadSupportBundle").on("click", downloadSupportBundle);
 $("#btnNewTicket").on("click", openNewTicketModal);
 $("#btnSubmitTicket").on("click", submitNewTicket);
 $("#btnRefreshTickets").on("click", () => refreshTickets());

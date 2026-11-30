@@ -1058,6 +1058,7 @@ esac
             bridge: Some(lqos_config::BridgeConfig {
                 to_internet,
                 to_network,
+                wires: Vec::new(),
                 mtu: None,
             }),
             single_interface: None,

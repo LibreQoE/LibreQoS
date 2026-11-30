@@ -1177,7 +1177,7 @@ pub fn get_circuit_by_id(desired_circuit_id: String) -> BusResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::runtime_config_test_lock;
+    use crate::test_support::{network_json_test_lock, runtime_config_test_lock};
     use crate::throughput_tracker::{
         RawThroughputTestEntry, RttBuffer, replace_raw_throughput_for_test,
     };
@@ -1333,6 +1333,9 @@ mod tests {
         let _runtime_guard = runtime_config_test_lock()
             .lock()
             .expect("runtime config test lock should not be poisoned");
+        let _network_guard = network_json_test_lock()
+            .lock()
+            .expect("network.json test lock should not be poisoned");
         let effective_circuit_id = "deadlock-effective-circuit";
         let effective_device_id = "deadlock-effective-device";
         let alias_circuit_id = "deadlock-alias-circuit";

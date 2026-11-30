@@ -81,10 +81,13 @@ pub fn bind_mode(facts: BindFacts) -> BindMode {
 /// The computed NIC plan (the preflight prints it; the operator pre-approves).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NicPlan {
-    /// The configured dataplane pair (`to_internet`, `to_network`).
+    /// The configured dataplane interfaces (`to_internet`, `to_network`, or
+    /// `2*N` wire interfaces in `(wan, lan)` order).
     pub pair: Vec<String>,
-    /// The resolved PCI BDFs (WAN then LAN), when the netdevs are still bound.
+    /// The resolved PCI BDFs in the same order as `pair`, when resolvable.
     pub bdfs: Vec<String>,
+    /// Resolved `(bdf, numa_node)` entries for BDFs reporting `numa_node >= 0`.
+    pub numa_nodes: Vec<(String, i32)>,
     /// The bind mode.
     pub mode: BindMode,
     /// The PMD search directory.
@@ -98,20 +101,79 @@ impl NicPlan {
     pub fn orientation(&self) -> String {
         if self.bdfs.len() == 2 {
             format!("{} (WAN) + {} (LAN)", self.bdfs[0], self.bdfs[1])
+        } else if self.bdfs.len() >= 4 && self.bdfs.len() % 2 == 0 {
+            self.bdfs
+                .chunks_exact(2)
+                .enumerate()
+                .map(|(idx, pair)| format!("wire {idx}: {} (WAN) <-> {} (LAN)", pair[0], pair[1]))
+                .collect::<Vec<_>>()
+                .join(", ")
         } else {
             "unresolved (NICs already bound, or not a PCI pair)".to_string()
         }
     }
+
+    /// lqos-74t.205 (L7): returns a blocking error message when a multi-wire
+    /// deployment's resolved NICs span more than one NUMA node.
+    pub fn numa_mismatch(&self) -> Option<String> {
+        if self.pair.len() <= 2 {
+            return None;
+        }
+        let mut first: Option<(&str, i32)> = None;
+        for (bdf, node) in &self.numa_nodes {
+            if *node < 0 {
+                continue;
+            }
+            match first {
+                None => first = Some((bdf.as_str(), *node)),
+                Some((first_bdf, first_node)) if first_node != *node => {
+                    return Some(format!(
+                        "all Wires dataplane NICs must share one NUMA node (L7): \
+                         {first_bdf} is on NUMA node {first_node}, {bdf} is on NUMA node {node}"
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        None
+    }
 }
 
-/// Resolve a configured interface to its PCI BDF (`/sys/class/net/<iface>/device`).
-/// Valid only BEFORE the bind (the netdev vanishes after it).
+fn is_pci_bdf(value: &str) -> bool {
+    let b = value.as_bytes();
+    b.len() == 12
+        && b[0..4].iter().all(u8::is_ascii_hexdigit)
+        && b[4] == b':'
+        && b[5..7].iter().all(u8::is_ascii_hexdigit)
+        && b[7] == b':'
+        && b[8..10].iter().all(u8::is_ascii_hexdigit)
+        && b[10] == b'.'
+        && (b'0'..=b'7').contains(&b[11])
+}
+
+fn pci_numa_node_at(sysfs: &Path, bdf: &str) -> Option<i32> {
+    let raw = std::fs::read_to_string(sysfs.join("bus/pci/devices").join(bdf).join("numa_node"))
+        .ok()?;
+    let node = raw.trim().parse::<i32>().ok()?;
+    (node >= 0).then_some(node)
+}
+
+/// Resolve a configured interface to its PCI BDF (`/sys/class/net/<iface>/device`),
+/// or pass through an already-formatted PCI BDF. Valid only BEFORE the bind
+/// when given a netdev name (the netdev vanishes after it).
 pub fn bdf_from_iface(iface: &str) -> Option<String> {
+    bdf_from_iface_at(Path::new("/sys"), iface)
+}
+
+fn bdf_from_iface_at(sysfs: &Path, iface: &str) -> Option<String> {
     let iface = iface.trim();
     if iface.is_empty() {
         return None;
     }
-    let target = std::fs::read_link(Path::new("/sys/class/net").join(iface).join("device")).ok()?;
+    if is_pci_bdf(iface) {
+        return Some(iface.to_ascii_lowercase());
+    }
+    let target = std::fs::read_link(sysfs.join("class/net").join(iface).join("device")).ok()?;
     target
         .file_name()
         .and_then(|name| name.to_str())
@@ -134,13 +196,28 @@ pub fn check(pair: &[String]) -> NicPlan {
 
 /// The testable surface: plan from explicit facts.
 pub fn check_with(pair: &[String], facts: BindFacts, pmd_present: bool) -> NicPlan {
+    check_with_sysfs(pair, facts, pmd_present, Path::new("/sys"))
+}
+
+/// Hermetic testable surface over an explicit sysfs root.
+pub fn check_with_sysfs(
+    pair: &[String],
+    facts: BindFacts,
+    pmd_present: bool,
+    sysfs: &Path,
+) -> NicPlan {
     let bdfs: Vec<String> = pair
         .iter()
-        .filter_map(|iface| bdf_from_iface(iface))
+        .filter_map(|iface| bdf_from_iface_at(sysfs, iface))
+        .collect();
+    let numa_nodes: Vec<(String, i32)> = bdfs
+        .iter()
+        .filter_map(|bdf| pci_numa_node_at(sysfs, bdf).map(|node| (bdf.clone(), node)))
         .collect();
     NicPlan {
         pair: pair.to_vec(),
         bdfs,
+        numa_nodes,
         mode: bind_mode(facts),
         pmd_dir: PMD_DIR.to_string(),
         pmd_present,
@@ -236,5 +313,58 @@ mod tests {
             false,
         );
         assert!(plan.mode.label().contains("enable_unsafe_noiommu_mode=1"));
+    }
+
+    #[test]
+    fn multi_wire_plan_formats_orientation_and_checks_single_numa() {
+        let root = std::env::temp_dir().join(format!("lqos_preflight_wires_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (bdf, numa) in [
+            ("0000:01:00.0", "0"),
+            ("0000:01:00.1", "0"),
+            ("0000:02:00.0", "0"),
+            ("0000:02:00.1", "0"),
+            ("0000:81:00.0", "1"),
+            ("0000:81:00.1", "1"),
+        ] {
+            let dir = root.join("bus/pci/devices").join(bdf);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("numa_node"), numa).unwrap();
+        }
+        let facts = BindFacts {
+            iommu: true,
+            vfio_available: true,
+            uio_available: true,
+        };
+        let same_numa = check_with_sysfs(
+            &[
+                "0000:01:00.0".into(),
+                "0000:01:00.1".into(),
+                "0000:02:00.0".into(),
+                "0000:02:00.1".into(),
+            ],
+            facts,
+            true,
+            &root,
+        );
+        assert_eq!(same_numa.bdfs.len(), 4);
+        assert!(same_numa.orientation().contains("wire 0:"));
+        assert!(same_numa.orientation().contains("wire 1:"));
+        assert!(same_numa.numa_mismatch().is_none());
+
+        let cross_numa = check_with_sysfs(
+            &[
+                "0000:01:00.0".into(),
+                "0000:01:00.1".into(),
+                "0000:81:00.0".into(),
+                "0000:81:00.1".into(),
+            ],
+            facts,
+            true,
+            &root,
+        );
+        let msg = cross_numa.numa_mismatch().expect("cross-NUMA mismatch");
+        assert!(msg.contains("NUMA"), "{msg}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

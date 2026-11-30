@@ -53,15 +53,11 @@ impl NetplanReport {
     }
 }
 
-/// Extract the dataplane pair names from the host config (`bridge` or
-/// `single_interface`).
+/// Extract the dataplane interface names from the host config (`bridge`,
+/// including multi-wire `bridge.wires`, or `single_interface`).
 pub fn pair_from_config(config: &lqos_config::Config) -> Vec<String> {
     if let Some(bridge) = &config.bridge {
-        return [bridge.to_internet.trim(), bridge.to_network.trim()]
-            .into_iter()
-            .filter(|name| !name.is_empty())
-            .map(ToOwned::to_owned)
-            .collect();
+        return bridge.all_interfaces();
     }
     if let Some(single) = &config.single_interface {
         let name = single.interface.trim();
@@ -344,5 +340,37 @@ mod tests {
     fn an_absent_directory_is_no_conflict() {
         let report = check_at(Path::new("/nonexistent-lqos-netplan"), &pair());
         assert!(!report.has_conflict());
+    }
+
+    #[test]
+    fn multi_wire_pair_from_config_returns_all_wire_ports_and_checks_netplan() {
+        let cfg = lqos_config::Config {
+            bridge: Some(lqos_config::BridgeConfig {
+                wires: vec![
+                    lqos_config::BridgeWireConfig {
+                        to_internet: "ens1f0".into(),
+                        to_network: "ens1f1".into(),
+                    },
+                    lqos_config::BridgeWireConfig {
+                        to_internet: "ens2f0".into(),
+                        to_network: "ens2f1".into(),
+                    },
+                ],
+                ..lqos_config::BridgeConfig::default()
+            }),
+            single_interface: None,
+            ..lqos_config::Config::default()
+        };
+        let ports = pair_from_config(&cfg);
+        assert_eq!(ports, vec!["ens1f0", "ens1f1", "ens2f0", "ens2f1"]);
+
+        let dir = Scratch::new("multi_wire");
+        dir.write(
+            "50-cloud-init.yaml",
+            "network:\n  version: 2\n  bridges:\n    br1:\n      interfaces: [ens2f0, ens2f1]\n",
+        );
+        let report = check_at(&dir.0, &ports);
+        assert!(report.has_conflict());
+        assert_eq!(report.conflicting[0].name, "br1");
     }
 }

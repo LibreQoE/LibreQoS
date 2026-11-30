@@ -825,6 +825,111 @@ pub fn write_plan_from_setup(
     cfg: &lqos_config::Config,
 ) -> Result<(ManagedPlanOutcome, String), String> {
     use crate::bootstrap::bridge_env_value;
+    // lqos-74t.205.1: transparent multi-wire (`[bridge] wires = [...]`).
+    if cfg
+        .bridge
+        .as_ref()
+        .is_some_and(|bridge| bridge.is_multi_wire())
+    {
+        let wire_pairs = match crate::bootstrap::derive_bridge_wire_bdf_pairs(cfg) {
+            Some(pairs) => pairs,
+            None => {
+                let persisted = crate::bootstrap::bridge_env_wire_bdfs();
+                if persisted.len() > 1 {
+                    crate::bootstrap::validate_bridge_wire_bdf_pairs_at(
+                        Path::new("/sys"),
+                        &persisted,
+                    )?;
+                    persisted
+                } else {
+                    return Err(
+                        "multi-wire [bridge] wires configured, but wire BDFs could not be resolved \
+                         and LQOS_DPDK_WIRE_BDFS is unset; run setup before the DPDK bind"
+                            .into(),
+                    );
+                }
+            }
+        };
+        let pair_tuples: Vec<(String, String)> = wire_pairs
+            .iter()
+            .map(|p| (p.wan.clone(), p.lan.clone()))
+            .collect();
+        // W7: derived_workers uses the MINIMUM NIC queue count across all wire ports.
+        let mut min_queues: Option<u32> = None;
+        for (wan_p, lan_p) in &pair_tuples {
+            for bdf in [wan_p.as_str(), lan_p.as_str()] {
+                if let Some(q) = nic_rx_queue_count(bdf) {
+                    min_queues = Some(min_queues.map_or(q, |m| m.min(q)));
+                }
+            }
+        }
+        let wan0 = pair_tuples[0].0.clone();
+        let facts = gather_facts(cfg, &wan0, min_queues, true)?;
+        let resolve_wire_driver = |bdf: &str, role: &str| -> String {
+            let role_key = if role == "WAN" {
+                "LQOS_DPDK_ORIG_WAN_DRIVER"
+            } else {
+                "LQOS_DPDK_ORIG_LAN_DRIVER"
+            };
+            driver_of_bdf(bdf)
+                .filter(|driver| !crate::nic_bind::is_dpdk_driver(driver))
+                .or_else(|| crate::bootstrap::state_original_driver_for_bdf(bdf))
+                .or_else(|| {
+                    crate::nic_bind::kernel_driver_for(&crate::nic_bind::PciSysfs::system(), bdf)
+                })
+                .or_else(|| bridge_env_value(role_key))
+                .or_else(|| crate::bootstrap::state_original_driver(role))
+                .unwrap_or_else(|| "mlx5_core".into())
+        };
+        let mut port_drivers_owned: Vec<(String, String)> = Vec::with_capacity(pair_tuples.len() * 2);
+        for (wan_p, lan_p) in &pair_tuples {
+            port_drivers_owned.push((wan_p.clone(), resolve_wire_driver(wan_p, "WAN")));
+            port_drivers_owned.push((lan_p.clone(), resolve_wire_driver(lan_p, "LAN")));
+        }
+        let port_driver_refs: Vec<(&str, &str)> = port_drivers_owned
+            .iter()
+            .map(|(b, d)| (b.as_str(), d.as_str()))
+            .collect();
+        let plan = validate_uniform_wire_bind_class(&port_driver_refs, iommu_present())?;
+        let driver = port_drivers_owned[0].1.clone();
+        let content = managed_env_block_with_wires(&plan, &pair_tuples, &facts, facts.workers);
+        write_managed_dropin_at(Path::new(MANAGED_DROPIN), &content)
+            .map_err(|e| format!("ports-plan write failed: {e}"))?;
+        let out = ManagedPlanOutcome {
+            workers: facts.workers,
+            overridden: facts.workers_source == WorkersSource::Override,
+            source: facts.workers_source,
+        };
+        let mut msg = format!(
+            "Multi-wire ports plan ({} wires) written to {MANAGED_DROPIN}: workers={}{} \
+             (link={}Mbps cores={} min_queues={} driver={driver})",
+            pair_tuples.len(),
+            out.workers,
+            if out.overridden { " (override)" } else { "" },
+            facts.link_mbps,
+            facts.physical_cores,
+            facts.nic_queue_count
+        );
+        if !facts.topology_ok {
+            msg.push_str(" [WARN: cpu topology unavailable -- logical count used]");
+        }
+        if let Some(warn) = multi_wire_worker_warning(
+            pair_tuples.len(),
+            out.workers,
+            facts.nic_queue_count,
+        ) {
+            msg.push_str(&format!(" [WARN: {warn}]"));
+        }
+        return Ok((out, msg));
+    }
+    // Reverting from multi-wire to a 2-port bridge must clear any stale
+    // LQOS_DPDK_WIRE_BDFS from bridge.env and stale mode="wires" from bridge.conf
+    // so bind/restore and bridge boot never act on old wire ports.
+    let _ = crate::bootstrap::clear_bridge_env_value(crate::bootstrap::ENV_WIRE_BDFS);
+    let _ = crate::bootstrap::ensure_bridge_interface_topology_at(
+        Path::new(crate::bootstrap::DEFAULT_BRIDGE_CONF_PATH),
+        cfg,
+    );
     // Card R5: the pair the operator just selected (netdevs present) wins. The
     // effective env pair is read only post-bind; reading it first let an OLD
     // `50-ports.conf` pair shadow a new selection, so a re-selection never took.
@@ -962,6 +1067,26 @@ pub fn managed_env_block_with_workers(
     facts: &PortsPlanFacts,
     workers: u32,
 ) -> String {
+    managed_env_block_with_wires(
+        plan,
+        &[(wan_bdf.to_string(), lan_bdf.to_string())],
+        facts,
+        workers,
+    )
+}
+
+/// Multi-wire aware managed drop-in builder (`lqos-74t.205.1`). One pair
+/// produces output byte-for-byte identical to the legacy two-port builder.
+pub fn managed_env_block_with_wires(
+    plan: &PortPlan,
+    pairs: &[(String, String)],
+    facts: &PortsPlanFacts,
+    workers: u32,
+) -> String {
+    let (wan_bdf, lan_bdf) = pairs
+        .first()
+        .map(|(w, l)| (w.as_str(), l.as_str()))
+        .unwrap_or(("", ""));
     let mut out = String::new();
     let cfg_path = lqos_config::config_path();
     out.push_str(&format!(
@@ -974,16 +1099,26 @@ pub fn managed_env_block_with_workers(
     out.push_str("# Operator worker overrides belong in lqos.conf ([queues] workers).\n");
     out.push_str("# Drop-ins sorted after this one still win.\n");
     out.push_str(&format!("LIBREQOS_DPDK_ENGINE={}\n", engine_key(plan)));
-    out.push_str(&format!(
-        "LIBREQOS_DPDK_EAL_ARGS={}\n",
+    let eal = if pairs.len() > 1 {
+        eal_args_for_wires(pairs)
+    } else {
         eal_args_for_baked(
             wan_bdf,
             lan_bdf,
-            bundled_eal_pmd_dir(Path::new(BUNDLED_DPDK_LIB_DIR)).as_deref()
+            bundled_eal_pmd_dir(Path::new(BUNDLED_DPDK_LIB_DIR)).as_deref(),
         )
-    ));
+    };
+    out.push_str(&format!("LIBREQOS_DPDK_EAL_ARGS={eal}\n"));
     out.push_str(&format!("LQOS_DPDK_WAN_BDF={wan_bdf}\n"));
     out.push_str(&format!("LQOS_DPDK_LAN_BDF={lan_bdf}\n"));
+    if pairs.len() > 1 {
+        let encoded = pairs
+            .iter()
+            .map(|(w, l)| format!("{}/{}", w.trim(), l.trim()))
+            .collect::<Vec<_>>()
+            .join(",");
+        out.push_str(&format!("LQOS_DPDK_WIRE_BDFS={encoded}\n"));
+    }
     // lqos-74t.4.1: `LIBREQOS_DPDK_SWAP_PORTS` is RETIRED — the explicit WAN/LAN
     // BDF pair above + the WAN-first EAL order ARE the orientation (and the
     // runtime's no-explicit-pair default now matches this order).
@@ -1047,6 +1182,13 @@ pub fn managed_env_block_with_workers(
             out.push('\n');
         }
     }
+    if let Some(warn) = multi_wire_worker_warning(pairs.len(), workers, nic_queue_count) {
+        for line in warn.lines() {
+            out.push_str("# ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
     // (the reviewer (1)) Emit DISTINCT MANAGED keys, NOT an APP_ARGS blob: the blob
     // would shadow a packaged-bridge.env operator APP_ARGS (later-wins) and make
     // the precedence undetectable. The wrapper MERGES these; an operator
@@ -1058,6 +1200,62 @@ pub fn managed_env_block_with_workers(
         out.push_str("LIBREQOS_DPDK_BIND_ID=1af4 1041\n");
     }
     out
+}
+
+/// lqos-74t.205 (B-new-2): validates that every port in a multi-wire set maps
+/// to the same DPDK bind mode (e.g. refuses mixing in-place `mlx5_core` with
+/// vfio-bound `i40e`/`ixgbe`, since `50-ports.conf` emits one shared bind mode).
+pub fn validate_uniform_wire_bind_class(
+    port_drivers: &[(&str, &str)],
+    iommu: bool,
+) -> Result<PortPlan, String> {
+    let Some(&(first_bdf, first_driver)) = port_drivers.first() else {
+        return Err("multi-wire plan requires at least one dataplane port".to_string());
+    };
+    let first_plan = plan(first_driver, iommu)
+        .ok_or_else(|| format!("unsupported NIC driver '{first_driver}' on {first_bdf} (Tier 3)"))?;
+    for &(bdf, driver) in &port_drivers[1..] {
+        let port_plan = plan(driver, iommu)
+            .ok_or_else(|| format!("unsupported NIC driver '{driver}' on {bdf} (Tier 3)"))?;
+        if port_plan.bind_mode != first_plan.bind_mode {
+            return Err(format!(
+                "multi-wire ports span incompatible NIC bind classes: {first_bdf} \
+                 ({first_driver}, bind={}) vs {bdf} ({driver}, bind={}); all 2*N wire ports \
+                 must share one DPDK bind class",
+                bind_mode_key(&first_plan),
+                bind_mode_key(&port_plan)
+            ));
+        }
+    }
+    Ok(first_plan)
+}
+
+/// lqos-74t.205: multi-wire worker-sizing advisory. Each worker polls `wire_count`
+/// RX ports per direction (1 burst per lap) and active workers are bounded by
+/// per-port hardware queue count (`min_queues`). Emit a loud warning whenever
+/// multi-wire fan-out stretches per-port drain cycles against a tight worker or
+/// queue ceiling.
+pub fn multi_wire_worker_warning(
+    wire_count: usize,
+    workers: u32,
+    min_queues: u32,
+) -> Option<String> {
+    if wire_count <= 1 {
+        return None;
+    }
+    let min_q = min_queues.max(1);
+    let recommended_min = (wire_count * 2) as u32;
+    if workers >= min_q || workers < recommended_min {
+        return Some(format!(
+            "WARNING: multi-wire mode ({wire_count} wires / {} dataplane ports) runs with \
+             workers={workers} (per-port min_queues={min_q}). Each worker polls {wire_count} \
+             ports per direction at 1 burst/lap and active workers are capped by per-port \
+             rx_queue_count; ensure NIC hardware queues and [queues] workers scale with total \
+             aggregate multi-wire throughput.",
+            wire_count * 2
+        ));
+    }
+    None
 }
 
 /// The DPDK engine the bridge runs (`LIBREQOS_DPDK_ENGINE`-class).
@@ -1384,6 +1582,34 @@ fn eal_attach_args(wan_bdf: &str, lan_bdf: &str) -> String {
     } else {
         format!("-a {wan_bdf} -a {lan_bdf}")
     }
+}
+
+/// lqos-74t.205.1 (W7): EAL `-a` attachments for `1..=8` wire pairs in
+/// WAN-first order (all WAN BDFs, then all LAN BDFs, deduplicated).
+pub fn eal_attach_args_for_wires(pairs: &[(String, String)]) -> String {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut args = Vec::with_capacity(pairs.len() * 2);
+    for (wan, _) in pairs {
+        let bdf = wan.trim();
+        if !bdf.is_empty() && seen.insert(bdf.to_ascii_lowercase()) {
+            args.push(format!("-a {bdf}"));
+        }
+    }
+    for (_, lan) in pairs {
+        let bdf = lan.trim();
+        if !bdf.is_empty() && seen.insert(bdf.to_ascii_lowercase()) {
+            args.push(format!("-a {bdf}"));
+        }
+    }
+    args.join(" ")
+}
+
+/// EAL args with `-d <private>` for `1..=8` wire pairs.
+pub fn eal_args_for_wires(pairs: &[(String, String)]) -> String {
+    format!(
+        "-d {PRIVATE_PMD_PATH} {}",
+        eal_attach_args_for_wires(pairs)
+    )
 }
 
 /// The legacy/transitional EAL args: an explicit `-d <private>` because the
@@ -2434,6 +2660,91 @@ mod tests {
         assert!(low_worker_warning(facts.link_mbps, 2).is_some());
         assert!(low_worker_warning(1_000, 2).is_none());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn eal_and_managed_block_support_multi_wire_and_preserve_single_wire() {
+        let m = plan("mlx5_core", true).unwrap();
+        let facts = PortsPlanFacts {
+            link_mbps: 10_000,
+            physical_cores: 16,
+            nic_queue_count: 16,
+            workers: 8,
+            workers_source: WorkersSource::Derived,
+            worker_adoption: WorkerAdoption::None,
+            topology_ok: true,
+        };
+        let single_legacy =
+            managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 8);
+        let single_wires = managed_env_block_with_wires(
+            &m,
+            &[("0000:01:00.0".into(), "0000:01:00.1".into())],
+            &facts,
+            8,
+        );
+        assert_eq!(single_legacy, single_wires);
+        assert!(!single_wires.contains("LQOS_DPDK_WIRE_BDFS="));
+
+        let two_wires = vec![
+            ("0000:01:00.0".to_string(), "0000:01:00.1".to_string()),
+            ("0000:02:00.0".to_string(), "0000:02:00.1".to_string()),
+        ];
+        assert_eq!(
+            eal_args_for_wires(&two_wires),
+            format!(
+                "-d {PRIVATE_PMD_PATH} -a 0000:01:00.0 -a 0000:02:00.0 -a 0000:01:00.1 -a 0000:02:00.1"
+            )
+        );
+        let block = managed_env_block_with_wires(&m, &two_wires, &facts, 8);
+        assert!(
+            block.contains(
+                "LQOS_DPDK_WIRE_BDFS=0000:01:00.0/0000:01:00.1,0000:02:00.0/0000:02:00.1\n"
+            ),
+            "{block}"
+        );
+        assert!(block.contains("LQOS_DPDK_WAN_BDF=0000:01:00.0\n"), "{block}");
+        assert!(block.contains("LQOS_DPDK_LAN_BDF=0000:01:00.1\n"), "{block}");
+        assert!(multi_wire_worker_warning(1, 2, 2).is_none());
+        let warn = multi_wire_worker_warning(4, 4, 4).expect("4-wire queue-capped warning");
+        assert!(warn.contains("4 wires / 8 dataplane ports"), "{warn}");
+        assert!(warn.contains("per-port min_queues=4"), "{warn}");
+
+        // B-new-2: uniform bind classes pass; mixed mlx5 + Intel fails loudly.
+        assert!(
+            validate_uniform_wire_bind_class(
+                &[
+                    ("0000:01:00.0", "mlx5_core"),
+                    ("0000:01:00.1", "mlx5_core"),
+                    ("0000:02:00.0", "mlx5_core"),
+                    ("0000:02:00.1", "mlx5_core"),
+                ],
+                true
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_uniform_wire_bind_class(
+                &[
+                    ("0000:01:00.0", "i40e"),
+                    ("0000:01:00.1", "i40e"),
+                    ("0000:02:00.0", "ixgbe"),
+                    ("0000:02:00.1", "ixgbe"),
+                ],
+                true
+            )
+            .is_ok()
+        );
+        let mixed_err = validate_uniform_wire_bind_class(
+            &[
+                ("0000:01:00.0", "mlx5_core"),
+                ("0000:01:00.1", "mlx5_core"),
+                ("0000:02:00.0", "i40e"),
+                ("0000:02:00.1", "i40e"),
+            ],
+            true,
+        )
+        .unwrap_err();
+        assert!(mixed_err.contains("incompatible NIC bind classes"), "{mixed_err}");
     }
 
 }

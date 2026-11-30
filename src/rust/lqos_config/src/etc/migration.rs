@@ -194,6 +194,7 @@ fn migrate_bridge(
         new_config.bridge = Some(BridgeConfig {
             to_internet: python_config.interface_b.clone(),
             to_network: python_config.interface_a.clone(),
+            wires: Vec::new(),
             mtu: None,
         });
     }

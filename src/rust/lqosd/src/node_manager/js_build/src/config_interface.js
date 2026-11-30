@@ -48,7 +48,13 @@ function renderSummary(config) {
     const vlansLabel = document.getElementById("ifaceVlansLabel");
     const vlans = document.getElementById("ifaceVlans");
     if (bridge) {
-        setText("ifaceMode", t("config.interface.readonly.mode_bridge"));
+        const wireCount = Array.isArray(bridge.wires) ? bridge.wires.length : 0;
+        setText(
+            "ifaceMode",
+            wireCount > 1
+                ? t("config.interface.readonly.mode_wires", {count: wireCount})
+                : t("config.interface.readonly.mode_bridge"),
+        );
         setText("ifaceMtu", bridge.mtu ? String(bridge.mtu) : t("config.interface.readonly.default"));
         vlansLabel?.classList.add("d-none");
         vlans?.classList.add("d-none");
@@ -64,9 +70,39 @@ function renderSummary(config) {
     }
 }
 
-function interfaceNameFor(role, config) {
+// translatable: false — "WAN" is the backend role token from DataplanePortView
+function isWanRole(role) {
+    const normalized = String(role || "").trim().toUpperCase();
+    return normalized === "WAN" || normalized.endsWith(" WAN");
+}
+
+function roleLabelFor(port) {
+    const wan = isWanRole(port.role);
+    if (port.wire_index !== null && port.wire_index !== undefined) {
+        return wan
+            ? t("config.interface.readonly.role_wire_wan", {wire: port.wire_index})
+            : t("config.interface.readonly.role_wire_lan", {wire: port.wire_index});
+    }
+    return wan
+        ? t("config.interface.readonly.role_wan")
+        : t("config.interface.readonly.role_lan");
+}
+
+function interfaceNameFor(port, config) {
     if (config?.single_interface) return config.single_interface.interface || "";
-    if (role === "WAN") return config?.bridge?.to_internet || "";
+    const wires = config?.bridge?.wires;
+    if (
+        Array.isArray(wires)
+        && wires.length > 0
+        && port.wire_index !== null
+        && port.wire_index !== undefined
+    ) {
+        const wire = wires[port.wire_index];
+        if (wire) {
+            return isWanRole(port.role) ? (wire.to_internet || "") : (wire.to_network || "");
+        }
+    }
+    if (isWanRole(port.role)) return config?.bridge?.to_internet || "";
     return config?.bridge?.to_network || "";
 }
 
@@ -112,7 +148,13 @@ function linkCell(port) {
         : `<span class="badge text-bg-danger">${escapeHtml(t("config.interface.link.down"))}</span>`;
     const text = port.link_text ? `<div class="small text-secondary">${escapeHtml(port.link_text)}</div>` : "";
     const mac = port.mac ? `<div class="small"><code>${escapeHtml(port.mac)}</code></div>` : "";
-    return `${badge}${text}${mac}`;
+    const isWire = port.wire_index !== null && port.wire_index !== undefined;
+    const dropCount = typeof port.wire_down_drops === "number" ? port.wire_down_drops : 0;
+    const dropsClass = dropCount > 0 ? "small text-danger fw-semibold" : "small text-secondary";
+    const wireDrops = (isWire || dropCount > 0)
+        ? `<div class="${dropsClass}">${escapeHtml(t("config.interface.link.wire_down_drops", {count: dropCount}))}</div>`
+        : "";
+    return `${badge}${text}${mac}${wireDrops}`;
 }
 
 function saveAlias(bdf, rawValue, button) {
@@ -147,10 +189,8 @@ function renderPorts(ports, config) {
         return;
     }
     body.innerHTML = ports.map((port) => {
-        const role = port.role === "WAN"
-            ? t("config.interface.readonly.role_wan")
-            : t("config.interface.readonly.role_lan");
-        const name = interfaceNameFor(port.role, config) || "-";
+        const role = roleLabelFor(port);
+        const name = interfaceNameFor(port, config) || "-";
         const driver = port.driver || t("config.interface.readonly.no_driver");
         const bound = port.bound_to_dpdk
             ? ` <span class="badge text-bg-success">${escapeHtml(t("config.interface.readonly.bound"))}</span>`

@@ -277,6 +277,132 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
     // lqos-74t.37.7: an on-a-stick box legitimately persists the SAME BDF in
     // both keys. The single arm allows that (and validates the one device);
     // the two-port arm keeps rejecting it.
+    let config_wants_wires = lqos_config::load_config()
+        .ok()
+        .map(|cfg| cfg.bridge.as_ref().is_some_and(|b| b.is_multi_wire()));
+    let wire_pairs = lqos_setup::bootstrap::bridge_env_wire_bdfs();
+    // Cross-check against lqos.conf when readable: if the operator reverted
+    // from multi-wire to a 2-port or single-interface config, clear the stale
+    // LQOS_DPDK_WIRE_BDFS key before binding the new pair (still allow
+    // `--unbind` to release previously bound wire ports).
+    if wire_pairs.len() > 1 && !unbind && config_wants_wires == Some(false) {
+        let _ = lqos_setup::bootstrap::clear_bridge_env_value(
+            lqos_setup::bootstrap::ENV_WIRE_BDFS,
+        );
+    }
+    if wire_pairs.len() > 1 && (unbind || config_wants_wires != Some(false)) {
+        if let Err(error) =
+            lqos_setup::bootstrap::validate_bridge_wire_bdf_pairs_at(Path::new("/sys"), &wire_pairs)
+        {
+            eprintln!("bind-nics (wires): {error}");
+            return 1;
+        }
+        let sysfs = PciSysfs::system();
+        if unbind {
+            for (idx, wp) in wire_pairs.iter().enumerate() {
+                for (role, key, bdf) in [
+                    ("WAN", ENV_ORIG_WAN_DRIVER, &wp.wan),
+                    ("LAN", ENV_ORIG_LAN_DRIVER, &wp.lan),
+                ] {
+                    let per_bdf = state_original_driver_for_bdf(bdf)
+                        .or_else(|| lqos_setup::nic_bind::kernel_driver_for(&sysfs, bdf));
+                    let drv = resolve_original(
+                        original_driver.as_deref(),
+                        per_bdf.or_else(|| bridge_env_value(key)).as_deref(),
+                        state_original_driver(role).as_deref(),
+                        bridge_env_value(ENV_ORIGINAL_DRIVER).as_deref(),
+                    )
+                    .unwrap_or_else(|| "i40e".to_string());
+                    match unbind_to(&sysfs, bdf, &drv) {
+                        Ok(()) => println!("rollback (wire {idx} {role}): {bdf} rebound to {drv}"),
+                        Err(err) => {
+                            eprintln!("rollback failed (wire {idx} {role} {bdf}): {err}");
+                            return 1;
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        let mode = match mode.as_deref() {
+            Some("vfio") => BindMode::Vfio,
+            Some("vfio-noiommu") => BindMode::VfioNoiommu,
+            Some("uio") => BindMode::Uio,
+            Some(other) => {
+                eprintln!("Unknown --mode {other} (expected vfio | vfio-noiommu | uio).");
+                return 2;
+            }
+            None => {
+                let mut port_drivers_owned: Vec<(String, String)> =
+                    Vec::with_capacity(wire_pairs.len() * 2);
+                for wp in &wire_pairs {
+                    for (role_key, bdf) in [
+                        (ENV_ORIG_WAN_DRIVER, &wp.wan),
+                        (ENV_ORIG_LAN_DRIVER, &wp.lan),
+                    ] {
+                        let drv = lqos_setup::port_class::driver_of_bdf(bdf)
+                            .filter(|driver| !lqos_setup::nic_bind::is_dpdk_driver(driver))
+                            .or_else(|| state_original_driver_for_bdf(bdf))
+                            .or_else(|| lqos_setup::nic_bind::kernel_driver_for(&sysfs, bdf))
+                            .or_else(|| bridge_env_value(role_key))
+                            .unwrap_or_else(|| "mlx5_core".to_string());
+                        port_drivers_owned.push((bdf.clone(), drv));
+                    }
+                }
+                let port_driver_refs: Vec<(&str, &str)> = port_drivers_owned
+                    .iter()
+                    .map(|(b, d)| (b.as_str(), d.as_str()))
+                    .collect();
+                match lqos_setup::port_class::validate_uniform_wire_bind_class(
+                    &port_driver_refs,
+                    lqos_setup::port_class::iommu_present(),
+                ) {
+                    Ok(plan) => match plan.bind_mode {
+                        Some(mode) => mode,
+                        None => {
+                            println!(
+                                "bind-nics (wires): {} stays in place (no bind required)",
+                                port_drivers_owned[0].1
+                            );
+                            return 0;
+                        }
+                    },
+                    Err(err) if err.contains("incompatible NIC bind classes") => {
+                        eprintln!("bind-nics (wires): {err}");
+                        return 1;
+                    }
+                    Err(err) => match decide_mode(&sysfs) {
+                        Some(mode) => mode,
+                        None => {
+                            eprintln!(
+                                "UNTESTED: {err}; neither vfio-pci nor uio_pci_generic is \
+                                 available on this host."
+                            );
+                            return 1;
+                        }
+                    },
+                }
+            }
+        };
+        for (idx, wp) in wire_pairs.iter().enumerate() {
+            for (role, bdf) in [("WAN", &wp.wan), ("LAN", &wp.lan)] {
+                if let Some(orig) = capture_original(&sysfs, bdf)
+                    && bridge_env_value(ENV_ORIGINAL_DRIVER).is_none()
+                {
+                    let _ = set_bridge_env_value(ENV_ORIGINAL_DRIVER, &orig);
+                }
+                match bind(&sysfs, bdf, mode) {
+                    Ok(()) => println!("bound wire {idx} {role} {bdf} to {}", mode.driver()),
+                    Err(err) => {
+                        eprintln!("bind failed (wire {idx} {role} {bdf}): {err}");
+                        return 1;
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+
     let env_pair = bridge_env_bdf_pair();
     let state_pair = match (
         state_value("LQOS_DPDK_ORIG_WAN_BDF"),

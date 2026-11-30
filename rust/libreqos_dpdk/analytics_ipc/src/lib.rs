@@ -1056,6 +1056,18 @@ pub struct PortHealth {
     pub link_text: String,
     /// The port's own MAC address (`aa:bb:cc:dd:ee:ff`), when readable.
     pub mac: Option<String>,
+    /// lqos-74t.205 (W6): 0-based transparent wire index when running in
+    /// multi-wire (`mode = "wires"`) topology; `None` for legacy 2-port/stick.
+    #[serde(default)]
+    pub wire_index: Option<u16>,
+    /// lqos-74t.205 (W6): partner DPDK port id on the opposite side of this
+    /// transparent wire; `None` for legacy 2-port/stick.
+    #[serde(default)]
+    pub partner_port_id: Option<u16>,
+    /// lqos-74t.205 (L3): packets dropped because this port's wire partner had
+    /// link down (never misrouted onto another wire).
+    #[serde(default)]
+    pub wire_down_drops: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

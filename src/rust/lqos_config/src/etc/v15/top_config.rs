@@ -404,6 +404,7 @@ impl Config {
         }
         if let Some(bridge) = &self.bridge {
             validate_interface_mtu("bridge.mtu", bridge.mtu)?;
+            bridge.validate_wires()?;
         }
         if let Some(single_interface) = &self.single_interface {
             validate_interface_mtu("single_interface.mtu", single_interface.mtu)?;
@@ -768,10 +769,14 @@ impl Config {
             .unwrap_or("full")
     }
 
-    /// Calculate the unterface facing the Internet
+    /// Calculate the interface facing the Internet
     pub fn internet_interface(&self) -> String {
         if let Some(bridge) = &self.bridge {
-            bridge.to_internet.clone()
+            bridge
+                .wires
+                .first()
+                .map(|w| w.to_internet.clone())
+                .unwrap_or_else(|| bridge.to_internet.clone())
         } else if let Some(single_interface) = &self.single_interface {
             single_interface.interface.clone()
         } else {
@@ -782,7 +787,11 @@ impl Config {
     /// Calculate the interface facing the ISP
     pub fn isp_interface(&self) -> String {
         if let Some(bridge) = &self.bridge {
-            bridge.to_network.clone()
+            bridge
+                .wires
+                .first()
+                .map(|w| w.to_network.clone())
+                .unwrap_or_else(|| bridge.to_network.clone())
         } else if let Some(single_interface) = &self.single_interface {
             single_interface.interface.clone()
         } else {

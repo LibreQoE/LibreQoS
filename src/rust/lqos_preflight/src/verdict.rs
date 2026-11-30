@@ -121,17 +121,18 @@ impl Verdict {
 
     /// Attach the NIC determinism plan (the nic-determinism card §2a). An
     /// unresolvable pair or an UNTESTED bind-mode combination is a WARN: the
-    /// operator must see the honest plan before approving the upgrade.
+    /// operator must see the honest plan before approving the upgrade. A
+    /// multi-wire cross-NUMA layout is a BLOCK (L7).
     pub fn with_nic_plan(mut self, plan: NicPlan) -> Self {
         let mut warned = false;
-        if plan.pair.len() < 2 {
+        if plan.pair.len() < 2 || plan.pair.len() % 2 != 0 {
             self.warnings.push(
                 "the NIC plan could not resolve a dataplane pair from the host config; check \
-                 [bridge] to_internet/to_network (no dataplane ports can be bound)"
+                 [bridge] to_internet/to_network or wires (no dataplane ports can be bound)"
                     .to_string(),
             );
             warned = true;
-        } else if plan.bdfs.len() != 2 {
+        } else if plan.bdfs.len() != plan.pair.len() {
             self.warnings.push(
                 "the dataplane pair could not be resolved to PCI BDFs (the NICs are already \
                  bound, or are not PCI pair); the setup bind will re-derive them pre-bind if \
@@ -147,7 +148,10 @@ impl Verdict {
             ));
             warned = true;
         }
-        if warned && matches!(self.severity, Severity::Pass) {
+        if let Some(block) = plan.numa_mismatch() {
+            self.blocks.push(block);
+            self.severity = Severity::Block;
+        } else if warned && matches!(self.severity, Severity::Pass) {
             self.severity = Severity::Warn;
         }
         self.nic_plan = Some(plan);
@@ -605,5 +609,39 @@ mod tests {
         });
         assert_eq!(verdict.severity, Severity::Pass);
         assert_eq!(verdict.units.len(), crate::units::LEGACY_V2_UNITS.len());
+    }
+
+    #[test]
+    fn multi_wire_cross_numa_nic_plan_blocks() {
+        let dir = Scratch::new();
+        dir.write("network.json", "{}");
+        dir.write("ShapedDevices.csv", &csv_with_rows(1));
+        let plan = NicPlan {
+            pair: vec![
+                "0000:01:00.0".into(),
+                "0000:01:00.1".into(),
+                "0000:81:00.0".into(),
+                "0000:81:00.1".into(),
+            ],
+            bdfs: vec![
+                "0000:01:00.0".into(),
+                "0000:01:00.1".into(),
+                "0000:81:00.0".into(),
+                "0000:81:00.1".into(),
+            ],
+            numa_nodes: vec![
+                ("0000:01:00.0".into(), 0),
+                ("0000:01:00.1".into(), 0),
+                ("0000:81:00.0".into(), 1),
+                ("0000:81:00.1".into(), 1),
+            ],
+            mode: crate::bindplan::BindMode::Vfio,
+            pmd_dir: crate::bindplan::PMD_DIR.to_string(),
+            pmd_present: true,
+        };
+        let verdict = compose(&dir.0, HardwareVerdict::all_ok(), |_| UnitPresence::Absent)
+            .with_nic_plan(plan);
+        assert_eq!(verdict.severity, Severity::Block);
+        assert!(verdict.blocks.iter().any(|b| b.contains("NUMA")));
     }
 }

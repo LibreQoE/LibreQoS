@@ -20,8 +20,9 @@ mod python_migration;
 pub mod test_data;
 mod v15;
 pub use v15::{
-    ApPollingConfig, ApPollingMode, BridgeConfig, DynamicCircuitRangeRule, DynamicCircuitsConfig,
-    IntegrationConfig, LocalApiKeyConfig, MAX_LOCAL_API_KEYS, MaintenanceWindowConfig,
+    ApPollingConfig, ApPollingMode, BridgeConfig, BridgeWireConfig, DynamicCircuitRangeRule,
+    DynamicCircuitsConfig, IntegrationConfig, LocalApiKeyConfig, MAX_BRIDGE_WIRES,
+    MAX_LOCAL_API_KEYS, MaintenanceWindowConfig,
     MikrotikIpv6Config, PowerConfig, PowerProfile, QueueMode, RadiusAccountingClient,
     RadiusAccountingConfig, RadiusClientSource, RadiusDynamicCircuitApplicationConfig,
     RadiusFallbackSpeedProfile, RadiusSharedSecretSource, RateProfileValidationError,

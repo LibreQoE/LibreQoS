@@ -686,6 +686,10 @@ html[data-bs-theme="light"] .sidebar .navbar-toggler-icon {
     color: var(--lqos-text);
     font-weight: 600;
 }
+#dashboard > .tab-content {
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+}
 #dashboard .tab-pane.row {
     --bs-gutter-x: 1rem;
     --bs-gutter-y: 1rem;
@@ -1790,6 +1794,7 @@ h5 {
     border-top: 1px solid color-mix(in srgb, var(--lqos-border) 72%, transparent);
     color: var(--bs-body-color);
     vertical-align: middle;
+    font-variant-numeric: tabular-nums;
 }
 .lqos-table tbody tr:first-child td,
 .dash-table tbody tr:first-child td {
