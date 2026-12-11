@@ -602,6 +602,19 @@ pub(crate) fn reload_dynamic_circuits_inner(
     config: &lqos_config::Config,
     reason: &str,
 ) -> Result<()> {
+    // #347: an explicitly disabled feature publishes NOTHING. The store keeps
+    // the circuits it holds (this path never deletes or rewrites it), but they
+    // must not reach the bridge, the bus, or the UI — publishing the empty
+    // snapshot is what stops a restart from resurrecting them. No load ran, so
+    // the process records `Disabled` rather than `Loaded`: the empty snapshot is
+    // this process's whole view, and a membership write would rewrite the store
+    // from it. `Failed` stays reserved for a load that failed.
+    if !lqos_config::dynamic_circuits_store_live(config) {
+        debug!("Dynamic circuits disabled; publishing an empty snapshot reason={reason}");
+        state::note_dynamic_store_membership(state::DynamicStoreMembership::Disabled);
+        state::publish_dynamic_circuits_snapshot(Vec::new());
+        return Ok(());
+    }
     let circuits = match load_dynamic_circuits_from_disk(config) {
         Ok(circuits) => circuits,
         Err(err) => {
@@ -618,13 +631,26 @@ pub(crate) fn reload_dynamic_circuits_inner(
 pub(crate) fn prune_expired_dynamic_circuits_inner(
     config: &lqos_config::Config,
 ) -> Result<()> {
+    // Nothing to prune when the feature is off in CONFIG or when this process
+    // STARTED with it off. Both must short-circuit before the membership guard:
+    // the guard refuses `Disabled`, and the tick runs every 60 s, so a missed
+    // skip logs a refusal nothing can act on for the process lifetime. The
+    // membership clause is the live `false -> true` flip: the config then reads
+    // enabled while the flag still says this process holds no membership.
+    let started_disabled =
+        state::dynamic_store_membership() == state::DynamicStoreMembership::Disabled;
+    if started_disabled
+        || config
+            .dynamic_circuits
+            .as_ref()
+            .is_some_and(|cfg| !cfg.enabled)
+    {
+        return Ok(());
+    }
     require_store_membership(config)?;
     let Some(dynamic_cfg) = config.dynamic_circuits.as_ref() else {
         return Ok(());
     };
-    if !dynamic_cfg.enabled {
-        return Ok(());
-    }
     let ttl_seconds = dynamic_cfg.ttl_seconds;
     if ttl_seconds == 0 {
         return Ok(());

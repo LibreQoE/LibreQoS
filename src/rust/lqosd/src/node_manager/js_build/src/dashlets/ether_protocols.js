@@ -53,24 +53,27 @@ export class EtherProtocols extends DashletBaseInsight {
             th.appendChild(theading(t("common.table.rtt_ul_arrow")));
             table.appendChild(th);
 
+            // The byte and packet columns are totals over the recent-flow
+            // window, not rates, so each cell carries its own unit: the DL/UL
+            // headers read as bits per second elsewhere in the dashboard.
             let tbody = document.createElement("tbody");
             let row = document.createElement("tr");
             row.classList.add("small");
             row.appendChild(simpleRow("IPv4"));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v4_bytes.down)));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v4_bytes.up)));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v4_packets.down)));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v4_packets.up)));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.bytes", {value: String(scaleNumber(msg.data.v4_bytes.down))})));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.bytes", {value: String(scaleNumber(msg.data.v4_bytes.up))})));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.packets", {value: String(scaleNumber(msg.data.v4_packets.down))})));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.packets", {value: String(scaleNumber(msg.data.v4_packets.up))})));
             row.appendChild(simpleRow(scaleNanos(msg.data.v4_rtt.down)));
             row.appendChild(simpleRow(scaleNanos(msg.data.v4_rtt.up)));
             table.appendChild(row);
 
             row = document.createElement("tr");
             row.appendChild(simpleRow("IPv6"));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v6_bytes.down)));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v6_bytes.up)));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v6_packets.down)));
-            row.appendChild(simpleRow(scaleNumber(msg.data.v6_packets.up)));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.bytes", {value: String(scaleNumber(msg.data.v6_bytes.down))})));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.bytes", {value: String(scaleNumber(msg.data.v6_bytes.up))})));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.packets", {value: String(scaleNumber(msg.data.v6_packets.down))})));
+            row.appendChild(simpleRow(t("dashlet.ether_protocols.packets", {value: String(scaleNumber(msg.data.v6_packets.up))})));
             row.appendChild(simpleRow(scaleNanos(msg.data.v6_rtt.down)));
             row.appendChild(simpleRow(scaleNanos(msg.data.v6_rtt.up)));
             table.appendChild(row);

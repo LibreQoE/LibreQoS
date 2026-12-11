@@ -105,10 +105,16 @@ export function activeTopologySourceIntegrations(config) {
 }
 
 export function topologyEditorsLocked(config) {
-    const source = topologySource(config);
-    if (source === "shaped_devices") {
-        return Boolean(topologyConflictMessage());
+    // The server is the authority on whether the generic Network/Devices pages
+    // are editable. The only manual editor in v3 is the LibreQoS Network page;
+    // the legacy pair and every integration are read-only here.
+    const serverLock = typeof window === "undefined"
+        ? undefined
+        : window.configView?.topology_editor_lock;
+    if (typeof serverLock === "string") {
+        return serverLock.length > 0;
     }
+    // Pre-configView fallback: no generic page is an editor.
     return true;
 }
 
@@ -116,13 +122,14 @@ export function topologyEditorsLockMessage(config) {
     const source = topologySource(config);
     const conflict = topologyConflictMessage();
     if (source === "shaped_devices") {
-        if (!conflict) return "";
+        const base = t("config.common.topology_source.from_classic");
+        if (!conflict) return base;
         // The server's conflict text is English and already self-describing;
         // it is only re-prefixed when the payload arrives without one.
         // translatable: false — "topology source conflict" is the server message prefix this check matches verbatim
         return conflict.toLowerCase().startsWith("topology source conflict")
-            ? conflict
-            : t("config.common.topology_source.conflict", {detail: conflict});
+            ? `${base} ${conflict}`
+            : `${base} ${t("config.common.topology_source.conflict", {detail: conflict})}`;
     }
     if (!source) {
         return conflict
@@ -156,6 +163,11 @@ export function topologyEditorsLockLinks(config) {
         links.push({
             href: "config_libreqos_network.html",
             text: t("config.common.topology_source.edit_in_libreqos_network"),
+        });
+    } else if (source === "shaped_devices") {
+        links.push({
+            href: "config_libreqos_network.html",
+            text: t("config.common.topology_source.libreqos_network"),
         });
     } else {
         const definition = topologySourceDefinition(source);

@@ -49,6 +49,7 @@ configuration-lqos-conf
 topology-inputs
 bridge-conf-env
 queue-modes-and-sqm
+virtual-lanes
 power
 tunnel-circuits
 ```

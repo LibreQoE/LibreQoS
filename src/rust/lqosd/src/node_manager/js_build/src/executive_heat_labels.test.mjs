@@ -13,6 +13,8 @@ import test from "node:test";
 import {fileURLToPath} from "node:url";
 
 import {
+    formatUtilization,
+    formatUtilizationRaw,
     heatRowAriaLabel,
     heatRowsCaption,
     typeMonoMarkup,
@@ -80,4 +82,24 @@ test("heatRowsCaption: an ASN-only panel can never claim a circuits caption", ()
     const caption = heatRowsCaption([{entity_kind: "Asn"}]);
     assert.equal(caption, "ASNs");
     assert.ok(!caption.includes("circuits"), caption);
+});
+
+test("formatUtilization caps only the display above 100", () => {
+    assert.equal(formatUtilization(119.9), "100%+");
+    assert.equal(formatUtilization(100), "100%");
+    assert.equal(formatUtilization(99.6), "100%");
+    assert.equal(formatUtilization(42.4), "42%");
+    assert.equal(formatUtilization(0), "0%");
+    assert.equal(formatUtilization(null), "—");
+    assert.equal(formatUtilization(undefined), "—");
+    assert.equal(formatUtilization(Number.NaN), "—");
+});
+
+test("formatUtilizationRaw keeps the over-capacity value for tooltips", () => {
+    assert.equal(formatUtilizationRaw(119.9), "119.9%");
+    assert.equal(formatUtilizationRaw(100), "100.0%");
+    assert.equal(formatUtilizationRaw(42.44), "42.4%");
+    assert.equal(formatUtilizationRaw(null), "—");
+    assert.equal(formatUtilizationRaw(undefined), "—");
+    assert.equal(formatUtilizationRaw(Number.POSITIVE_INFINITY), "—");
 });

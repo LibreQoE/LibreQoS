@@ -1,4 +1,6 @@
-use crate::node_manager::local_api::circuit_activity::{CircuitSummaryData, circuit_flow_counts};
+use crate::node_manager::local_api::circuit_activity::{
+    CircuitSummaryData, circuit_flow_counts, circuit_lane_flows, dns_summary_from_row,
+};
 use crate::node_manager::ws::messages::{CircuitDevicesResult, WsResponse, encode_ws_message};
 use crate::node_manager::ws::single_user_channels::try_send_private_payload;
 use crate::node_manager::ws::ticker::all_circuits;
@@ -43,6 +45,7 @@ fn summarize_from_bridge_row(
     devices: &[Circuit],
     row: &crate::bridge_analytics::translate::CircuitLiveRow,
     active_flow_ips: &fxhash::FxHashSet<std::net::IpAddr>,
+    active_flows: &[analytics_ipc::FlowRow],
 ) -> CircuitSummaryData {
     // 3b (rev 851) display semantics: the summary's customer-facing
     // `bytes_per_second` is the E2 row's DELIVERED (shaped) series; the
@@ -72,13 +75,25 @@ fn summarize_from_bridge_row(
                 .sum(),
         },
     );
-    let active_flow_count = devices
-        .iter()
-        .filter(|device| active_flow_ips.contains(&device.ip))
-        .count();
+    let has_ip_device = devices.iter().any(|device| !device.ip.is_unspecified());
+    let active_flow_count = if has_ip_device {
+        devices
+            .iter()
+            .filter(|device| !device.ip.is_unspecified() && active_flow_ips.contains(&device.ip))
+            .count()
+    } else if row.bridge_circuit_id != 0 {
+        active_flows
+            .iter()
+            .filter(|flow| flow.id.circuit_id == row.bridge_circuit_id)
+            .count()
+    } else {
+        0
+    };
     // lqos-74t.47: compose the three-way legs from the two per-direction medians.
     let (subscriber_rtt_nanos, internet_rtt_nanos, full_rtt_nanos) =
         crate::shaped_devices_tracker::circuit_live::rtt_legs_nanos(row.rtt_current_p50_nanos);
+    let (acm_v2_enabled, acm_override, acm_effective_enabled, acm_virtual_lane) =
+        acm_summary_for_circuit(circuit);
     CircuitSummaryData {
         circuit_id: circuit.to_string(),
         bytes_per_second,
@@ -90,11 +105,38 @@ fn summarize_from_bridge_row(
         tcp_retransmit_sample,
         qoo_score: qoo_score_for_circuit(circuit),
         rtt_excluded: rtt_exclusions::is_excluded_circuit_id(circuit),
+        acm_v2_enabled,
+        acm_override,
+        acm_effective_enabled,
+        acm_virtual_lane,
+        lane_flows: circuit_lane_flows(circuit),
         active_flow_count,
         // No ASN attribution exists on the bridge snapshot — asserted
         // zero, never fabricated.
         active_asn_count: 0,
+        dns: dns_summary_from_row(row),
     }
+}
+
+fn acm_summary_for_circuit(
+    circuit: &str,
+) -> (
+    bool,
+    Option<bool>,
+    bool,
+    Option<lqos_bus::AcmVirtualLaneSample>,
+) {
+    let snap = crate::bridge_analytics::acm_v2_snapshot();
+    let global_enabled = snap.as_ref().as_ref().is_some_and(|s| s.enabled);
+    let override_val = crate::acm_overrides::override_for_circuit(circuit);
+    let effective = override_val.unwrap_or(global_enabled);
+    let active_lane = snap.as_ref().as_ref().and_then(|s| {
+        s.active_lanes
+            .iter()
+            .find(|l| l.circuit_id == circuit)
+            .map(|l| l.lane)
+    });
+    (global_enabled, override_val, effective, active_lane)
 }
 
 fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSummaryData {
@@ -113,6 +155,7 @@ fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSumma
                 devices,
                 row,
                 &snapshot.active_flow_ips,
+                &snapshot.active_flows,
             );
         }
     }
@@ -165,6 +208,8 @@ fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSumma
     let (subscriber_rtt_nanos, internet_rtt_nanos, full_rtt_nanos) =
         crate::shaped_devices_tracker::circuit_live::rtt_legs_nanos(rtt_current_p50_nanos);
 
+    let (acm_v2_enabled, acm_override, acm_effective_enabled, acm_virtual_lane) =
+        acm_summary_for_circuit(circuit);
     CircuitSummaryData {
         circuit_id: circuit.to_string(),
         bytes_per_second,
@@ -176,8 +221,16 @@ fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSumma
         tcp_retransmit_sample,
         qoo_score: qoo_score_for_circuit(circuit),
         rtt_excluded: rtt_exclusions::is_excluded_circuit_id(circuit),
+        acm_v2_enabled,
+        acm_override,
+        acm_effective_enabled,
+        acm_virtual_lane,
+        lane_flows: circuit_lane_flows(circuit),
         active_flow_count,
         active_asn_count,
+        // The kernel path has no DNS resolution source — None, never
+        // fabricated.
+        dns: None,
     }
 }
 
@@ -202,7 +255,7 @@ pub async fn circuit_devices_snapshot(
         let catalog = lqos_network_devices::shaped_devices_catalog();
         let catalog_devices = catalog.devices_for_circuit_id(circuit);
         let mut devices = catalog_rows_to_circuits(&catalog_devices);
-        overlay_device_rates(&mut devices, &snapshot.by_ip);
+        overlay_device_rates(&mut devices, &snapshot.by_ip, &snapshot.by_circuit_id);
         return devices;
     }
     all_circuits(bus_tx)
@@ -305,6 +358,7 @@ mod t2a_tests {
         by_ip_map.insert(
             ip_a,
             IpLiveRow {
+                slot: 0,
                 bytes_per_second: DownUpOrder { down: 1000, up: 500 },
                 shaped_bytes_per_second: DownUpOrder { down: 900, up: 450 },
                 tcp_packets: 100,
@@ -318,7 +372,7 @@ mod t2a_tests {
         );
 
         let mut devices = vec![device(ip_a), device(ip_b)];
-        overlay_device_rates(&mut devices, &by_ip_map);
+        overlay_device_rates(&mut devices, &by_ip_map, &fxhash::FxHashMap::default());
 
         // Matched device: shaped headline + actual companion + sample.
         assert_eq!(devices[0].bytes_per_second.down, 900);
@@ -338,6 +392,7 @@ mod t2a_tests {
         by_ip_map.insert(
             ip_a,
             IpLiveRow {
+                slot: 0,
                 bytes_per_second: DownUpOrder { down: 1000, up: 500 },
                 shaped_bytes_per_second: DownUpOrder { down: 900, up: 450 },
                 tcp_packets: 100,
@@ -352,6 +407,7 @@ mod t2a_tests {
         by_ip_map.insert(
             ip_b,
             IpLiveRow {
+                slot: 0,
                 bytes_per_second: DownUpOrder { down: 400, up: 200 },
                 shaped_bytes_per_second: DownUpOrder { down: 350, up: 175 },
                 tcp_packets: 40,
@@ -364,8 +420,11 @@ mod t2a_tests {
             },
         );
         let mut devices = vec![device(ip_a), device(ip_b)];
-        overlay_device_rates(&mut devices, &by_ip_map);
+        overlay_device_rates(&mut devices, &by_ip_map, &fxhash::FxHashMap::default());
 
+        let mut dns_histogram = vec![0u64; 50];
+        dns_histogram[1] = 2;
+        dns_histogram[3] = 1;
         let row = crate::bridge_analytics::translate::CircuitLiveRow {
             // 3b (rev 851): `bytes_per_second` is the enqueued DEMAND,
             // `shaped_bytes_per_second` the DELIVERED series.
@@ -382,11 +441,18 @@ mod t2a_tests {
             tcp_retransmit_sample: Default::default(),
             last_seen_nanos: 1_000_000,
             bridge_circuit_id: 1,
+            dns_current_p50_nanos: Some(12_000_000),
+            dns_histogram,
+            dns_resolvers: vec![crate::bridge_analytics::translate::DnsResolverStat {
+                resolver_ip: "9.9.9.9".parse().expect("test invariant"),
+                samples: 3,
+                median_us: 12_000,
+            }],
         };
         let mut active_flows = FxHashSet::default();
         active_flows.insert(ip_a);
 
-        let summary = summarize_from_bridge_row("c1", &devices, &row, &active_flows);
+        let summary = summarize_from_bridge_row("c1", &devices, &row, &active_flows, &[]);
         // Headline = the ROW's DELIVERED (shaped) series — the customer value.
         assert_eq!(summary.bytes_per_second.down, 1250);
         assert_eq!(summary.bytes_per_second.up, 625);
@@ -401,8 +467,81 @@ mod t2a_tests {
         // Flow count joins active-flow IPs; QoO/ASN asserted zero.
         assert_eq!(summary.active_flow_count, 1);
         assert_eq!(summary.active_asn_count, 0);
+        // DNS rides the row: pooled median, histogram, and resolver rows.
+        let dns = summary.dns.expect("row carries DNS samples");
+        assert_eq!(dns.p50_nanos, Some(12_000_000));
+        assert_eq!(dns.samples, 3);
+        assert_eq!(dns.histogram[1], 2);
+        assert_eq!(dns.resolvers.len(), 1);
+        assert_eq!(dns.resolvers[0].resolver_ip, "9.9.9.9");
         assert_eq!(summary.qoo_score, None);
         assert_eq!(summary.circuit_id, "c1");
+    }
+
+    #[test]
+    fn dns_stays_absent_when_the_row_has_no_samples() {
+        let ip_a: IpAddr = "100.97.0.1".parse().expect("test invariant");
+        let devices = vec![device(ip_a)];
+        let row = crate::bridge_analytics::translate::CircuitLiveRow::default();
+        let summary = summarize_from_bridge_row("c1", &devices, &row, &FxHashSet::default(), &[]);
+        assert!(summary.dns.is_none(), "no fabricated DNS row");
+    }
+
+    #[test]
+    fn tunnel_circuit_summary_counts_slot_flows_and_ignores_unspecified_ip() {
+        let unspecified: IpAddr = "0.0.0.0".parse().expect("test invariant");
+        let devices = vec![device(unspecified)];
+        let row = crate::bridge_analytics::translate::CircuitLiveRow {
+            bridge_circuit_id: 42,
+            ..Default::default()
+        };
+        let mut active_flow_ips = FxHashSet::default();
+        active_flow_ips.insert(unspecified);
+
+        // Even with `0.0.0.0` in `active_flow_ips` (e.g. DHCP on another
+        // circuit), a tunnel circuit with no flows on its slot reports 0.
+        let other_slot_flow = analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                circuit_id: 99,
+                subscriber_ip: unspecified,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let idle = summarize_from_bridge_row(
+            "c1",
+            &devices,
+            &row,
+            &active_flow_ips,
+            std::slice::from_ref(&other_slot_flow),
+        );
+        assert_eq!(idle.active_flow_count, 0);
+
+        // Flows on the circuit's own bridge slot are counted accurately.
+        let slot_flow_a = analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                circuit_id: 42,
+                subscriber_ip: "10.1.1.38".parse().expect("test invariant"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let slot_flow_b = analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                circuit_id: 42,
+                subscriber_ip: "10.1.1.39".parse().expect("test invariant"),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let active = summarize_from_bridge_row(
+            "c1",
+            &devices,
+            &row,
+            &active_flow_ips,
+            &[other_slot_flow, slot_flow_a, slot_flow_b],
+        );
+        assert_eq!(active.active_flow_count, 2);
     }
 }
 

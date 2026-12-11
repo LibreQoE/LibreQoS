@@ -19,6 +19,9 @@ const listenOnceForSeconds = (eventName, seconds, handler) => {
 export class RttHistogramTimeseries extends DashboardGraph {
     constructor(id, period) {
         super(id);
+        if (this.dom && this.dom.classList) {
+            this.dom.classList.remove("muted");
+        }
         this.period = period;
 
         let d = [];

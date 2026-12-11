@@ -58,25 +58,31 @@
                     please don't use the site.
                 </div>
                 <p class="small fw-semibold mb-2" data-i18n="first_run.create_admin">Let's create a new admin user:</p>
-                <div class="mb-3">
-                    <label class="form-label small" for="username" data-i18n="first_run.username">Your Username</label>
-                    <input type="text" class="form-control" id="username" autocomplete="username" />
-                </div>
-                <div class="mb-3">
-                    <label class="form-label small" for="password" data-i18n="first_run.password">Your password</label>
-                    <input type="password" class="form-control" id="password" autocomplete="new-password" />
-                </div>
-                <div class="mb-3">
-                    <label class="form-label small" for="setupCode" data-i18n="first_run.setup_code_label">Setup code</label>
-                    <input type="text" class="form-control" id="setupCode" autocomplete="off" spellcheck="false" />
-                    <div class="form-text" data-i18n="first_run.setup_code_help">
-                        The one-time setup code is stored root-only on the server and printed (as a
-                        path) in the lqosd startup log. Read it with
-                        sudo cat /run/lqos/first_run/setup-code and paste it above. It is consumed
-                        when the first admin is created.
+                <form id="firstRunForm">
+                    <div class="mb-3">
+                        <label class="form-label small" for="username" data-i18n="first_run.username">Your Username</label>
+                        <input type="text" class="form-control" id="username" autocomplete="username" />
                     </div>
-                </div>
-                <a class="btn btn-primary w-100" id="btnCreateUser" data-i18n="first_run.action">Create User Account</a>
+                    <div class="mb-3">
+                        <label class="form-label small" for="password" data-i18n="first_run.password">Your password</label>
+                        <input type="password" class="form-control" id="password" autocomplete="new-password" />
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small" for="passwordConfirm" data-i18n="first_run.password_confirm">Confirm password</label>
+                        <input type="password" class="form-control" id="passwordConfirm" autocomplete="new-password" />
+                    </div>
+                    <div class="mb-3">
+                        <label class="form-label small" for="setupCode" data-i18n="first_run.setup_code_label">Setup code</label>
+                        <input type="text" class="form-control" id="setupCode" autocomplete="off" spellcheck="false" />
+                        <div class="form-text" data-i18n="first_run.setup_code_help">
+                            The one-time setup code is stored root-only on the server and printed (as a
+                            path) in the lqosd startup log. Read it with
+                            sudo cat /run/lqos/first_run/setup-code and paste it above. It is consumed
+                            when the first admin is created.
+                        </div>
+                    </div>
+                    <button type="submit" class="btn btn-primary w-100" id="btnCreateUser" data-i18n="first_run.action">Create User Account</button>
+                </form>
             </div>
         </section>
 

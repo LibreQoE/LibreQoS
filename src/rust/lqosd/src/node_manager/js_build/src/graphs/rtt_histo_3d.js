@@ -6,6 +6,9 @@ import {t} from "../i18n/index.js";
 export class RttHistogram3D extends DashboardGraph {
     constructor(id) {
         super(id);
+        if (this.dom && this.dom.classList) {
+            this.dom.classList.remove("muted");
+        }
         this.ring = new RingBuffer(300);
 
         let timeAxis = [];

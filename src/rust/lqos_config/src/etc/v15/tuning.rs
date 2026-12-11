@@ -57,6 +57,13 @@ pub struct Tunables {
     /// never makes a placement infeasible. Absent = the default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_capacity_mbps: Option<u64>,
+
+    /// Enable Virtual Lanes (ACM v2) fleet-wide by default for all subscribers.
+    /// When `false` (default), Virtual Lanes runs in per-circuit opt-in mode.
+    /// When `true`, all subscribers are protected by default and per-circuit
+    /// overrides act as exclusions. Applied live (0-pause) to `bridge_rs`.
+    #[serde(default)]
+    pub virtual_lanes_enabled: bool,
 }
 
 /// Default per-worker EFFECTIVE capacity (Mbps). Not a cap.
@@ -94,6 +101,7 @@ impl Default for Tunables {
             ],
             placement_budget_mbps: None,
             worker_capacity_mbps: None,
+            virtual_lanes_enabled: false,
         }
     }
 }
@@ -187,5 +195,25 @@ mod tests {
         );
         let parsed: Tunables = toml::from_str(&both).expect("parses");
         assert_eq!(parsed.worker_capacity_mbps(), 1_125);
+    }
+
+    #[test]
+    fn virtual_lanes_enabled_defaults_false_and_parses_bool() {
+        let rendered = full_default_toml();
+        let parsed: Tunables = toml::from_str(&rendered).expect("parses");
+        assert!(!parsed.virtual_lanes_enabled);
+
+        // Existing lqos.conf files omitting the key deserialize as false.
+        let legacy: String = rendered
+            .lines()
+            .filter(|line| !line.starts_with("virtual_lanes_enabled"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed_legacy: Tunables = toml::from_str(&legacy).expect("legacy parses");
+        assert!(!parsed_legacy.virtual_lanes_enabled);
+
+        let enabled_toml = format!("{legacy}\nvirtual_lanes_enabled = true\n");
+        let parsed_on: Tunables = toml::from_str(&enabled_toml).expect("true parses");
+        assert!(parsed_on.virtual_lanes_enabled);
     }
 }

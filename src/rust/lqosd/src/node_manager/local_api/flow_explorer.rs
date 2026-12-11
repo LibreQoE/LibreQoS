@@ -151,18 +151,47 @@ fn timeline_from_history<F>(
 where
     F: Fn(&RecentFlow) -> bool,
 {
+    let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
     snapshot
         .recent
         .iter()
         .filter(|flow| include(flow))
         .filter(|flow| flow_wire::is_long_enough(flow, TIMELINE_MIN_DURATION_MILLIS))
-        .map(|flow| recent_to_timeline(flow, boot_time))
+        .map(|flow| recent_to_timeline(flow, boot_time, &slot_circuits))
         .collect()
 }
 
-fn recent_to_timeline(flow: &RecentFlow, boot_time: u64) -> FlowTimeline {
+/// The bridge flow-explorer attribution: catalog IP first, then the bridge
+/// classifier slot for tunnel-only circuits (`lqos-74t.219`). The kernel
+/// `raw_data` lookup is dead on v3 and is no longer used here.
+fn resolve_circuit_metadata_for_flow(
+    flow: &RecentFlow,
+    slot_circuits: &[Option<String>],
+) -> (String, String) {
     let subscriber = XdpIpAddress::from_ip(flow.flow_id.subscriber_ip);
-    let (circuit_id, mut circuit_name) = resolve_circuit_metadata_for_ip(&subscriber);
+    if let Some((_, device)) =
+        lqos_network_devices::network_devices_catalog().device_longest_match_for_ip(&subscriber)
+        && !device.circuit_id.trim().is_empty()
+    {
+        return (device.circuit_id.clone(), device.circuit_name.clone());
+    }
+    let slot_id = usize::try_from(flow.flow_id.circuit_id)
+        .ok()
+        .and_then(|idx| slot_circuits.get(idx))
+        .and_then(|name| name.clone());
+    match slot_id {
+        Some(id) => (id.clone(), id),
+        None => (String::new(), String::new()),
+    }
+}
+
+fn recent_to_timeline(
+    flow: &RecentFlow,
+    boot_time: u64,
+    slot_circuits: &[Option<String>],
+) -> FlowTimeline {
+    let (circuit_id, mut circuit_name) =
+        resolve_circuit_metadata_for_flow(flow, slot_circuits);
     if circuit_name.is_empty() {
         circuit_name = flow.flow_id.subscriber_ip.to_string();
     }

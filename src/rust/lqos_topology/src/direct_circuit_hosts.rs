@@ -2,10 +2,7 @@ fn load_runtime_shaping_overrides(
     config: &Config,
     read_only: bool,
 ) -> Result<lqos_overrides::OverrideFile> {
-    let apply_stormguard = config
-        .stormguard
-        .as_ref()
-        .is_some_and(|stormguard| stormguard.enabled && !stormguard.dry_run);
+    let apply_stormguard = OverrideStore::machine_layer_active(config);
     let loaded = if read_only {
         OverrideStore::load_effective_for_config_read_only(config, apply_stormguard)
     } else {
@@ -89,6 +86,8 @@ fn load_direct_circuit_hosts(
     read_only: bool,
 ) -> Result<DirectCircuitHosts> {
     let runtime_overrides = load_runtime_shaping_overrides(config, read_only)?;
+    let operator_persistent_device_ids =
+        lqos_overrides::OverrideStore::operator_persistent_device_ids(config)?;
     let attachment_owner_by_attachment_id = build_attachment_owner_map(ui_state);
     // Phase C S4 (producer unification): read the compiled import only.
     let Some((mut shaped_devices, circuit_anchors, _match_index)) =
@@ -99,6 +98,7 @@ fn load_direct_circuit_hosts(
     let (runtime_devices, _replaced_rows) = apply_runtime_shaped_device_overrides(
         std::mem::take(&mut shaped_devices.devices),
         &runtime_overrides,
+        &operator_persistent_device_ids,
     );
     shaped_devices.replace_with_new_data(runtime_devices);
     let direct_circuit_node_ids = collect_direct_circuit_node_ids(

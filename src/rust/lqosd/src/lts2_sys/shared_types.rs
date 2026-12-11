@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Default)]
@@ -36,22 +35,6 @@ pub enum RemoteCommand {
     SetInsightRole { role: String },
     RestartLqosd,
     RestartScheduler,
-}
-
-#[repr(C)]
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct FreeTrialDetails {
-    pub name: String,
-    pub email: String,
-    pub business_name: String,
-    pub address1: String,
-    pub address2: String,
-    pub city: String,
-    pub state: String,
-    pub zip: String,
-    pub country: String,
-    pub phone: String,
-    pub website: String,
 }
 
 #[repr(C)]
@@ -314,34 +297,4 @@ pub struct TwoWayFlow {
     pub circuit_hash: i64,
     pub packets_down: Option<i64>,
     pub packets_up: Option<i64>,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct ShapedDevice {
-    pub circuit_id: String,
-    pub circuit_name: String,
-    pub device_id: String,
-    pub device_name: String,
-    pub parent_node: String,
-    pub mac_address: String,
-    pub ipv4: String,
-    pub ipv6: String,
-    pub download_min_mbps: i32,
-    pub upload_min_mbps: i32,
-    pub download_max_mbps: i32,
-    pub upload_max_mbps: i32,
-    pub comment: String,
-}
-
-#[derive(Serialize, Deserialize, Clone)]
-pub struct ShaperNetwork {
-    pub network_json: serde_json::Value,
-    pub hash: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-pub struct NetworkAndDevicesAll {
-    pub shapers: HashMap<i64, ShaperNetwork>,
-    pub shaped_devices: Vec<ShapedDevice>,
-    pub shaped_devices_hash: i64,
 }

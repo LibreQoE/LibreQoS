@@ -3,9 +3,11 @@
 use super::tuning::Tunables;
 use crate::etc::v15::stormguard;
 use allocative::Allocative;
+use ip_network::{IpNetwork, IpNetworkError};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use sha2::digest::Update;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use toml_edit::DocumentMut;
 use tracing::warn;
@@ -116,6 +118,99 @@ pub fn normalize_external_hostname(hostname: &str) -> Result<Option<String>, Str
     Ok(Some(normalized))
 }
 
+/// One validated `blocked_prefixes` entry: the network address plus the prefix
+/// length in that address's family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockedPrefix {
+    /// The network address (`IpAddr::V4` or `IpAddr::V6`).
+    pub address: IpAddr,
+    /// The prefix length in the entry's own family (`1..=32` IPv4, `1..=128`
+    /// IPv6 — a `/0` is refused).
+    pub prefix_len: u8,
+}
+
+/// Parses ONE `blocked_prefixes` entry, strictly.
+///
+/// Strict means the entry is exactly `address/prefix-length`:
+/// - a missing mask, a bad address and a non-numeric mask are refused (a block
+///   list must never guess coverage from a typo);
+/// - host bits set (`192.168.0.5/24`) are refused with the enclosing network
+///   named, because this list decides what gets DROPPED — unlike the lenient
+///   `ip_ranges` lists, an ambiguous entry must not silently widen to a /24;
+/// - a `/0` in either family is refused: blocking the whole internet is never
+///   an intended operator action, and an empty-or-total table is the failure
+///   mode the MVP plan calls out (issue #339 design decision 6).
+pub fn parse_blocked_prefix(entry: &str) -> Result<BlockedPrefix, String> {
+    let (address, prefix_len) = entry.trim().split_once('/').ok_or_else(|| {
+        format!(
+            "blocked_prefixes entry {entry:?} is not a CIDR: expected \"address/prefix-length\""
+        )
+    })?;
+    let address: IpAddr = address.trim().parse().map_err(|_| {
+        format!(
+            "blocked_prefixes entry {entry:?} does not start with a valid IPv4 or IPv6 address"
+        )
+    })?;
+    let prefix_len: u8 = prefix_len.trim().parse().map_err(|_| {
+        format!("blocked_prefixes entry {entry:?} does not end with a numeric prefix length")
+    })?;
+    match IpNetwork::new(address, prefix_len) {
+        Ok(network) => {
+            if prefix_len == 0 {
+                return Err(format!(
+                    "blocked_prefixes entry {entry:?} is a /0, which would block every address in its family; list the prefixes to block explicitly"
+                ));
+            }
+            Ok(BlockedPrefix {
+                address: network.network_address(),
+                prefix_len,
+            })
+        }
+        Err(IpNetworkError::HostBitsSet) => {
+            let network = IpNetwork::new_truncate(address, prefix_len)
+                .map(|network| network.to_string())
+                .unwrap_or_else(|_| "the enclosing network".to_string());
+            Err(format!(
+                "blocked_prefixes entry {entry:?} has host bits set; write the network address ({network}) instead"
+            ))
+        }
+        Err(IpNetworkError::NetmaskError(_)) => Err(format!(
+            "blocked_prefixes entry {entry:?} has a prefix length longer than {} allows",
+            if address.is_ipv4() {
+                "IPv4 (32)"
+            } else {
+                "IPv6 (128)"
+            }
+        )),
+    }
+}
+
+/// The OAuth authorization server `/api/v3/mcp` uses to let an MCP client read
+/// this node on behalf of an existing web-UI account.
+///
+/// Absent (the default) disables the OAuth surface: those paths answer 404 and
+/// the local API key is the only credential the MCP mount accepts. Present, the
+/// daemon serves an RFC 8414 authorization server whose issuer and token
+/// resource are both derived from [`McpOauthConfig::public_url`], never from a
+/// request's `Host` header.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Allocative)]
+pub struct McpOauthConfig {
+    /// The public origin MCP clients reach this node on: scheme, host and any
+    /// port, with no path and no trailing slash (for example
+    /// `https://qos.example.com`). The issuer, the resource identifier
+    /// (`{public_url}/api/v3/mcp`) and the browser-origin check on the consent
+    /// form all come from this one value.
+    pub public_url: String,
+
+    /// The redirect URIs an MCP client may name, matched as exact strings.
+    ///
+    /// Client identifiers are any non-empty string, so this list is the whole of
+    /// what a client has to be configured with. An authorization request whose
+    /// `redirect_uri` is not one of these is refused without a redirect.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redirect_uris: Vec<String>,
+}
+
 /// Top-level configuration file for LibreQoS.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Allocative)]
 pub struct Config {
@@ -180,8 +275,23 @@ pub struct Config {
     #[serde(default)]
     pub local_api: super::local_api::LocalApiConfig,
 
+    /// MCP OAuth authorization-server settings. Absent means the OAuth surface
+    /// is disabled: only the local API key authorises `/api/v3/mcp`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_oauth: Option<McpOauthConfig>,
+
     /// IP Range definitions
     pub ip_ranges: super::ip_ranges::IpRanges,
+
+    /// Inbound block list (MVP, GitHub issue #339): CIDR prefixes
+    /// (`"203.0.113.0/24"`) whose inbound traffic the dataplane drops.
+    ///
+    /// Additive and optional: a config without the key loads with an EMPTY list
+    /// (no schema bump, no migration), and an empty list never serializes. This
+    /// value is the operator's source of truth; the list reaches a running
+    /// bridge only on the wire (`DataplaneTransaction::blocked_prefixes`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_prefixes: Vec<String>,
 
     /// The `[dataplane]` operator facts (card
     /// `docs/lqos_conf_single_source_card.md` §3; `deny_unknown_fields` scoped to
@@ -487,6 +597,7 @@ impl Config {
         }
         self.maintenance_window.validate()?;
         self.ap_polling.validate()?;
+        self.check_blocked_prefixes()?;
         if let Some(flows) = &self.flows {
             flows.validate()?;
         }
@@ -498,9 +609,77 @@ impl Config {
         let normalized = normalize_splynx_compat_keys(s)?;
         let mut config: Config =
             toml::from_str(&normalized).map_err(|e| format!("Error parsing config: {}", e))?;
+        config.normalize_and_validate_blocked_prefixes()?;
         config.normalize_ui_language();
         config.validate()?;
         Ok(config)
+    }
+
+    /// The configured block list in validated form, in operator order.
+    ///
+    /// A malformed entry is SKIPPED (and warned about) here; [`Config::validate`]
+    /// is the gate that refuses such a config, so this cannot happen for a
+    /// `Config` that came through [`Config::load_from_string`] — the one path a
+    /// running `lqosd` uses. Keeping the read lenient makes the producer total.
+    pub fn blocked_prefixes_parsed(&self) -> Vec<BlockedPrefix> {
+        self.blocked_prefixes
+            .iter()
+            .filter_map(|entry| match parse_blocked_prefix(entry) {
+                Ok(prefix) => Some(prefix),
+                Err(error) => {
+                    warn!("{error}; the entry is left out of the dataplane list");
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// The block list's ONE gate, shared by the LOAD path and the SAVE path:
+    /// normalize (drop exact duplicates on parsed identity, keeping the first
+    /// spelling and the operator's order), then refuse the first remaining
+    /// malformed entry with the parser's own message.
+    ///
+    /// `load_from_string` runs it before `Config::validate` (whose read-only
+    /// loop delegates to [`Config::check_blocked_prefixes`]), and `lqosd`'s
+    /// config route runs it before persisting — one rule, not a copy.
+    pub fn normalize_and_validate_blocked_prefixes(&mut self) -> Result<(), String> {
+        self.normalize_blocked_prefixes();
+        self.check_blocked_prefixes()
+    }
+
+    /// The read-only block-list check: the first malformed entry is refused with
+    /// the strict parser's own message (which names the entry and the fix).
+    fn check_blocked_prefixes(&self) -> Result<(), String> {
+        for entry in &self.blocked_prefixes {
+            parse_blocked_prefix(entry)?;
+        }
+        Ok(())
+    }
+
+    /// Drops EXACTLY duplicate `blocked_prefixes` entries, keeping the FIRST
+    /// occurrence's spelling and the operator's order (issue #339 U1).
+    ///
+    /// Identity is the PARSED prefix (family, network address, prefix length),
+    /// and the parse is strict, so an entry with host bits set never merges into
+    /// a neighbour: it stays for [`Config::validate`] to refuse by name.
+    /// Normalizing must not silently shorten a list the operator is about to be
+    /// told to fix.
+    ///
+    /// Public because the SAVE path owes the same normalization: loading a
+    /// config normalizes then validates, and `lqosd`'s config route must write
+    /// what a load would accept (issue #339 U5) — one rule, not a copy.
+    pub fn normalize_blocked_prefixes(&mut self) {
+        let mut seen: std::collections::HashSet<(bool, IpAddr, u8)> =
+            std::collections::HashSet::new();
+        self.blocked_prefixes
+            .retain(|entry| match parse_blocked_prefix(entry) {
+                Ok(prefix) => seen.insert((
+                    prefix.address.is_ipv4(),
+                    prefix.address,
+                    prefix.prefix_len,
+                )),
+                Err(_) => true,
+            });
     }
 
     /// Lowercases `ui_language` and drops it when it is not a locale tag.
@@ -596,7 +775,9 @@ impl Default for Config {
             power: super::power::PowerConfig::default(),
             long_term_stats: super::long_term_stats::LongTermStats::default(),
             local_api: super::local_api::LocalApiConfig::default(),
+            mcp_oauth: None,
             ip_ranges: super::ip_ranges::IpRanges::default(),
+            blocked_prefixes: Vec::new(),
             dataplane: None,
             dynamic_circuits: None,
             radius_accounting: None,
@@ -842,7 +1023,7 @@ impl Config {
 mod test {
     use super::super::bridge::{BridgeConfig, SingleInterfaceConfig};
     use super::super::dataplane::DataplaneConfig;
-    use super::{Config, RttThresholds, SslConfig, normalize_external_hostname};
+    use super::{BlockedPrefix, Config, RttThresholds, SslConfig, normalize_external_hostname, parse_blocked_prefix};
     use crate::etc::v15::{TopologySource, TopologySourceConflict};
 
     fn remove_sections(raw: &str, sections: &[&str]) -> String {
@@ -891,6 +1072,186 @@ mod test {
         assert_eq!(
             config.ui_language, None,
             "the example ships no operator default"
+        );
+    }
+
+    /// Issue #339 U1: the block list is additive — a config without the key
+    /// loads with an EMPTY list and an empty list is never written back, so an
+    /// existing `lqos.conf` is unchanged by a round-trip.
+    #[test]
+    fn blocked_prefixes_default_empty_and_round_trip() {
+        let config = Config::load_from_string(include_str!("example.toml"))
+            .expect("a config without blocked_prefixes parses");
+        assert!(
+            config.blocked_prefixes.is_empty(),
+            "absent key = no block list"
+        );
+        let saved = toml::to_string_pretty(&config).expect("the save path serializes");
+        assert!(
+            !saved.contains("blocked_prefixes"),
+            "an empty block list is not serialized: {saved}"
+        );
+
+        let mut config = config;
+        config.blocked_prefixes = vec![
+            "203.0.113.0/24".to_string(),
+            "2001:db8::/32".to_string(),
+        ];
+        let saved = toml::to_string_pretty(&config).expect("the save path serializes");
+        let reloaded = Config::load_from_string(&saved).expect("the saved config reloads");
+        assert_eq!(
+            reloaded.blocked_prefixes, config.blocked_prefixes,
+            "the list survives the save path in operator order"
+        );
+    }
+
+    /// Issue #339 U1: both families parse, whitespace padding is tolerated, and
+    /// the parsed form carries the network address (what the wire encodes).
+    #[test]
+    fn blocked_prefix_entries_parse_in_both_families() {
+        let cases = [
+            (
+                "203.0.113.0/24",
+                BlockedPrefix {
+                    address: "203.0.113.0".parse().expect("v4 address"),
+                    prefix_len: 24,
+                },
+            ),
+            (
+                "2001:db8::/32",
+                BlockedPrefix {
+                    address: "2001:db8::".parse().expect("v6 address"),
+                    prefix_len: 32,
+                },
+            ),
+            (
+                " 10.0.0.0 / 8 ",
+                BlockedPrefix {
+                    address: "10.0.0.0".parse().expect("v4 address"),
+                    prefix_len: 8,
+                },
+            ),
+        ];
+        for (entry, expected) in cases {
+            assert_eq!(
+                parse_blocked_prefix(entry).expect(entry),
+                expected,
+                "{entry} parses to its network form"
+            );
+        }
+    }
+
+    /// Issue #339 U1: every refusal names the field and the actual mistake, so
+    /// an operator can fix the line without guessing.
+    #[test]
+    fn blocked_prefix_entries_are_refused_with_the_reason() {
+        let cases = [
+            ("0.0.0.0/0", "/0"),
+            ("::/0", "/0"),
+            ("10.0.0.0", "not a CIDR"),
+            ("not-an-address/24", "valid IPv4 or IPv6 address"),
+            ("10.0.0.0/33", "longer than IPv4 (32)"),
+            ("2001:db8::/129", "longer than IPv6 (128)"),
+            ("192.168.0.5/24", "host bits set"),
+        ];
+        for (entry, needle) in cases {
+            let error = parse_blocked_prefix(entry).expect_err(entry);
+            assert!(
+                error.contains("blocked_prefixes") && error.contains(needle),
+                "{entry} must be refused naming {needle:?}: {error}"
+            );
+        }
+        // Review REV-T2: the host-bits refusal must also NAME the enclosing
+        // network (acceptance 1) — the loop above cannot pin it, because the
+        // `unwrap_or_else` fallback still contains "host bits set".
+        let error = parse_blocked_prefix("192.168.0.5/24").expect_err("host bits refused");
+        assert!(
+            error.contains("192.168.0.0/24"),
+            "the refusal must name the enclosing network, got: {error}"
+        );
+    }
+
+    /// Issue #339 U1: the load path refuses a malformed or whole-family entry,
+    /// so an unusable list can never reach the dataplane (the plan's
+    /// fail-stable rule: never publish an accidentally empty block table).
+    #[test]
+    fn load_refuses_a_malformed_or_whole_family_block_entry() {
+        for entry in ["0.0.0.0/0", "::/0", "192.168.0.5/24", "nonsense"] {
+            let raw = format!(
+                "blocked_prefixes = [{entry:?}]\n{}",
+                include_str!("example.toml")
+            );
+            let error = Config::load_from_string(&raw)
+                .expect_err(&format!("{entry} must be refused"));
+            assert!(error.contains("blocked_prefixes"), "{entry}: {error}");
+        }
+    }
+
+    /// Issue #339 U1: equal prefixes are deduplicated at load, the FIRST
+    /// occurrence's SPELLING wins and stays in its ORIGINAL position, and the
+    /// operator's order is otherwise untouched.
+    ///
+    /// Review REV-T3: the pair below is the interesting one — the two IPv6
+    /// entries are DIFFERENT SPELLINGS of the same network (`0DB8` vs `db8`),
+    /// not byte-identical, so a regression that dedupes by raw string (or that
+    /// sorts/reorders) is distinguishable. Identity is the PARSED prefix.
+    #[test]
+    fn load_dedupes_equal_block_entries_and_keeps_the_first_spelling_in_place() {
+        let raw = format!(
+            "blocked_prefixes = [\"203.0.113.0/24\", \"2001:0DB8::/32\", \
+             \"2001:db8::/32\", \"203.0.113.0/24\"]\n{}",
+            include_str!("example.toml")
+        );
+        let config = Config::load_from_string(&raw).expect("a valid list loads");
+        assert_eq!(
+            config.blocked_prefixes,
+            vec!["203.0.113.0/24".to_string(), "2001:0DB8::/32".to_string()],
+            "the duplicates drop; the FIRST spelling (0DB8) survives in place"
+        );
+        assert_eq!(
+            config.blocked_prefixes_parsed(),
+            vec![
+                BlockedPrefix {
+                    address: "203.0.113.0".parse().expect("v4 address"),
+                    prefix_len: 24,
+                },
+                BlockedPrefix {
+                    address: "2001:db8::".parse().expect("v6 address"),
+                    prefix_len: 32,
+                },
+            ],
+            "the producer reads the surviving prefixes in operator order"
+        );
+    }
+
+    /// Issue #339 U1 (review REV-T4): `blocked_prefixes_parsed` is the one
+    /// producer read of the list, and it is deliberately TOTAL — a malformed
+    /// entry in a directly-built `Config` (the fields are public) is SKIPPED,
+    /// never a panic and never a reorder of the entries around it. The load
+    /// path cannot produce such a config; this pins the belt-and-braces arm.
+    #[test]
+    fn blocked_prefixes_parsed_skips_a_malformed_entry_and_keeps_order() {
+        let mut config = Config::load_from_string(&format!(
+            "blocked_prefixes = [\"203.0.113.0/24\", \"2001:db8::/32\"]\n{}",
+            include_str!("example.toml")
+        ))
+        .expect("a valid list loads");
+        config
+            .blocked_prefixes
+            .insert(1, "not-a-cidr".to_string());
+        assert_eq!(
+            config.blocked_prefixes_parsed(),
+            vec![
+                BlockedPrefix {
+                    address: "203.0.113.0".parse().expect("v4 address"),
+                    prefix_len: 24,
+                },
+                BlockedPrefix {
+                    address: "2001:db8::".parse().expect("v6 address"),
+                    prefix_len: 32,
+                },
+            ],
+            "the malformed entry is skipped and the remaining order is preserved"
         );
     }
 
@@ -1177,6 +1538,37 @@ mod test {
             Config::load_from_string(&legacy).expect("Cannot read config without local_api");
 
         assert_eq!(config.local_api, Default::default());
+    }
+
+    /// The MCP OAuth surface is opt-in: a config without `[mcp_oauth]` loads with
+    /// the surface absent (the mount then 404s every OAuth path), and the
+    /// section round-trips when present.
+    #[test]
+    fn mcp_oauth_is_absent_by_default_and_round_trips_when_configured() {
+        let absent = remove_sections(include_str!("example.toml"), &["mcp_oauth"]);
+        let config =
+            Config::load_from_string(&absent).expect("Cannot read config without mcp_oauth");
+        assert_eq!(config.mcp_oauth, None);
+
+        let configured = format!(
+            "{absent}\n[mcp_oauth]\npublic_url = \"https://qos.example.com\"\n\
+             redirect_uris = [\"http://127.0.0.1:7777/callback\"]\n"
+        );
+        let config =
+            Config::load_from_string(&configured).expect("Cannot read config with mcp_oauth");
+        let oauth = config.mcp_oauth.clone().expect("the section is present");
+        assert_eq!(oauth.public_url, "https://qos.example.com");
+        assert_eq!(
+            oauth.redirect_uris,
+            vec!["http://127.0.0.1:7777/callback".to_string()]
+        );
+
+        // An absent section is not written back, so a re-serialized config that
+        // never had one does not grow a half-empty block.
+        let mut without = config.clone();
+        without.mcp_oauth = None;
+        let encoded = toml_edit::ser::to_string(&without).expect("config should serialize");
+        assert!(!encoded.contains("mcp_oauth"));
     }
 
     #[test]

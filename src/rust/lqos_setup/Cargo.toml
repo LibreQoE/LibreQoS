@@ -8,6 +8,7 @@ license = "GPL-2.0-only"
 cursive = "0.21.1"
 lqos_config = { path = "../lqos_config" }
 lqos_power = { path = "../lqos_power" }
+lqos_topology_compile = { path = "../lqos_topology_compile" }
 nix.workspace = true
 anyhow.workspace = true
 once_cell = { workspace = true}

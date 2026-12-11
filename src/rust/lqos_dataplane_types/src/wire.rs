@@ -25,7 +25,29 @@ use crate::DataplaneTransaction;
 /// lqosd against a NEW bridge (or vice versa) FAILS attach rather than walking
 /// the ack ring at different strides (the silent split-brain, the reviewer W2).
 /// Coordinate the upgrade (W5).
-pub const PROTOCOL_VERSION: u32 = 6;
+///
+/// **Issue #339 U3 (review REV-C3, corrected by repair-4 REV-T1,
+/// 2026-12-08): bumped 6 → 7.**
+/// `DataplaneTransaction::blocked_prefixes` became AUTHORITATIVE in U3: the
+/// bridge installs a VERIFIED broker frame's list verbatim, and an EMPTY list
+/// CLEARS the operator's block table. A `#[serde(default)]` field with no
+/// version fence therefore decodes an absent field as an authoritative empty
+/// list, so a legacy or third-party producer could silently DISABLE the
+/// operator's list (fail-open while observe-only; an operator who believes they
+/// are blocking once U3 enforces). The fence is the repo's own mechanism for a
+/// wire semantic change; framing a new `Option` shape would have been a second
+/// 117-site reshape for no extra information.
+///
+/// The fence covers DECLARED versions only — that is what a version field can
+/// do. A producer that DECLARES 6 (or any other version) FAILS attach/frame
+/// decode instead of quietly emptying the table. A producer that OMITS
+/// `schema_version` entirely (pre-versioning shape) still lands — the fence has
+/// nothing to compare — so the SEMANTIC carries the safety: such a frame is
+/// unverifiable, its decoded empty list is not evidence that the operator
+/// removed every rule, and the bridge PRESERVES the applied table
+/// (freeze-and-keep, pinned by
+/// `p6_5_tests::a_frame_without_the_current_schema_version_preserves_the_applied_block_list`).
+pub const PROTOCOL_VERSION: u32 = 7;
 
 /// Sibling const for the LKG persisted-envelope version (config-surface
 /// card M2; protocol-v2 closure 3 disposition). Independent of the wire
@@ -523,7 +545,7 @@ mod tests {
             }],
             schema_version: Some(PROTOCOL_VERSION),
         
-            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, }
+            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, blocked_prefixes: Vec::new(), }
     }
 
     /// §10.7 model constraint, now in its single home: IpAddr rides the

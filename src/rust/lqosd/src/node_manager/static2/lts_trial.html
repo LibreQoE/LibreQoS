@@ -1,60 +1,157 @@
 <div class="lqos-page">
-    <!-- Teaser Section -->
-    <div id="teaserSection" class="d-flex flex-column gap-3">
+    <!-- Licensing options (default view) -->
+    <div id="optionsSection" class="d-flex flex-column gap-3">
         <header class="lqos-page-header">
             <div class="lqos-page-heading">
-                <!-- translatable: false — "LibreQoS Insight" is the product name -->
-                <h1><i class="fas fa-chart-line"></i> LibreQoS Insight</h1>
-                <p class="lqos-page-subtitle" data-i18n="trial.hero.lead">Unlock the full potential of your network with advanced analytics, reporting, and monitoring.</p>
+                <h1><i class="fas fa-id-card"></i> <span data-i18n="license.options.title">Licensing</span></h1>
+                <p class="lqos-page-subtitle" data-i18n="license.options.lead">Two ways to license a production network: Insight in the LibreQoS cloud, or a local license bound to your own hardware.</p>
             </div>
             <div class="lqos-page-actions">
                 <button id="btnExistingCustomer" class="btn btn-outline-secondary btn-sm" data-i18n="trial.actions.have_key">
                     <i class="fas fa-key"></i> I have a license key
                 </button>
-                <button id="btnNewCustomer" class="btn btn-primary btn-sm" data-i18n="trial.actions.start_trial">
-                    <i class="fas fa-rocket"></i> Start my free trial
-                </button>
             </div>
         </header>
 
-        <section class="lqos-panel">
-            <div class="lqos-panel-body d-flex flex-column gap-2">
-                <div class="alert alert-info mb-0" role="alert" data-i18n="trial.trial_terms">
-                    Free 30-day trial. You will not be charged until the trial ends. Cancel any time.
+        <div class="alert alert-info mb-0" role="alert">
+            <div class="d-flex align-items-start gap-2">
+                <i class="fas fa-gift mt-1"></i>
+                <div class="flex-grow-1">
+                    <span data-i18n="trial.trial_terms">Free 30-day trial. You will not be charged until the trial ends. Cancel any time.</span>
+                    <p class="small mb-0 mt-1" data-cancel-cap-notice></p>
                 </div>
-                <p class="small text-body-secondary mb-0" data-cancel-cap-notice></p>
-                <div id="circuitCount" class="small fw-semibold" style="display: none;">
-                    <span data-i18n="trial.count.title">Your Network:</span> <span id="circuitNumber"></span> <span id="circuitState"></span>
-                </div>
+                <span class="d-none d-lg-inline">
+                    <span id="circuitCount" class="small fw-semibold text-nowrap" style="display: none;">
+                        <span data-i18n="trial.count.title">Your Network:</span>
+                        <span id="circuitNumber"></span> <span id="circuitState"></span>
+                    </span>
+                </span>
             </div>
-        </section>
+        </div>
 
-        <!-- Teaser Carousel -->
-        <section class="lqos-panel">
-            <div class="lqos-panel-body">
-                <div id="teaserCarousel" class="carousel slide" data-bs-ride="carousel">
-                    <div class="carousel-indicators" id="carouselIndicators">
-                        <!-- Indicators will be added dynamically -->
+                <div class="d-flex d-lg-none flex-wrap gap-2">
+            <a class="btn btn-sm btn-outline-secondary" href="#optionCloud" data-i18n="license.options.jump_cloud">1 · Cloud — Insight</a>
+            <a class="btn btn-sm btn-outline-secondary" href="#optionLocal" data-i18n="license.options.jump_local">2 · Local license</a>
+        </div>
+
+        <div class="row g-3">
+            <!-- Cloud: Insight (premium) -->
+            <div class="col-lg-6">
+                <section class="lqos-panel lqos-license-card h-100" id="optionCloud">
+                    <div class="lqos-panel-header">
+                        <div>
+                            <p class="lqos-license-eyebrow" data-i18n="license.options.option1">Option 1 of 2</p>
+                            <h2 class="lqos-panel-title">
+                                <i class="fas fa-cloud"></i>
+                                <!-- translatable: false — "LibreQoS Insight" is the product name -->
+                                <span>LibreQoS Insight</span>
+                            </h2>
+                            <p class="lqos-panel-subtitle" data-i18n="license.cloud.subtitle">Cloud analytics, history and alerts</p>
+                        </div>
+                        <span class="lqos-chip lqos-chip-info" data-i18n="license.cloud.badge">Cloud · Premium</span>
                     </div>
-                    <div class="carousel-inner" id="carouselInner">
-                        <!-- Slides will be added dynamically -->
-                    </div>
-                    <button class="carousel-control-prev" type="button" data-bs-target="#teaserCarousel" data-bs-slide="prev">
-                        <span class="carousel-control-prev-icon" aria-hidden="true"></span>
-                        <span class="visually-hidden" data-i18n="trial.carousel.previous">Previous</span>
-                    </button>
-                    <button class="carousel-control-next" type="button" data-bs-target="#teaserCarousel" data-bs-slide="next">
-                        <span class="carousel-control-next-icon" aria-hidden="true"></span>
-                        <span class="visually-hidden" data-i18n="trial.carousel.next">Next</span>
-                    </button>
-                </div>
-                <div class="text-center mt-2">
-                    <a id="lnkLegacySignup" class="link-secondary small" href="lts_trial.html?view=signup" data-i18n="trial.actions.direct_form_link">
-                        Need the direct signup form instead?
-                    </a>
-                </div>
+                    <div class="lqos-panel-body d-flex flex-column gap-3">
+                        <p class="mb-0" data-i18n="license.cloud.lead">Insight runs in the LibreQoS cloud: your shapers upload long-term telemetry and Insight turns it into dashboards, history and alerts. Nothing extra to host.</p>
+                        <ul class="lqos-license-perks">
+                            <li><i class="fas fa-check"></i> <span data-i18n="license.cloud.perk.history">Long-term history and trends beyond the live view</span></li>
+                            <li><i class="fas fa-check"></i> <span data-i18n="license.cloud.perk.views">Site, circuit and ASN views with latency, retransmits and utilization</span></li>
+                            <li><i class="fas fa-check"></i> <span data-i18n="license.cloud.perk.alerts">Alerts that reach you before subscribers call</span></li>
+                            <li><i class="fas fa-check"></i> <span data-i18n="license.cloud.perk.ai">Insight AI helps you find problems in your network</span></li>
+                            <li><i class="fas fa-check"></i> <span data-i18n="license.cloud.perk.reports">Insight AI reports that explain what changed</span></li>
+                        </ul>
+                        <div class="lqos-license-footer">
+                            <div class="lqos-config-note d-flex gap-2">
+                                <i class="fas fa-key mt-1"></i>
+                                <span data-i18n="license.cloud.key_reuse">One license key covers every box on your account — add shapers without buying another seat.</span>
+                            </div>
+                            <div class="lqos-license-footer-actions">
+                                <button id="btnNewCustomer" class="btn btn-primary btn-sm js-start-trial" data-i18n="trial.actions.start_trial">
+                                    <i class="fas fa-rocket"></i> Start my free trial
+                                </button>
+                                <button id="btnInsightPerks" class="btn btn-outline-secondary btn-sm" type="button" data-bs-toggle="modal" data-bs-target="#insightPerksModal" data-i18n="license.cloud.perks">
+                                    <i class="fas fa-images"></i> See what's included
+                                </button>
+                                <a class="btn btn-link btn-sm ms-auto px-0" href="https://insight.libreqos.com/training/shaper.html" target="_blank" rel="noopener noreferrer" data-i18n="license.cloud.demo">
+                                    Open a live demo <i class="fas fa-arrow-up-right-from-square"></i>
+                                </a>
+                            </div>
+                        </div>
+                    </section>
             </div>
-        </section>
+
+            <!-- Local license -->
+            <div class="col-lg-6">
+                <section class="lqos-panel lqos-license-card h-100" id="optionLocal">
+                    <div class="lqos-panel-header">
+                        <div>
+                            <p class="lqos-license-eyebrow" data-i18n="license.options.option2">Option 2 of 2</p>
+                            <h2 class="lqos-panel-title">
+                                <i class="fas fa-server"></i>
+                                <span data-i18n="license.local.title">Local license</span>
+                            </h2>
+                            <p class="lqos-panel-subtitle" data-i18n="license.local.subtitle">A signed grant on your own hardware</p>
+                        </div>
+                        <span class="lqos-chip lqos-chip-neutral" data-i18n="license.local.badge">Self-hosted</span>
+                    </div>
+                    <div class="lqos-panel-body d-flex flex-column gap-3">
+                        <p class="mb-0" data-i18n="license.local.lead">The shaper verifies its license at startup. Pick the model that matches how you grow.</p>
+                        <p class="mb-0 small">
+                            <a class="link-secondary" href="config_lts.html">
+                                <span data-i18n="license.local.apply">Already have a local license?</span>
+                                <span data-i18n="license.local.apply_link">Apply it in License &amp; Services</span>
+                                <i class="fas fa-arrow-right"></i>
+                            </a>
+                        </p>
+
+                        <div class="lqos-license-option">
+                            <div class="lqos-license-option-head">
+                                <h3 class="lqos-license-option-title"><i class="fas fa-user-group"></i> <span data-i18n="license.local.client.title">Per active client</span></h3>
+                                <span class="lqos-chip lqos-chip-ok" data-i18n="license.local.client.badge">Multiple boxes</span>
+                            </div>
+                            <ul class="lqos-license-perks">
+                                <li><i class="fas fa-check"></i> <span data-i18n="license.local.client.boxes">One license for every box you run</span></li>
+                                <li><i class="fas fa-check"></i> <span data-i18n="license.local.client.scaling">Billed monthly — the price follows the active clients you serve</span></li>
+                                <li><i class="fas fa-check"></i> <span data-i18n="license.local.client.flexible">Add or retire shapers whenever you need to</span></li>
+                            </ul>
+                        </div>
+
+                        <div class="lqos-license-option">
+                            <div class="lqos-license-option-head">
+                                <h3 class="lqos-license-option-title"><i class="fas fa-gauge-high"></i> <span data-i18n="license.local.capacity.title">By capacity</span></h3>
+                                <span class="lqos-chip lqos-chip-info" data-i18n="license.local.capacity.badge">Single shaper</span>
+                            </div>
+                            <ul class="lqos-license-perks">
+                                <li><i class="fas fa-check"></i> <span data-i18n="license.local.capacity.scope">Licensed to one shaper</span></li>
+                                <li><i class="fas fa-check"></i> <span data-i18n="license.local.capacity.unlimited">Unlimited circuits, users and clients within the licensed capacity</span></li>
+                            </ul>
+                            <div class="lqos-license-terms">
+                                <span class="lqos-license-terms-label" data-i18n="license.local.capacity.term">Term</span>
+                                <span class="lqos-chip lqos-chip-neutral" data-i18n="license.term.yearly">1 year</span>
+                                <span class="lqos-chip lqos-chip-neutral" data-i18n="license.term.3y">3 years</span>
+                            </div>
+                        </div>
+
+                        <div class="lqos-license-footer">
+                            <div class="lqos-license-footer-actions">
+                                <button type="button" class="btn btn-primary btn-sm js-start-trial" data-i18n="trial.actions.start_trial">
+                                    <i class="fas fa-rocket"></i> Start my free trial
+                                </button>
+                            </div>
+                        </div>
+                    </section>
+            </div>
+        </div>
+
+        <p class="lqos-license-footnote text-center small text-body-secondary mb-0">
+            <i class="fas fa-shield-halved"></i>
+            <span data-i18n="license.local.privacy">With a local license, only licensing traffic leaves the box: your active client count for per-client billing, plus occasional license and upgrade pings. Nothing identifying a customer or subscriber is ever sent.</span>
+        </p>
+
+        <div class="text-center">
+            <a id="lnkLegacySignup" class="link-secondary small" href="lts_trial.html?view=signup" data-i18n="trial.actions.direct_form_link">
+                Need the direct signup form instead?
+            </a>
+        </div>
     </div>
 
     <!-- License Key Form -->
@@ -289,6 +386,51 @@
                     <span class="visually-hidden" data-i18n="common.state.loading">Loading...</span>
                 </div>
                 <p id="loadingMessage" data-i18n="trial.progress.processing">Processing...</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Insight perks -->
+<div class="modal fade" id="insightPerksModal" tabindex="-1" aria-labelledby="insightPerksTitle" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="insightPerksTitle">
+                    <i class="fas fa-cloud"></i>
+                    <span data-i18n="license.perks.title">What's included with Insight</span>
+                </h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close" data-i18n-aria-label="common.action.close"></button>
+            </div>
+            <div class="modal-body">
+                <p data-i18n="trial.hero.lead">Unlock the full potential of your network with advanced analytics, reporting, and monitoring.</p>
+                <div id="teaserCarousel" class="carousel slide" data-bs-ride="false">
+                    <div class="carousel-indicators" id="carouselIndicators">
+                        <!-- Indicators will be added dynamically -->
+                    </div>
+                    <div class="carousel-inner" id="carouselInner">
+                        <!-- Slides will be added dynamically -->
+                    </div>
+                    <button class="carousel-control-prev" type="button" data-bs-target="#teaserCarousel" data-bs-slide="prev">
+                        <span class="carousel-control-prev-icon" aria-hidden="true"></span>
+                        <span class="visually-hidden" data-i18n="trial.carousel.previous">Previous</span>
+                    </button>
+                    <button class="carousel-control-next" type="button" data-bs-target="#teaserCarousel" data-bs-slide="next">
+                        <span class="carousel-control-next-icon" aria-hidden="true"></span>
+                        <span class="visually-hidden" data-i18n="trial.carousel.next">Next</span>
+                    </button>
+                </div>
+                <p class="small text-body-secondary mb-0 mt-3" data-i18n="license.perks.note">
+                    Screenshots from a live Insight deployment. The demo opens in a new window.
+                </p>
+            </div>
+            <div class="modal-footer justify-content-between">
+                <a class="btn btn-link btn-sm px-0" href="https://insight.libreqos.com/training/shaper.html" target="_blank" rel="noopener noreferrer" data-i18n="license.cloud.demo">
+                    Open a live demo <i class="fas fa-arrow-up-right-from-square"></i>
+                </a>
+                <button type="button" id="btnStartTrialModal" class="btn btn-primary btn-sm js-start-trial" data-i18n="trial.actions.start_trial">
+                    <i class="fas fa-rocket"></i> Start my free trial
+                </button>
             </div>
         </div>
     </div>

@@ -2,6 +2,7 @@
 // the words come from the catalog. Key ids, names and tokens never do.
 
 import {t} from "../i18n/index.js";
+import {copyReadonlyValue} from "./clipboard.mjs";
 
 export const MAX_LOCAL_API_KEYS = 16;
 
@@ -48,29 +49,21 @@ export function setLocalApiKeyCreationPending(confirmButton, modalElement, statu
     status.textContent = pending ? t("config.lts.api_keys.generating") : "";
 }
 
+/** Copy a local API token, with the dialog's own empty/fallback wording. */
 export async function copyLocalApiToken(
     input,
     clipboard = globalThis.navigator?.clipboard,
     documentApi = globalThis.document,
     secureContext = globalThis.isSecureContext,
 ) {
-    const token = input.value.trim();
-    if (!token) throw new Error(t("config.lts.api_keys.copy_no_key"));
-    if (secureContext && clipboard?.writeText) {
-        await clipboard.writeText(token);
-        return;
-    }
-    const originalType = input.type;
-    const previousFocus = documentApi?.activeElement;
-    input.type = "text";
-    let copied = false;
-    try {
-        input.focus();
-        input.select();
-        copied = documentApi?.execCommand?.("copy") === true;
-    } finally {
-        input.type = originalType;
-        previousFocus?.focus?.();
-    }
-    if (!copied) throw new Error(t("config.lts.api_keys.copy_failed_manual"));
+    return copyReadonlyValue(
+        input,
+        {
+            emptyMessage: t("config.lts.api_keys.copy_no_key"),
+            manualMessage: t("config.lts.api_keys.copy_failed_manual"),
+        },
+        clipboard,
+        documentApi,
+        secureContext,
+    );
 }

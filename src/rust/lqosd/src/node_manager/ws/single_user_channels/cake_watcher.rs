@@ -73,6 +73,7 @@ async fn bridge_cake_watcher(
                 kind_down: kind.to_string(),
                 kind_up: kind.to_string(),
                 per_direction: true,
+                acm: bridge_analytics::acm_sample(&row),
                 // `.115`: the WS ring path is not the bus snapshot path.
                 ..QueueStoreTransit::default()
             },

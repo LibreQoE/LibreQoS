@@ -84,6 +84,12 @@
                         </a>
                     </li>
                     <li class="sidebar-section-label" data-i18n="common.nav.section_network">Network</li>
+                    <!-- Impact -->
+                    <li class="nav-item">
+                        <a class="nav-link" href="impact.html" data-i18n="common.nav.impact">
+                            <i class="fa fa-fw fa-centerline fa-heart-pulse nav-icon"></i> Impact
+                        </a>
+                    </li>
                     <!-- Tree -->
                     <li class="nav-item">
                         <a class="nav-link" href="tree.html?parent=0" data-i18n="common.nav.tree">
@@ -107,10 +113,16 @@
                             <i class="fa fa-fw fa-centerline fa-user-circle nav-icon"></i> Subscribers <span id="shapedDeviceCount" class="badge menu-badge lqos-chip lqos-chip-ok">?</span>
                         </a>
                     </li>
+                    <!-- Virtual Lanes -->
+                    <li class="nav-item">
+                        <a class="nav-link" href="virtual_lanes.html" data-i18n="common.nav.virtual_lanes">
+                            <i class="fa fa-fw fa-centerline fa-road nav-icon"></i> Virtual Lanes <span id="virtualLanesCount" class="badge menu-badge lqos-chip lqos-chip-ok d-none">0</span>
+                        </a>
+                    </li>
                     <!-- Ethernet Caps -->
                     <li class="nav-item">
                         <a class="nav-link" href="ethernet_caps.html" data-i18n="common.nav.ethernet_caps">
-                            <i class="fa fa-fw fa-centerline fa-ethernet nav-icon"></i> Ethernet Caps
+                            <i class="fa fa-fw fa-centerline fa-ethernet nav-icon"></i> Ethernet Caps <span id="ethernetCapsCount" class="badge menu-badge lqos-chip lqos-chip-warn">?</span>
                         </a>
                     </li>
                     <!-- Unknown IPs -->
@@ -232,7 +244,7 @@
                                         <button type="button" class="btn btn-outline-secondary" id="btnQueueModeObserve" data-i18n="common.nav.observe">Observe</button>
                                         <button type="button" class="btn btn-outline-secondary" id="btnQueueModeShape" data-i18n="common.nav.shape">Shape</button>
                                     </div>
-                                    <div class="small text-body-secondary mt-2" data-i18n="common.nav.queue_mode_note">Reload required. Switching modes re-syncs and applies; the bridge keeps shaping and traffic is not interrupted.</div>
+                                    <div class="small text-body-secondary mt-2" data-i18n="common.nav.queue_mode_note">Saved to lqos.conf. The mode is resolved at boot; restart libreqos-bridge to apply it.</div>
                                 </div>
                             </div>
                         </details>

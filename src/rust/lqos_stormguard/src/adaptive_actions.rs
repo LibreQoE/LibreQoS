@@ -92,6 +92,37 @@ pub fn sweep_lapsed_site_overrides(now_unix: u64) -> Result<bool> {
     Ok(true)
 }
 
+/// Drop every lapsed machine-authored circuit entry (speed and AQM) plus every
+/// lapsed site speed clamp in ONE read-modify-write. This is the live dead-man's
+/// switch for machine circuit caps; the compile-time filters are the
+/// defense-in-depth for a lapsed entry that has not been swept yet.
+///
+/// Side effects: mutates and persists the StormGuard override layer.
+pub fn sweep_lapsed_overrides(now_unix: u64) -> Result<bool> {
+    let config = lqos_config::load_config()?;
+    let (sites, speeds, aqms) =
+        OverrideStore::sweep_lapsed_machine_overrides(&config, now_unix)?;
+    if sites.is_empty() && speeds.is_empty() && aqms.is_empty() {
+        return Ok(false);
+    }
+    for site_name in &sites {
+        warn!(
+            "StormGuard clamp for site '{site_name}' lapsed without reassertion; dropping the override and republishing"
+        );
+    }
+    for circuit_id in &speeds {
+        warn!(
+            "StormGuard circuit speed clamp for '{circuit_id}' lapsed without reassertion; dropping the override and republishing"
+        );
+    }
+    for circuit_id in &aqms {
+        warn!(
+            "StormGuard circuit AQM fallback for '{circuit_id}' lapsed without reassertion; dropping the override and republishing"
+        );
+    }
+    Ok(true)
+}
+
 fn unix_time_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

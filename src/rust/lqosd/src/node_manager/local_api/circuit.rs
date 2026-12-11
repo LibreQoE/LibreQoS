@@ -1,5 +1,7 @@
-use crate::node_manager::local_api::ethernet_caps::ethernet_advisory_for_circuit;
+use crate::bridge_analytics::BridgeStatsSnapshot;
+use crate::node_manager::local_api::circuit_activity::{CircuitDnsSummary, dns_summary_from_row};
 use crate::shaped_devices_tracker::effective_parent_for_circuit;
+use lqos_api::api::ethernet_advisory_for_circuit;
 use lqos_config::{CircuitEthernetMetadata, ShapedDevice};
 use lqos_utils::normalize_circuit_id_key;
 use lqos_utils::units::DownUpOrder;
@@ -40,6 +42,23 @@ pub struct CircuitByIdData {
     pub ethernet_advisory: Option<CircuitEthernetMetadata>,
     /// Current programmed max rate for the circuit queue, in Mbps.
     pub effective_rate_mbps: Option<DownUpOrder<f32>>,
+    /// Optional DNS resolution advisory: the circuit's bridge-sourced DNS
+    /// aggregates (median, histogram, top resolvers). `None` when the bridge
+    /// analytics source holds no DNS sample for the circuit — never a zeroed
+    /// latency row. Data only; the circuit page renders it.
+    #[serde(default)]
+    pub dns_advisory: Option<CircuitDnsSummary>,
+}
+
+/// The circuit's DNS advisory from one bridge-analytics snapshot. PURE.
+///
+/// `None` when the snapshot carries no row for the circuit (kernel dataplane,
+/// or no DNS sample seen this poll).
+fn dns_advisory_from_snapshot(
+    snapshot: &BridgeStatsSnapshot,
+    circuit_id: &str,
+) -> Option<CircuitDnsSummary> {
+    dns_summary_from_row(snapshot.by_circuit_id.get(circuit_id)?)
 }
 
 fn load_ethernet_advisory(
@@ -160,12 +179,17 @@ pub fn circuit_by_id_data(id: &str) -> Option<CircuitByIdData> {
         let queue_stats_mode = queue_stats_mode();
         let ethernet_advisory = load_ethernet_advisory(&safe_id, &devices);
         let effective_rate_mbps = effective_circuit_rate_mbps_for_key(&safe_id);
+        let dns_advisory = {
+            let snapshot = crate::bridge_analytics::snapshot();
+            dns_advisory_from_snapshot(&snapshot, &safe_id)
+        };
         Some(CircuitByIdData {
             devices,
             parent_node,
             queue_stats_mode,
             ethernet_advisory,
             effective_rate_mbps,
+            dns_advisory,
         })
     }
 }
@@ -282,5 +306,104 @@ mod tests {
                 up: 20.0
             })
         );
+    }
+
+    #[test]
+    fn dns_advisory_carries_the_circuit_aggregates_and_stays_none_otherwise() {
+        let mut histogram = vec![0u64; 50];
+        histogram[2] = 1;
+        let mut by_circuit_id: fxhash::FxHashMap<String, _> = fxhash::FxHashMap::default();
+        by_circuit_id.insert(
+            "circuit-42".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow {
+                dns_current_p50_nanos: Some(20_000_000),
+                dns_histogram: histogram,
+                dns_resolvers: Vec::new(),
+                ..Default::default()
+            },
+        );
+        let snapshot = BridgeStatsSnapshot {
+            by_circuit_id,
+            ..Default::default()
+        };
+
+        let advisory = dns_advisory_from_snapshot(&snapshot, "circuit-42").expect("row present");
+        assert_eq!(advisory.p50_nanos, Some(20_000_000));
+        assert_eq!(advisory.samples, 1);
+        assert!(advisory.resolvers.is_empty());
+
+        // No row for the circuit, and a row with no DNS sample, both stay absent.
+        assert_eq!(dns_advisory_from_snapshot(&snapshot, "missing"), None);
+        let mut empty_rows: fxhash::FxHashMap<String, _> = fxhash::FxHashMap::default();
+        empty_rows.insert(
+            "circuit-42".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow::default(),
+        );
+        let empty_snapshot = BridgeStatsSnapshot {
+            by_circuit_id: empty_rows,
+            ..Default::default()
+        };
+        assert_eq!(
+            dns_advisory_from_snapshot(&empty_snapshot, "circuit-42"),
+            None
+        );
+    }
+
+    /// REV-T1: the CALL SITE must attach the snapshot's DNS aggregates to the
+    /// payload. The pure-helper test above cannot catch a deleted
+    /// `dns_advisory` wiring, so this drives `circuit_by_id_data` itself.
+    #[test]
+    fn circuit_by_id_data_feeds_the_dns_advisory_from_the_snapshot() {
+        let _rate_guard = EFFECTIVE_RATE_TEST_LOCK.lock();
+        // CACHE before the shaped world: the bridge poll tests take their
+        // lock and then the runtime-config lock, so the order must match.
+        let _cache_guard = crate::bridge_analytics::CACHE_TEST_LOCK
+            .lock()
+            .expect("cache test lock");
+        let _shaped_snapshot = ShapedDevicesSnapshot::replace(vec![ShapedDevice {
+            circuit_id: "Circuit-42".to_string(),
+            circuit_name: "Circuit 42".to_string(),
+            device_id: "device-42".to_string(),
+            device_name: "Device 42".to_string(),
+            download_max_mbps: 115.0,
+            upload_max_mbps: 25.0,
+            ..ShapedDevice::default()
+        }]);
+
+        let mut histogram = vec![0u64; 50];
+        histogram[2] = 3;
+        let mut by_circuit_id: fxhash::FxHashMap<String, _> = fxhash::FxHashMap::default();
+        by_circuit_id.insert(
+            "circuit-42".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow {
+                dns_current_p50_nanos: Some(20_000_000),
+                dns_histogram: histogram,
+                dns_resolvers: vec![crate::bridge_analytics::translate::DnsResolverStat {
+                    resolver_ip: "8.8.8.8".parse().expect("test invariant"),
+                    samples: 3,
+                    median_us: 20_000,
+                }],
+                ..Default::default()
+            },
+        );
+        crate::bridge_analytics::CACHE.store(Arc::new(BridgeStatsSnapshot {
+            by_circuit_id,
+            ..Default::default()
+        }));
+
+        let data = circuit_by_id_data("Circuit-42").expect("test circuit resolves");
+        let advisory = data
+            .dns_advisory
+            .expect("the call site attaches the snapshot's aggregates");
+        assert_eq!(advisory.p50_nanos, Some(20_000_000));
+        assert_eq!(advisory.samples, 3);
+        assert_eq!(advisory.resolvers.len(), 1);
+        assert_eq!(advisory.resolvers[0].resolver_ip, "8.8.8.8");
+
+        // The same call site keeps the advisory absent when the snapshot
+        // carries no DNS row for the circuit.
+        crate::bridge_analytics::CACHE.store(Arc::new(BridgeStatsSnapshot::default()));
+        let data = circuit_by_id_data("Circuit-42").expect("same shaped circuit");
+        assert_eq!(data.dns_advisory, None);
     }
 }

@@ -27,6 +27,7 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -61,6 +62,13 @@ struct CachedAuthSnapshot {
 struct AuthSnapshot {
     bootstrap_state: AuthBootstrapState,
     auth_epoch: u64,
+    /// `username -> role`, from the SAME load that produced `auth_epoch`, so a
+    /// per-request account question is answered without a second read, parse or
+    /// migration write of `lqusers.toml`. Empty unless the state is [`Ready`]:
+    /// there is no authoritative account list then.
+    ///
+    /// [`Ready`]: AuthBootstrapState::Ready
+    users: Arc<HashMap<String, UserRole>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -485,6 +493,7 @@ fn auth_snapshot() -> AuthSnapshot {
             return AuthSnapshot {
                 bootstrap_state: AuthBootstrapState::CorruptUsersFile,
                 auth_epoch: 0,
+                users: Arc::new(HashMap::new()),
             };
         }
     };
@@ -500,7 +509,12 @@ fn auth_snapshot() -> AuthSnapshot {
         None => AuthSnapshot {
             bootstrap_state: AuthBootstrapState::MissingUsersFile,
             auth_epoch: 0,
+            users: Arc::new(HashMap::new()),
         },
+        // The snapshot's one load site: reading, parsing and possibly migrating
+        // `lqusers.toml` is the cost the cache above exists to avoid, and the
+        // call lqosd's tests count (`lqos_config`'s `test-counters`) to prove the
+        // per-request account question never reaches it again.
         Some(_) => match WebUsers::load_or_create() {
             Ok(users) => AuthSnapshot {
                 bootstrap_state: if users.is_empty() {
@@ -509,12 +523,20 @@ fn auth_snapshot() -> AuthSnapshot {
                     AuthBootstrapState::Ready
                 },
                 auth_epoch: users.auth_epoch(),
+                users: Arc::new(
+                    users
+                        .get_users()
+                        .into_iter()
+                        .map(|user| (user.username, user.role))
+                        .collect(),
+                ),
             },
             Err(e) => {
                 warn!("Unable to load auth state: {e}");
                 AuthSnapshot {
                     bootstrap_state: AuthBootstrapState::CorruptUsersFile,
                     auth_epoch: 0,
+                    users: Arc::new(HashMap::new()),
                 }
             }
         },
@@ -953,38 +975,52 @@ pub struct LoginAttempt {
     pub password: String,
 }
 
-pub async fn try_login(
-    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
-    jar: CookieJar,
-    Json(login): Json<LoginAttempt>,
-) -> Result<(CookieJar, Json<LoginResponse>), (StatusCode, Json<LoginResponse>)> {
+/// The outcome of verifying one username/password pair, rate limiter included.
+///
+/// Both password surfaces read this: the browser login (`/doLogin`) and the
+/// OAuth authorization server's login step (`/oauth/mcp/login`). It exists so
+/// there is exactly ONE credential check — `WebUsers::authenticate` under the
+/// one login rate limiter — and so a second surface cannot grow its own.
+#[derive(Debug)]
+pub(crate) enum CredentialCheck {
+    /// The password verified against the named account.
+    Authenticated(AuthenticatedUser),
+    /// No such account, or the password did not verify. Deliberately one arm:
+    /// the two are indistinguishable to the caller, and reporting them apart
+    /// would make this an account-existence oracle.
+    Invalid,
+    /// Too many failed attempts from this source address, or for this username.
+    RateLimited,
+    /// No users are configured yet, so there is nothing to authenticate against.
+    FirstRunRequired,
+    /// The auth file exists but could not be read.
+    AuthCorrupt,
+}
+
+/// Verifies a username/password pair, with the login rate limiter around it.
+///
+/// The ONE password-verification path: it takes a failed attempt's cost, clears
+/// the username's failure count on success, and never reveals whether a username
+/// exists. `remote_ip` keys the per-source half of the limiter.
+///
+/// Side effects: it may record or clear rate-limiter entries, and a successful
+/// check of a legacy hash rewrites that account's stored hash (through
+/// [`WebUsers::authenticate`]).
+pub(crate) fn check_web_credentials(
+    remote_ip: IpAddr,
+    username: &str,
+    password: &str,
+) -> CredentialCheck {
     let snapshot = auth_snapshot();
     match snapshot.bootstrap_state {
         AuthBootstrapState::MissingUsersFile | AuthBootstrapState::NoUsersConfigured => {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(LoginResponse {
-                    ok: false,
-                    reason: Some("first_run_required"),
-                    message: Some("No users are configured yet.".to_string()),
-                }),
-            ));
+            return CredentialCheck::FirstRunRequired;
         }
-        AuthBootstrapState::CorruptUsersFile => {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(LoginResponse {
-                    ok: false,
-                    reason: Some("auth_corrupt"),
-                    message: Some("The auth file is corrupt and must be repaired.".to_string()),
-                }),
-            ));
-        }
+        AuthBootstrapState::CorruptUsersFile => return CredentialCheck::AuthCorrupt,
         AuthBootstrapState::Ready => {}
     }
 
-    let remote_ip = remote_addr.ip();
-    let rate_limit_username = login_rate_limit_username(&login.username);
+    let rate_limit_username = login_rate_limit_username(username);
     let now = Instant::now();
     if let Some(limit) = LOGIN_RATE_LIMITER
         .lock()
@@ -997,23 +1033,25 @@ pub async fn try_login(
             failures = limit.failures,
             "Rate-limited WebUI login attempt"
         );
-        return Err(login_rate_limit_response());
+        return CredentialCheck::RateLimited;
     }
 
-    let mut users = WebUsers::load_or_create().map_err(|e| {
-        warn!("Unable to load users during login: {e}");
-        (
-            StatusCode::CONFLICT,
-            Json(LoginResponse {
-                ok: false,
-                reason: Some("auth_corrupt"),
-                message: Some("The auth file is corrupt and must be repaired.".to_string()),
-            }),
-        )
-    })?;
-    let authenticated = users
-        .authenticate(&login.username, &login.password)
-        .map_err(|_| {
+    let mut users = match WebUsers::load_or_create() {
+        Ok(users) => users,
+        Err(e) => {
+            warn!("Unable to load users during login: {e}");
+            return CredentialCheck::AuthCorrupt;
+        }
+    };
+
+    match users.authenticate(username, password) {
+        Ok(authenticated) => {
+            LOGIN_RATE_LIMITER
+                .lock()
+                .clear_username(&rate_limit_username);
+            CredentialCheck::Authenticated(authenticated)
+        }
+        Err(_) => {
             let record =
                 LOGIN_RATE_LIMITER
                     .lock()
@@ -1029,45 +1067,139 @@ pub async fn try_login(
                     "Repeated failed WebUI login attempt"
                 );
             }
-            (
-                StatusCode::UNAUTHORIZED,
-                Json(LoginResponse {
-                    ok: false,
-                    reason: Some("invalid_credentials"),
-                    message: Some("Invalid username or password.".to_string()),
-                }),
-            )
-        })?;
+            CredentialCheck::Invalid
+        }
+    }
+}
 
-    LOGIN_RATE_LIMITER
-        .lock()
-        .clear_username(&rate_limit_username);
-    invalidate_auth_cache();
+/// The signed-in web account behind a request, in the shape a token subject
+/// carries: the username, the role, and the auth epoch the session was signed
+/// under.
+///
+/// `None` when there is no valid session cookie, when no users are configured,
+/// or when the session's epoch has been superseded (which is what a user-file
+/// change does to every existing session). The cookie is the ONLY input: an
+/// `OAuth` request that names a user in a header has authenticated nobody.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SessionIdentity {
+    /// The account the session belongs to.
+    pub username: String,
+    /// The account's role at the time the session was signed.
+    pub role: UserRole,
+    /// The auth epoch the session was signed under.
+    pub auth_epoch: u64,
+}
+
+/// The identity this request's `User-Token` cookie names, if it is still valid.
+///
+/// The cookie has to verify against the current session key AND the current auth
+/// epoch — the same test [`auth_layer`] applies to every HTML page — so a
+/// revoked session cannot mint a token.
+pub(crate) async fn session_identity(jar: &CookieJar) -> Option<SessionIdentity> {
+    let snapshot = auth_snapshot();
+    if snapshot.bootstrap_state != AuthBootstrapState::Ready {
+        return None;
+    }
+    match session_from_cookie(jar, &snapshot) {
+        Ok(Some(user)) => Some(SessionIdentity {
+            username: user.username,
+            role: user.role,
+            // `verify_signed_session` refuses a session whose claims carry any
+            // other epoch, so this is the epoch the session was signed under.
+            auth_epoch: snapshot.auth_epoch,
+        }),
+        Ok(None) => None,
+        Err(status) => {
+            warn!("Unable to validate session for an OAuth request: {status}");
+            None
+        }
+    }
+}
+
+/// The role of the account a token subject names, provided the account still
+/// exists and the auth epoch is still the one the token was minted under.
+///
+/// This is the per-request half of account binding: a deleted user, a password
+/// change or any other `lqusers.toml` edit bumps the epoch, and every token
+/// minted before it stops authenticating at the next request.
+///
+/// Answered from the cached [`AuthSnapshot`], which carries the account list its
+/// own load produced: the request path never re-reads, re-parses or migrates
+/// `lqusers.toml`. A changed file changes the snapshot's fingerprint and so
+/// rebuilds both the epoch and the roles together.
+pub(crate) fn account_role_at_epoch(username: &str, epoch: u64) -> Option<UserRole> {
+    let snapshot = auth_snapshot();
+    if snapshot.bootstrap_state != AuthBootstrapState::Ready || snapshot.auth_epoch != epoch {
+        return None;
+    }
+    snapshot.users.get(username).copied()
+}
+
+/// Mints the signed session cookie for an authenticated account.
+///
+/// The ONE place a session is created, so the browser login and the OAuth login
+/// step issue byte-identical cookies under the same key, the same lifetime and
+/// the same `Secure` flag. Side effects: it may create the session key file on
+/// first use and records the first-login timestamp.
+pub(crate) fn session_cookie_for(user: &AuthenticatedUser) -> Result<Cookie<'static>, StatusCode> {
     let key = session_key().map_err(|e| {
         error!("Unable to load session key during login: {e}");
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(LoginResponse {
-                ok: false,
-                reason: Some("session_error"),
-                message: Some("Unable to create session token.".to_string()),
-            }),
-        )
+        StatusCode::INTERNAL_SERVER_ERROR
     })?;
-    let token = build_signed_session(&key, &authenticated).map_err(|status| {
+    let token = build_signed_session(&key, user)?;
+    record_first_login_timestamp_if_needed();
+    Ok(build_session_cookie(token))
+}
+
+pub async fn try_login(
+    ConnectInfo(remote_addr): ConnectInfo<SocketAddr>,
+    jar: CookieJar,
+    Json(login): Json<LoginAttempt>,
+) -> Result<(CookieJar, Json<LoginResponse>), (StatusCode, Json<LoginResponse>)> {
+    let failure = |reason: &'static str, message: &str, status: StatusCode| {
         (
             status,
             Json(LoginResponse {
                 ok: false,
-                reason: Some("session_error"),
-                message: Some("Unable to create session token.".to_string()),
+                reason: Some(reason),
+                message: Some(message.to_string()),
             }),
         )
-    })?;
+    };
 
-    record_first_login_timestamp_if_needed();
+    let authenticated =
+        match check_web_credentials(remote_addr.ip(), &login.username, &login.password) {
+            CredentialCheck::Authenticated(authenticated) => authenticated,
+            CredentialCheck::Invalid => {
+                return Err(failure(
+                    "invalid_credentials",
+                    "Invalid username or password.",
+                    StatusCode::UNAUTHORIZED,
+                ));
+            }
+            CredentialCheck::RateLimited => return Err(login_rate_limit_response()),
+            CredentialCheck::FirstRunRequired => {
+                return Err(failure(
+                    "first_run_required",
+                    "No users are configured yet.",
+                    StatusCode::CONFLICT,
+                ));
+            }
+            CredentialCheck::AuthCorrupt => {
+                return Err(failure(
+                    "auth_corrupt",
+                    "The auth file is corrupt and must be repaired.",
+                    StatusCode::CONFLICT,
+                ));
+            }
+        };
+
+    invalidate_auth_cache();
+    let cookie = session_cookie_for(&authenticated)
+        .map_err(|status| failure("session_error", "Unable to create session token.", status))?;
+
     Ok((
-        jar.add(build_session_cookie(token)),
+        jar.add(cookie),
         Json(LoginResponse {
             ok: true,
             reason: None,
@@ -1534,6 +1666,7 @@ mod first_run_handler_tests {
     use axum::http::header;
     use axum::routing::post;
     use axum::Router;
+    use lqos_config::authentication::users_file_loads;
     use std::ffi::OsString;
     use std::fs;
     use std::sync::{Arc, Mutex};
@@ -2126,5 +2259,154 @@ mod first_run_handler_tests {
             let (status, _, body) = env.post(peer, login("admin", Some(CODE)), &[]).await;
             assert_eq!(status, StatusCode::OK, "{body}");
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // The per-request account question a token subject asks: answered from the
+    // cached snapshot, never by a second read/parse/migration write of
+    // `lqusers.toml`.
+    // -----------------------------------------------------------------------
+
+    /// Both roles resolve from the snapshot, an unknown account does not, and an
+    /// epoch from before the last edit is stale for an account that does exist.
+    #[test]
+    fn the_cached_snapshot_answers_both_roles_without_reloading_the_file() {
+        let _env = FirstRunEnv::new("role-cache");
+        let mut users = WebUsers::load_or_create().expect("create the users file");
+        users
+            .add_or_update_user("admin", "admin-password", UserRole::Admin)
+            .expect("add the admin");
+        let epoch_before = users.auth_epoch();
+        users
+            .add_or_update_user("reader", "reader-password", UserRole::ReadOnly)
+            .expect("add the read-only account");
+        let epoch = users.auth_epoch();
+        invalidate_auth_cache();
+
+        assert_eq!(account_role_at_epoch("admin", epoch), Some(UserRole::Admin));
+        assert_eq!(
+            account_role_at_epoch("reader", epoch),
+            Some(UserRole::ReadOnly)
+        );
+        // The epoch moved when the second account was added, so a token minted
+        // under the first one names an account that no longer matches.
+        assert_eq!(account_role_at_epoch("admin", epoch_before), None);
+        // A name no account carries is never a wildcard.
+        assert_eq!(account_role_at_epoch("nobody", epoch), None);
+    }
+
+    /// The witness for "the request path never re-reads `lqusers.toml`": every
+    /// `WebUsers::load_or_create` call is counted at the file-read seam itself, so
+    /// repeated per-request role questions on a warmed snapshot must not move the
+    /// count, while invalidating the cache must move it by exactly one.
+    ///
+    /// Asserting only the answers cannot tell a cached answer from a fresh read.
+    /// This fails on the shape the fix replaced: `account_role_at_epoch` keeping
+    /// `auth_snapshot()` and then calling `WebUsers::load_or_create()` itself
+    /// (`c8a76d489`'s body) adds one count per question, because the direct call
+    /// is the same counted function the snapshot uses. Re-run with that body and
+    /// the eight questions move the count by eight (observed 3 → 11) instead of
+    /// not at all.
+    ///
+    /// It does not witness the snapshot's own behaviour beyond the count: a fresh
+    /// read that bypassed `WebUsers::load_or_create` (there is no second API that
+    /// reads the file) would not be seen.
+    #[test]
+    fn repeated_role_questions_do_not_reload_the_users_file() {
+        let _env = FirstRunEnv::new("role-load-count");
+        let mut users = WebUsers::load_or_create().expect("create the users file");
+        users
+            .add_or_update_user("admin", "admin-password", UserRole::Admin)
+            .expect("add the admin");
+        let epoch = users.auth_epoch();
+        invalidate_auth_cache();
+
+        // The first question is the one load that warms the snapshot.
+        assert_eq!(account_role_at_epoch("admin", epoch), Some(UserRole::Admin));
+        let after_warming = users_file_loads();
+        for _ in 0..8 {
+            assert_eq!(account_role_at_epoch("admin", epoch), Some(UserRole::Admin));
+        }
+        assert_eq!(
+            users_file_loads(),
+            after_warming,
+            "eight questions moved the users-file load count from {after_warming} to {}",
+            users_file_loads()
+        );
+
+        invalidate_auth_cache();
+        assert_eq!(account_role_at_epoch("admin", epoch), Some(UserRole::Admin));
+        assert_eq!(
+            users_file_loads(),
+            after_warming + 1,
+            "an invalidated snapshot is loaded once; the count went from {after_warming} to {}",
+            users_file_loads()
+        );
+    }
+
+    /// An edit to `lqusers.toml` invalidates the cached roles as well as the
+    /// epoch, without anything invalidating the cache by hand here: the file
+    /// fingerprint is what notices.
+    #[test]
+    fn a_users_file_change_invalidates_the_cached_roles() {
+        let _env = FirstRunEnv::new("role-invalidate");
+        let mut users = WebUsers::load_or_create().expect("create the users file");
+        users
+            .add_or_update_user("admin", "admin-password", UserRole::Admin)
+            .expect("add the admin");
+        users
+            .add_or_update_user("reader", "reader-password", UserRole::ReadOnly)
+            .expect("add the read-only account");
+        let epoch = users.auth_epoch();
+        invalidate_auth_cache();
+        assert_eq!(
+            account_role_at_epoch("reader", epoch),
+            Some(UserRole::ReadOnly)
+        );
+
+        // Deleting an account: it loses its role, and the epoch moves past the
+        // one the token was minted under.
+        let mut users = WebUsers::load_or_create().expect("the users file is readable");
+        users.remove_user("admin").expect("remove the admin");
+        let after_removal = users.auth_epoch();
+        assert_ne!(after_removal, epoch);
+        assert_eq!(account_role_at_epoch("admin", after_removal), None);
+        assert_eq!(
+            account_role_at_epoch("reader", epoch),
+            None,
+            "the old epoch is stale"
+        );
+        assert_eq!(
+            account_role_at_epoch("reader", after_removal),
+            Some(UserRole::ReadOnly)
+        );
+
+        // A promotion is picked up by the same path.
+        let mut users = WebUsers::load_or_create().expect("the users file is readable");
+        users
+            .add_or_update_user("reader", "reader-password", UserRole::Admin)
+            .expect("promote the reader");
+        let after_promotion = users.auth_epoch();
+        assert_eq!(
+            account_role_at_epoch("reader", after_promotion),
+            Some(UserRole::Admin)
+        );
+    }
+
+    /// No users file, or an unreadable one, is no authority: the check denies
+    /// rather than pretending the account exists.
+    #[test]
+    fn a_missing_or_corrupt_users_file_answers_no_roles() {
+        let env = FirstRunEnv::new("role-missing");
+        assert!(!env.users_path().exists(), "no accounts are configured yet");
+        assert_eq!(account_role_at_epoch("admin", 1), None);
+
+        fs::write(env.users_path(), "this is not a users file {\n")
+            .expect("write a corrupt users file");
+        assert_eq!(
+            account_role_at_epoch("admin", 1),
+            None,
+            "a corrupt users file denies every account"
+        );
     }
 }

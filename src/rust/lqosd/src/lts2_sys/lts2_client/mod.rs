@@ -6,14 +6,12 @@
 //! the range of things we can do - but means we won't run into "DLL Hell" issues.
 
 mod client_commands;
-mod free_trial;
 mod ingestor;
 mod license_check;
-mod nacl_blob;
 mod remote_commands;
 
 use crate::lts2_sys::shared_types;
-use crate::lts2_sys::shared_types::{CircuitRetransmits, FreeTrialDetails};
+use crate::lts2_sys::shared_types::CircuitRetransmits;
 use client_commands::LtsClientCommand;
 pub(crate) use license_check::{LicenseStatus, get_license_status, set_license_status};
 use lqos_config::load_config;
@@ -36,9 +34,6 @@ pub fn spawn_lts2(
     std::thread::spawn(move || {
         while let Ok(msg) = rx.recv() {
             match msg {
-                LtsClientCommand::RequestFreeTrial(trial, channel) => {
-                    free_trial::request_free_trial(trial, channel);
-                }
                 LtsClientCommand::IngestData(data) => {
                     if let Err(e) = ingestor.send(data) {
                         warn!("Failed to send data to ingestor: {:?}", e);
@@ -65,30 +60,6 @@ pub fn spawn_lts2(
     });
 
     Ok(()) // Success
-}
-
-pub fn request_free_trial(details: FreeTrialDetails) -> anyhow::Result<String> {
-    if let Ok(tx) = client_commands::get_command_channel() {
-        let (otx, orx) = oneshot::channel();
-        if tx
-            .send(LtsClientCommand::RequestFreeTrial(details, otx))
-            .is_err()
-        {
-            println!("Failed to send free trial request to LTS2 client");
-            return Err(anyhow::anyhow!(
-                "Failed to send free trial request to LTS2 client"
-            ));
-        }
-        return if let Ok(result) = orx.blocking_recv() {
-            Ok(result)
-        } else {
-            println!("Failed to receive free trial response from LTS2 client");
-            Err(anyhow::anyhow!(
-                "Failed to receive free trial response from LTS2 client"
-            ))
-        };
-    }
-    Err(anyhow::anyhow!("Failed to get command channel"))
 }
 
 pub fn submit_network_tree(timestamp: u64, tree: &[u8]) -> anyhow::Result<()> {
@@ -632,11 +603,4 @@ pub fn get_remote_host() -> String {
             .unwrap_or("insight.libreqos.com".to_string());
     }
     "insight.libreqos.com".to_string()
-}
-
-pub fn get_node_id() -> String {
-    if let Ok(config) = load_config() {
-        return config.node_id.clone();
-    }
-    "UNKNOWN".to_string()
 }

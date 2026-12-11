@@ -39,7 +39,8 @@ static DYNAMIC_CIRCUITS: Lazy<ArcSwap<Vec<DynamicCircuit>>> =
 /// A failed startup load must never be mistaken for an empty membership: the
 /// first mutation would rewrite the store from the empty snapshot and delete
 /// every circuit the load never read. `Failed` refuses membership writes until a
-/// later load succeeds.
+/// later load succeeds; `Disabled` refuses them because the feature is switched
+/// off, so an empty snapshot is this process's whole view by design.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum DynamicStoreMembership {
     /// No load has run yet in this process (the actor loads at startup, before
@@ -50,6 +51,9 @@ pub(crate) enum DynamicStoreMembership {
     Loaded,
     /// The last load failed; the in-memory snapshot is not the membership.
     Failed,
+    /// The feature is disabled in config, so this process deliberately read no
+    /// membership and holds an empty snapshot by design.
+    Disabled,
 }
 
 static DYNAMIC_STORE_MEMBERSHIP: AtomicU8 = AtomicU8::new(0);
@@ -58,6 +62,7 @@ pub(crate) fn dynamic_store_membership() -> DynamicStoreMembership {
     match DYNAMIC_STORE_MEMBERSHIP.load(Ordering::Relaxed) {
         1 => DynamicStoreMembership::Loaded,
         2 => DynamicStoreMembership::Failed,
+        3 => DynamicStoreMembership::Disabled,
         _ => DynamicStoreMembership::Unknown,
     }
 }
@@ -68,6 +73,7 @@ pub(crate) fn note_dynamic_store_membership(membership: DynamicStoreMembership) 
         DynamicStoreMembership::Unknown => 0,
         DynamicStoreMembership::Loaded => 1,
         DynamicStoreMembership::Failed => 2,
+        DynamicStoreMembership::Disabled => 3,
     };
     DYNAMIC_STORE_MEMBERSHIP.store(value, Ordering::Relaxed);
 }

@@ -1,5 +1,9 @@
 import {saveConfig, loadConfig, renderConfigMenu} from "./config/config_helper";
+import {addBlockedPrefix, removeBlockedPrefixes} from "./config/blocked_prefixes.mjs";
 import {t} from "./i18n/index.js";
+
+const BLOCKED_LIST_ID = "blockedPrefixes";
+const BLOCKED_INPUT_ID = "newBlockedPrefix";
 
 function isValidIPv4(ip) {
     if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) return false;
@@ -91,8 +95,57 @@ function getSubnetsFromList(listId) {
     return Array.from(select.options).map(option => option.value);
 }
 
+// --- Blocked prefixes (issue #339 U5) ---------------------------------------
+// The server validates the list with the same strict parser a config load uses
+// and returns the offending entry by name, so this page does no CIDR checking of
+// its own: it only keeps membership and order, and shows the server's message.
+
+function blockedPrefixEntries() {
+    return getSubnetsFromList(BLOCKED_LIST_ID);
+}
+
+function renderBlockedPrefixes(entries) {
+    populateSubnetList(BLOCKED_LIST_ID, entries);
+}
+
+function selectedBlockedPrefixes() {
+    const select = document.getElementById(BLOCKED_LIST_ID);
+    return Array.from(select.selectedOptions).map(option => option.value);
+}
+
+function wireBlockedPrefixes() {
+    // The field is omitted from the payload while the list is empty, so an
+    // absent value is an empty block list, never a load failure.
+    renderBlockedPrefixes(
+        Array.isArray(window.config?.blocked_prefixes) ? window.config.blocked_prefixes : [],
+    );
+
+    const input = document.getElementById(BLOCKED_INPUT_ID);
+    document.getElementById('addBlockedPrefix').addEventListener('click', () => {
+        const result = addBlockedPrefix(blockedPrefixEntries(), input.value);
+        if (!result.added) {
+            if (result.duplicate) {
+                alert(t("config.iprange.blocked.validation.duplicate"));
+            } else {
+                alert(t("config.iprange.blocked.validation.empty"));
+            }
+            return;
+        }
+        renderBlockedPrefixes(result.entries);
+        input.value = '';
+    });
+    document.getElementById('removeBlockedPrefix').addEventListener('click', () => {
+        renderBlockedPrefixes(
+            removeBlockedPrefixes(blockedPrefixEntries(), selectedBlockedPrefixes()),
+        );
+    });
+}
+
 function updateConfig() {
-    // Update only the ip_ranges section
+    // Update only the sections this page owns. `blocked_prefixes` is written
+    // even when empty: an empty list must CLEAR the block table, and the field is
+    // skipped on serialize only once it is empty.
+    window.config.blocked_prefixes = blockedPrefixEntries();
     window.config.ip_ranges = {
         ignore_subnets: getSubnetsFromList('ignoredSubnets'),
         allow_subnets: getSubnetsFromList('allowedSubnets'),
@@ -105,6 +158,7 @@ function updateConfig() {
 renderConfigMenu('iprange');
 
 loadConfig(() => {
+    wireBlockedPrefixes();
     // window.config now contains the configuration.
     // Populate form fields with config values
     if (window.config && window.config.ip_ranges) {

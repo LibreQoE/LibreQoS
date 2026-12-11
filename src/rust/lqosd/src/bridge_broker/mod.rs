@@ -179,8 +179,17 @@ struct BrokerState {
     /// `HELD_RETRY_MAX` so a genuinely-unappliable op is not re-emitted forever).
     held_retries: u32,
     /// `lqos-74t.54`: the last structural-remove capture — the FULL removed set,
-    /// the bridge dense-table size, the suffix verdict, and the held non-suffix
-    /// remainder. Surfaced by the ALWAYS-ON capture and persisted in SEAM_STATE.
+    /// the bridge dense-table size, the tail-contiguity verdict, and the
+    /// non-suffix remainder (diagnostic since 2026-12-10: it is emitted, not
+    /// held). Surfaced by the ALWAYS-ON capture and persisted in SEAM_STATE.
+    ///
+    /// LIFECYCLE (review REV-D4): written by the tick that diffs a NON-EMPTY
+    /// removed set, whatever its shape — the capture is published every tick,
+    /// not only when it is logged. It therefore SURVIVES the convergence of the
+    /// emit (its ack, the post-rebuild report, an empty later diff still holding
+    /// the same applied world) and is cleared only by a tick whose diff carries
+    /// NO removals. It stores no timestamp: "when" is not part of the capture,
+    /// and the tick's log-once gate compares the capture by value, nothing else.
     last_removal: Option<RemovalCapture>,
     /// §`lqos-74t.12` (DRIVER wave-1): NEW sites DEFERRED because no circuit
     /// rides them (a pure-site create has zero dataplane effect). The value is
@@ -250,6 +259,10 @@ struct BrokerState {
     /// `lqos-8h8`: the currently-HELD pause-class publish (the pending surface +
     /// the force clock). `None` = nothing held (window open / pause-free).
     deferred_maintenance: Option<maintenance::DeferredMaintenance>,
+    /// Earliest hold timestamp preserved across failed forced/`apply_now` emits
+    /// so a rejected forced attempt neither resets `force_apply_hours` nor
+    /// re-suppresses `PLACEMENT_STALE`. Cleared on convergence/open/pause-free.
+    maintenance_force_origin_unix: Option<u64>,
     /// `lqos-8h8` (c): a one-shot operator APPLY-NOW (bypasses the window once
     /// for the currently-held change).
     apply_now: bool,
@@ -259,6 +272,36 @@ struct BrokerState {
     /// written by the WS handler — the broker owns a single-threaded state, so
     /// the file is the seam, like the artifact).
     maintenance_control_path: Option<std::path::PathBuf>,
+    /// Issue #339 U1: the operator's validated block list, in operator order.
+    /// Every emitted transaction re-sends it in full; the diff reads it from
+    /// here so it never touches the process-global config (review REV-C4).
+    ///
+    /// Issue #339 U3 (A2): this is a RESOLVED CACHE, refreshed from
+    /// [`Self::block_list_source`] at the top of every step — the list is read
+    /// at the EMIT boundary, not captured when the broker thread starts, so an
+    /// operator edit reaches the bridge without an lqosd restart.
+    blocked_prefixes: Vec<lqos_config::BlockedPrefix>,
+    /// Issue #339 U3 (A2): where `blocked_prefixes` is read from — the live
+    /// process config in production, a fixed list in tests (hermetic).
+    block_list_source: BlockListSource,
+    /// Issue #339 U3 (A2): a config LOAD failure was already reported (one
+    /// line, not one per 2 s step). Reset by the next successful read.
+    block_list_load_failed: bool,
+}
+
+/// Issue #339 U3 (A2): where the broker's DESIRED block list comes from.
+///
+/// The list is operator CONFIG, so it is read at the EMIT boundary. `lqosd`
+/// invalidates the process-global config cache on every config write, so the
+/// next step sees an edit; a transient load failure keeps the previous list
+/// (never publish an empty list by accident — that would CLEAR the operator's
+/// block table).
+pub(crate) enum BlockListSource {
+    /// Production: the live process config, re-read on every step.
+    Live,
+    /// Tests: a fixed list — no process-global config read.
+    #[cfg(test)]
+    Fixed(Vec<lqos_config::BlockedPrefix>),
 }
 
 impl BrokerState {
@@ -677,9 +720,20 @@ pub fn start_bridge_broker(config: &lqos_config::Config) {
     let maintenance_override_ops = std::env::var("LIBREQOS_DPDK_BULK_GENERATION_THRESHOLD")
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok());
+    // Issue #339 U3 (A2): the block list is NOT captured here. It is operator
+    // CONFIG read at the EMIT boundary (`refresh_block_list`), so a list-only
+    // edit reaches the bridge without restarting lqosd (the U1 start-capture
+    // was a testability trade, and it is retired).
     std::thread::Builder::new()
         .name("bridge-broker".into())
-        .spawn(move || actor(artifact_path, socket_path, maintenance, maintenance_override_ops))
+        .spawn(move || {
+            actor(
+                artifact_path,
+                socket_path,
+                maintenance,
+                maintenance_override_ops,
+            )
+        })
         .map(|_| ())
         .unwrap_or_else(|err| {
             // Review fix 4: a dead broker must not be one log line and
@@ -690,8 +744,8 @@ pub fn start_bridge_broker(config: &lqos_config::Config) {
                 UrgentSeverity::Error,
                 "BRIDGE_BROKER_NOT_SPAWNED".to_string(),
                 format!(
-                    "The bridge broker thread failed to spawn ({err:?}) — config \
-                     changes will NOT reach the bridge until lqosd restarts."
+                    "The shaping sync worker could not start ({err}). Configuration updates \
+                     will not be applied to the dataplane until lqosd is restarted."
                 ),
                 None,
                 Some("bridge-broker:spawn".to_string()),
@@ -746,13 +800,71 @@ pub struct RemovalCapture {
     /// authoritative only then; absent, the producer kept legacy emission).
     #[serde(default)]
     pub slot_order_available: bool,
-    /// True when `removed` is a contiguous suffix of the adopted slot order
-    /// (equivalently: nothing was held; vacuously true for an empty set).
+    /// Tail-contiguity verdict: `removed` is one contiguous run at the TAIL of
+    /// the adopted slot order (vacuously true for an empty set). It is NOT a
+    /// claim that the transaction applies incrementally — a multi-element run,
+    /// and any mixed add+remove delta, take the bridge's forced cold rebuild.
+    /// Diagnostic only since 2026-12-10 (#1189): the full set is emitted either
+    /// way (see `is_single_tail_remove_shape` for the one shape the tick names).
     #[serde(default)]
     pub suffix: bool,
-    /// The non-suffix remainder that was NOT emitted (held + fenced).
+    /// The `removed` members outside the tail-contiguous run, in name order.
+    /// Not incrementally appliable — the bridge takes the forced-R3 (cold
+    /// rebuild) route for them. They ARE emitted (2026-12-10, issue #1189:
+    /// holding them desynced the world permanently).
     #[serde(default)]
     pub non_suffix: Vec<String>,
+}
+
+/// The ONE removal shape the tick's log decision names: a KNOWN slot order, a
+/// tail-contiguous captured set, and exactly ONE removal. It describes the
+/// capture — it does NOT promise that the delta applies in place (the engine's
+/// own gates and a mixed add+remove delta still route to the forced rebuild).
+fn is_single_tail_remove_shape(capture: &RemovalCapture) -> bool {
+    capture.slot_order_available && capture.suffix && capture.removed.len() == 1
+}
+
+/// What the tick logs for one structural-remove capture (issue #1189, REV-T1).
+///
+/// This is the whole log DECISION, split out of the tick so it is testable
+/// without a broker: the tick still publishes the capture on every tick, and
+/// stores it regardless of the verdict here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemovalLogDecision {
+    /// Log nothing: an empty capture, or the SAME capture as the previous tick
+    /// (the emitted remove is still in flight, or the rebuild is converging —
+    /// a routine transient must not log every tick).
+    NoLog,
+    /// `info!`: one removal, tail-contiguous in a KNOWN slot order — the one
+    /// shape the tick names.
+    SingleTailRemove,
+    /// `warn!`: any other shape with a KNOWN slot order — an interior member,
+    /// two or more removals (even a clean tail run), a mixed delta. The bridge
+    /// converges it through its forced cold rebuild (R3).
+    RebuildShaped,
+    /// `warn!`: no slot table was available, so tail-ness is UNKNOWN and no
+    /// convergence route may be claimed for this capture.
+    UnknownWithoutSlotTable,
+}
+
+/// The tick's structural-remove log decision. PURE: it reads the capture and
+/// the previous tick's capture, and nothing else. Slot-table availability is
+/// the capture's own `slot_order_available` (the producer fills it), so it is
+/// not a separate argument.
+fn removal_log_decision(
+    capture: &RemovalCapture,
+    previous: Option<&RemovalCapture>,
+) -> RemovalLogDecision {
+    if capture.removed.is_empty() || previous == Some(capture) {
+        return RemovalLogDecision::NoLog;
+    }
+    if is_single_tail_remove_shape(capture) {
+        RemovalLogDecision::SingleTailRemove
+    } else if capture.slot_order_available {
+        RemovalLogDecision::RebuildShaped
+    } else {
+        RemovalLogDecision::UnknownWithoutSlotTable
+    }
 }
 
 impl Default for RemovalCapture {
@@ -830,9 +942,15 @@ pub struct BridgeConvergenceSnapshot {
     #[serde(default)]
     pub last_reject: Option<String>,
     /// `lqos-74t.54`: the last structural-remove capture — the FULL removed set,
-    /// the bridge dense-table size, the suffix verdict, and the held non-suffix
-    /// remainder. Additive (`serde(default)`); answers suffix-ness at the next
+    /// the bridge dense-table size, the tail-contiguity verdict, and the
+    /// non-suffix remainder (diagnostic since 2026-12-10: it is emitted, not
+    /// held). Additive (`serde(default)`); answers suffix-ness at the next
     /// occurrence without re-instrumenting.
+    ///
+    /// It is a COPY of `BrokerState::last_removal` taken when the snapshot is
+    /// written — the same lifecycle (set on a non-empty capture, survives the
+    /// emit's convergence, cleared by the next removal-free diff) and, like it,
+    /// no timestamp.
     #[serde(default)]
     pub last_removal: Option<RemovalCapture>,
     /// W3: placement convergence age (ms) and episode count — the operator
@@ -1298,17 +1416,35 @@ fn cpu_workers_slot() -> &'static Mutex<Option<serde_json::Value>> {
 }
 
 /// `lqos-74t.191` P0.1: the APPLIED owner vector indexed by the bridge's
-/// numeric SLOT (`CircuitLiveRow.bridge_circuit_id`). This is a read-only
+/// slot-table index (`CircuitLiveRow.bridge_circuit_id`). This is a read-only
 /// projection of the adopted report's parallel `slot_order`/`owners` table —
 /// the detector's only identity input. Empty until a consistent adoption.
 static APPLIED_SLOT_OWNERS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+
+/// `lqos-74t.219`: the APPLIED circuit-name table indexed by the bridge's
+/// slot-table index (`HostId.circuit_id` on the analytics wire). Sibling of
+/// [`APPLIED_SLOT_OWNERS`], from the SAME consistency-gated report. This is
+/// the analytics join's fallback for tunnel-only circuits (no IPv4/IPv6 in the
+/// shaped-devices catalog). Empty until a consistent adoption; readers must
+/// then fail closed (drop the row) rather than guess by numeric/dense position.
+///
+/// Adoption skew: between the bridge publishing a slot reuse and this broker
+/// adopting that report, a row on the reused slot can carry the PREVIOUS
+/// occupant's name for one poll. It is bounded and self-correcting (the next
+/// adoption replaces the table); it is not a permanent identity. Closing it
+/// fully would require a wire slot+incarnation, deliberately out of scope.
+static APPLIED_SLOT_CIRCUITS: OnceLock<Mutex<Vec<Option<String>>>> = OnceLock::new();
 
 fn applied_slot_owners_slot() -> &'static Mutex<Vec<u16>> {
     APPLIED_SLOT_OWNERS.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// `lqos-74t.191` P0.1: one circuit's applied placement worker by NUMERIC
-/// SLOT (`bridge_circuit_id`). `None` when the broker has no consistent
+fn applied_slot_circuits_slot() -> &'static Mutex<Vec<Option<String>>> {
+    APPLIED_SLOT_CIRCUITS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// `lqos-74t.191` P0.1: one circuit's applied placement worker by slot-table
+/// index (`bridge_circuit_id`). `None` when the broker has no consistent
 /// owner table yet, when the slot is the reserved best-effort slot 0, or
 /// when the slot is outside the reported domain. A service id is NEVER
 /// accepted here (the v2 attempt's bug).
@@ -1322,6 +1458,16 @@ pub fn applied_owner_of_slot(slot: u64) -> Option<u16> {
         .ok()
         .and_then(|guard| guard.get(idx).copied())
         .filter(|owner| *owner < u16::MAX)
+}
+
+/// `lqos-74t.219`: ONE snapshot of the slot->circuit table for a whole
+/// analytics poll (O(circuits)), so the per-host-row join never takes the
+/// broker lock per row. Empty when no consistent report is held.
+pub(crate) fn applied_slot_circuits_snapshot() -> Vec<Option<String>> {
+    applied_slot_circuits_slot()
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default()
 }
 
 /// Replace the stored worker/ownership/moves snapshot after an adoption. The
@@ -1343,6 +1489,9 @@ fn publish_cpu_workers_snapshot(
     if let Ok(mut owners) = applied_slot_owners_slot().lock() {
         *owners = applied.slot_owners().to_vec();
     }
+    if let Ok(mut circuits) = applied_slot_circuits_slot().lock() {
+        *circuits = applied.slot_circuits().to_vec();
+    }
 }
 
 /// Clear the stored snapshot on a re-attach/boot reset; the next adoption
@@ -1353,6 +1502,9 @@ fn clear_cpu_workers_snapshot() {
     }
     if let Ok(mut owners) = applied_slot_owners_slot().lock() {
         owners.clear();
+    }
+    if let Ok(mut circuits) = applied_slot_circuits_slot().lock() {
+        circuits.clear();
     }
 }
 
@@ -1392,13 +1544,21 @@ fn maintenance_should_hold(
         world,
         state.maintenance_override_ops,
         state.applied.owners(),
+        state.applied.provenance() == Some(applied::BaseProvenance::Report),
+        state.applied.block_list().unwrap_or(&[]),
     );
     let Some(class) = class else {
         // PAUSE-FREE: never held.
         state.deferred_maintenance = None;
+        state.maintenance_force_origin_unix = None;
         return false;
     };
     let now = now_unix();
+    let force_origin = state
+        .deferred_maintenance
+        .as_ref()
+        .map(|held| held.first_deferred_unix)
+        .or(state.maintenance_force_origin_unix);
     // Operator OVERRIDES of the gate only (Q9/Q11): a time-boxed GLOBAL
     // break-glass (while it holds) OR a per-change apply-now keyed on the held
     // content key. Both just bypass the window ONCE — the engine's classify
@@ -1414,6 +1574,7 @@ fn maintenance_should_hold(
             "operator apply-now — emitting the held pause-class publish immediately (lqos-8h8)"
         );
         state.apply_now = false;
+        state.maintenance_force_origin_unix = Some(force_origin.unwrap_or(now));
     }
     if break_glass || apply_now {
         state.deferred_maintenance = None;
@@ -1429,17 +1590,18 @@ fn maintenance_should_hold(
         && predicted <= state.maintenance.max_pause_ms
     {
         state.deferred_maintenance = None;
+        state.maintenance_force_origin_unix = None;
         return false;
     }
-    let force_due = state.deferred_maintenance.as_ref().is_some_and(|held| {
-        now.saturating_sub(held.first_deferred_unix)
-            >= state.maintenance.force_apply_hours.saturating_mul(3600)
+    let force_due = force_origin.is_some_and(|first| {
+        now.saturating_sub(first) >= state.maintenance.force_apply_hours.saturating_mul(3600)
     });
     if state
         .maintenance
         .is_open_at(maintenance::now_local_minutes(state.maintenance_tz))
     {
         state.deferred_maintenance = None;
+        state.maintenance_force_origin_unix = None;
         return false;
     }
     if force_due {
@@ -1448,21 +1610,19 @@ fn maintenance_should_hold(
             class = class.label(),
             "force-applying a held pause-class publish past force_apply_hours (lqos-8h8)"
         );
+        state.maintenance_force_origin_unix = force_origin;
         state.deferred_maintenance = None;
         return false;
     }
-    let first = state
-        .deferred_maintenance
-        .as_ref()
-        .map(|held| held.first_deferred_unix)
-        .unwrap_or(now);
+    let first = force_origin.unwrap_or(now);
+    let forced = state.maintenance_force_origin_unix.is_some();
     let held_ops = delta.inner_ops.len() + delta.leaf_ops.len() + delta.mapping_ops.len();
     let was_new = state.deferred_maintenance.is_none();
     state.deferred_maintenance = Some(maintenance::DeferredMaintenance {
         class,
         first_deferred_unix: first,
         held_ops,
-        forced: false,
+        forced,
     });
     if was_new {
         warn!(
@@ -1598,10 +1758,10 @@ fn publish_convergence_snapshot(state: &BrokerState) {
             UrgentSeverity::Warning,
             "DEFERRED_SITE_CREATE_AGED".to_string(),
             format!(
-                "A new site has been deferred for {}s because no circuit rides it yet ({}). \
-                 The site is inert until its first circuit arrives; use the M-A route to \
-                 apply the shell now.",
-                oldest.age_seconds, oldest.site_id
+                "New site \"{}\" has been waiting {}s to be created in the shaper because no \
+                 subscribers are assigned to it yet. It will be created automatically as soon \
+                 as its first subscriber circuit is added.",
+                oldest.site_id, oldest.age_seconds
             ),
             None,
             Some("bridge-broker:deferred-site-aged".to_string()),
@@ -1625,10 +1785,10 @@ fn publish_convergence_snapshot(state: &BrokerState) {
             UrgentSeverity::Warning,
             "DEFERRED_SITE_RETIRE_AGED".to_string(),
             format!(
-                "A retired site has been deferred for {}s because its applied subtree still \
-                 bears circuits ({}). It retires one generation after the circuits drain and \
-                 ack.",
-                oldest.age_seconds, oldest.site_id
+                "Removed site \"{}\" has been waiting {}s to finish retiring because active \
+                 subscriber circuits are still attached to it. It will be removed automatically \
+                 once those circuits move or disconnect.",
+                oldest.site_id, oldest.age_seconds
             ),
             None,
             Some("bridge-broker:deferred-retire-aged".to_string()),
@@ -1721,18 +1881,6 @@ fn actor(
             None
         }
     };
-    // Q9/Q10 gap (review pin): apply-now + break-glass are ABSENT
-    // (no WS/bus). Surface it LOUD and pin a DATED GATE — the gate holds +
-    // force_applies only until these land.
-    if maintenance.enabled {
-        // INFO (not WARN): this fires on EVERY default-enabled start, so a WARN
-        // would be per-boot noise (review note). The dated removal gate stays.
-        info!(
-            event = "MAINTENANCE_WINDOW_OVERRIDES_UNAVAILABLE",
-            "maintenance-window APPLY-NOW + BREAK-GLASS are NOT yet wired (no WS/bus) — the \
-             gate holds + force_applies only; REMOVAL GATE: wire before 2026-12-01 / GA (lqos-8h8)"
-        );
-    }
     info!(
         event = "MAINTENANCE_WINDOW_RESOLVED",
         enabled = maintenance.enabled,
@@ -1777,11 +1925,15 @@ fn actor(
         maintenance_tz,
         maintenance_override_ops,
         deferred_maintenance: None,
+        maintenance_force_origin_unix: None,
         apply_now: false,
         break_glass_until_unix: None,
         maintenance_control_path: artifact
             .parent()
             .map(|dir| dir.join("maintenance_control.json")),
+        blocked_prefixes: Vec::new(),
+        block_list_source: BlockListSource::Live,
+        block_list_load_failed: false,
     };
     loop {
         step(&artifact, &mut state);
@@ -1808,7 +1960,7 @@ enum AdoptedBaseline {
         /// `slot_order`). `None` = a pre-owner bridge (the reparent twin is
         /// inert).
         owners: Option<Vec<u16>>,
-        /// `lqos-74t.191` MUST 2 (v4 review): the ACTUAL numeric slot of each
+        /// `lqos-74t.191` MUST 2 (v4 review): the ACTUAL slot-table index of each
         /// `slot_order` entry (`Vec<u64>`, parallel). `None` = a pre-MUST-2
         /// bridge; the owner table is then rejected whole.
         slot_numbers: Option<Vec<u64>>,
@@ -1847,7 +1999,7 @@ fn adopt_bridge_baseline(socket: &std::path::Path) -> AdoptedBaseline {
             } else {
                 ciborium::from_reader::<Vec<u16>, _>(&report.owners[..]).ok()
             };
-            // MUST 2 (v4 review): the actual numeric slot per name. A
+            // MUST 2 (v4 review): the actual slot-table index per name. A
             // pre-MUST-2 bridge leaves this empty; the broker then rejects
             // the owner table whole (no dense-position guess).
             let slot_numbers: Option<Vec<u64>> = if report.slot_numbers.is_empty() {
@@ -2009,10 +2161,9 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
                         UrgentSeverity::Warning,
                         "BRIDGE_STATE_REPORT_UNAVAILABLE".to_string(),
                         format!(
-                            "The bridge's applied-state report was unavailable ({reason}); the \
-                             broker is HOLDING and re-asking (no full-world fabrication). The \
-                             bridge keeps its own world; config changes apply automatically once \
-                             the report returns."
+                            "Could not read the current shaper state from the dataplane ({reason}). \
+                             Traffic shaping continues with the existing configuration, and updates \
+                             will resume automatically once the dataplane responds."
                         ),
                         None,
                         Some("bridge-broker:state-report-unavailable".to_string()),
@@ -2030,9 +2181,11 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
                 UrgentSeverity::Warning,
                 "BRIDGE_SLOT_ORDER_STRAY".to_string(),
                 format!(
-                    "The bridge's slot table names circuits this broker never saw \
-                     ({strays:?}) — the drain view cannot draw that world. Removals are \
-                     RESTART-CLASS this generation; a bridge reload re-seeds the world."
+                    "The dataplane reported {} unexpected circuit(s) not present in the current \
+                     topology ({}). Traffic continues with the existing shaper state, but circuit \
+                     removals require a dataplane reload to resynchronize.",
+                    strays.len(),
+                    strays.join(", ")
                 ),
                 None,
                 Some("bridge-broker:slot-stray".to_string()),
@@ -2046,9 +2199,9 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
                     UrgentSource::System,
                     UrgentSeverity::Warning,
                     "BRIDGE_SLOT_ORDER_PARADOX".to_string(),
-                    "The bridge's slot order diverges from the applied fold (the L1 belief \
-                     breaker, now instrumented). Proceeding on the bridge's slot order for \
-                     drains and views."
+                    "The dataplane's active circuit order differs slightly from the control \
+                     plane's expected order. Continuing using the dataplane's live circuit order; \
+                     no action is required unless this repeats."
                         .to_string(),
                     None,
                     Some("bridge-broker:slot-paradox".to_string()),
@@ -2184,9 +2337,9 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
             UrgentSource::System,
             UrgentSeverity::Warning,
             "BRIDGE_APPLIED_DIVERGENCE".to_string(),
-            "The bridge's applied-state report DISAGREED with the broker's interim \
-             ack-fold; the report is authoritative and has been adopted (the belief \
-             re-syncs on the next diff). Repeats mean the ack-fold is drifting."
+            "The dataplane's reported shaping state differed from what the control plane expected. \
+             The control plane has resynchronized to the dataplane's live state and will re-apply \
+             any remaining changes on the next check."
                 .to_string(),
             None,
             Some("bridge-broker:applied-divergence".to_string()),
@@ -2236,8 +2389,8 @@ fn maybe_reread_report(state: &mut BrokerState) {
         return;
     }
     state.report_reread_due = false;
-    state.report_reread_at = Some(now + next_report_reread_delay(state));
     reconcile_from_report(state, true);
+    state.report_reread_at = Some(Instant::now() + next_report_reread_delay(state));
 }
 
 /// The next re-read delay. The long drift-reconcile period applies only to a
@@ -2266,47 +2419,46 @@ fn placement_unconverged_reason(
     desired: Option<&DataplaneTransaction>,
 ) -> String {
     if desired_key.is_none() {
-        return "no desired world key".to_string();
+        return "no target shaping configuration is loaded yet".to_string();
     }
     if applied_key != desired_key {
-        return "applied key differs from desired".to_string();
+        return "the dataplane is still running an older shaping configuration than requested"
+            .to_string();
     }
     match state.applied.provenance() {
         Some(applied::BaseProvenance::Report) => {}
-        other => {
-            return format!(
-                "applied report pending (base provenance {})",
-                other.map_or("none", |p| p.as_str())
-            )
+        _ => {
+            return "waiting for the dataplane to confirm the latest update".to_string();
         }
     }
     if !state.applied.owners_reported() {
-        return "owners not reported".to_string();
+        return "the dataplane has not reported worker assignments yet".to_string();
     }
     match desired.map(|desired| placement_identity_check(&state.applied, desired)) {
         Some(Err(mismatch)) => mismatch.to_string(),
-        Some(Ok(())) => "identity matches now (transient; clears on the next tick)".to_string(),
-        None => "slot-map identity mismatch (no desired world to compare)".to_string(),
+        Some(Ok(())) => "configuration now matches and will clear on the next check".to_string(),
+        None => "the target shaping configuration is temporarily unavailable".to_string(),
     }
 }
 
 /// W3: the placement identity the broker can prove from the applied report:
 /// the desired world's live leaf names == the report's `slot_order` names, the
-/// ordered numeric slots are parallel to the owners, every live owner is a real
-/// worker (holes are allowed only in the numeric-indexed table), and a
-/// non-empty world carries the owner table. The incarnations remain the
-/// bridge-side S2b backstop.
+/// report's folded leaf multiset == the desired world's, the ordered slot-table
+/// indices are parallel to the owners, every live owner is a real worker (holes
+/// are allowed only in the slot-indexed table), and a non-empty world carries
+/// the owner table. The incarnations remain the bridge-side S2b backstop.
 fn placement_identity_matches(state: &BrokerState, desired: &DataplaneTransaction) -> bool {
     placement_identity_check(&state.applied, desired).is_ok()
 }
 
-/// How many example names a [`IdentityMismatch::NameSet`] carries.
+/// How many example names a name-count [`IdentityMismatch`] term carries.
 const IDENTITY_EXAMPLE_NAMES: usize = 3;
 
 /// Which placement-identity term failed, with the counts that localize it.
-/// Diagnostic only: [`placement_identity_check`] fails exactly when the old
-/// boolean rule failed; this only names the term (the PLACEMENT_STALE text and
-/// `lqosd --print-applied-report`).
+/// Diagnostic only: it names the failing term for the PLACEMENT_STALE text and
+/// `lqosd --print-applied-report`. The terms keep their original order, but the
+/// old name-SET projection gained a counted leaf-multiset term, so the rule is
+/// intentionally stricter than the pre-instrument boolean (LibreQoS#1189).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum IdentityMismatch {
     /// The base is not report-proven.
@@ -2322,21 +2474,42 @@ enum IdentityMismatch {
         desired_only_examples: Vec<String>,
         applied_only_examples: Vec<String>,
     },
+    /// The report's folded leaf `Upsert` MULTISET differs from the desired
+    /// world's (LibreQoS#1189): a leaf applied one extra time, a name applied
+    /// that the world does not carry, or a different multiplicity for the same
+    /// name. Counted, so equal totals with different names still fail.
+    LeafMultiset {
+        /// Counted desired leaf upserts (multiplicity, not unique names).
+        desired: usize,
+        /// Counted applied-report leaf upserts.
+        applied: usize,
+        /// Names the report applies fewer times than the desired world.
+        applied_fewer: usize,
+        /// Names the report applies more times than the desired world.
+        applied_more: usize,
+        /// `name (want xN)` examples, up to [`IDENTITY_EXAMPLE_NAMES`]: `N` is
+        /// the desired multiplicity the report applies fewer times.
+        applied_fewer_examples: Vec<String>,
+        /// `name (got xN)` examples, up to [`IDENTITY_EXAMPLE_NAMES`]: `N` is
+        /// the report's applied multiplicity for that name (not the excess over
+        /// desired).
+        applied_more_examples: Vec<String>,
+    },
     /// `slot_order` / `slot_numbers` / owner map are not the same length.
     ParallelLengths {
         slot_order: usize,
         slot_numbers: usize,
         owners: usize,
     },
-    /// A non-empty world but the numeric owner table was rejected/empty.
+    /// A non-empty world but the slot-table owner map was rejected/empty.
     OwnerTableEmpty {
         desired: usize,
         slot_order: usize,
         slot_numbers: usize,
     },
-    /// The numeric table is not sized to the highest live slot.
+    /// The slot table is not sized to the highest live slot.
     TableSize { table: usize, max_live: u64 },
-    /// Live numeric slots with no owner, and/or owned rows at non-live slots.
+    /// Live slot-table rows with no owner, and/or owned rows at non-live slots.
     TableRows {
         live_holes: usize,
         stale_rows: usize,
@@ -2351,8 +2524,12 @@ enum IdentityMismatch {
 impl std::fmt::Display for IdentityMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::NotReportProvenance => write!(f, "applied base is not report-proven"),
-            Self::OwnersNotReported => write!(f, "owners not reported"),
+            Self::NotReportProvenance => {
+                write!(f, "waiting for the dataplane to confirm the latest update")
+            }
+            Self::OwnersNotReported => {
+                write!(f, "the dataplane has not reported worker assignments yet")
+            }
             Self::NameSet {
                 desired,
                 applied,
@@ -2360,20 +2537,56 @@ impl std::fmt::Display for IdentityMismatch {
                 applied_only,
                 desired_only_examples,
                 applied_only_examples,
-            } => write!(
-                f,
-                "slot-map names differ: desired {desired} vs applied {applied}; \
-                 {desired_only} desired-only {desired_only_examples:?}, \
-                 {applied_only} applied-only {applied_only_examples:?}"
-            ),
+            } => {
+                let missing = if desired_only_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", desired_only_examples.join(", "))
+                };
+                let extra = if applied_only_examples.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", applied_only_examples.join(", "))
+                };
+                write!(
+                    f,
+                    "active circuits differ (expected {desired}, active {applied}; \
+                     {desired_only} missing from dataplane{missing}, \
+                     {applied_only} extra on dataplane{extra})"
+                )
+            }
+            Self::LeafMultiset {
+                desired,
+                applied,
+                applied_fewer,
+                applied_more,
+                applied_fewer_examples,
+                applied_more_examples,
+            } => {
+                let examples = |names: &[String]| {
+                    if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", names.join(", "))
+                    }
+                };
+                write!(
+                    f,
+                    "applied leaf multiset differs (expected {desired} leaf upsert(s), applied \
+                     {applied} leaf upsert(s); {applied_fewer} name(s) applied fewer times{}, \
+                     {applied_more} name(s) applied more times{})",
+                    examples(applied_fewer_examples),
+                    examples(applied_more_examples)
+                )
+            }
             Self::ParallelLengths {
                 slot_order,
                 slot_numbers,
                 owners,
             } => write!(
                 f,
-                "slot-map lists not parallel: slot_order {slot_order}, slot_numbers \
-                 {slot_numbers}, owners {owners}"
+                "dataplane circuit assignment list is inconsistent (circuits {slot_order}, \
+                 slots {slot_numbers}, workers {owners})"
             ),
             Self::OwnerTableEmpty {
                 desired,
@@ -2381,12 +2594,13 @@ impl std::fmt::Display for IdentityMismatch {
                 slot_numbers,
             } => write!(
                 f,
-                "owner table rejected or empty for {desired} desired circuits \
-                 (slot_order {slot_order}, slot_numbers {slot_numbers})"
+                "dataplane reported no worker assignments for {desired} expected circuit(s) \
+                 (circuits {slot_order}, slots {slot_numbers})"
             ),
             Self::TableSize { table, max_live } => write!(
                 f,
-                "owner table size {table} != highest live slot {max_live} + 1"
+                "dataplane circuit table size ({table}) does not match the highest active \
+                 circuit slot ({max_live})"
             ),
             Self::TableRows {
                 live_holes,
@@ -2394,24 +2608,27 @@ impl std::fmt::Display for IdentityMismatch {
                 first_slot,
             } => write!(
                 f,
-                "owner table rows: {live_holes} live slot(s) without an owner, \
-                 {stale_rows} owned row(s) at non-live slots (first at slot {first_slot})"
+                "dataplane circuit assignment table has {live_holes} unassigned active \
+                 circuit(s) and {stale_rows} stale entry(ies) (first at slot {first_slot})"
             ),
             Self::LiveCount { table_live, live } => write!(
                 f,
-                "owner table live rows {table_live} != live slots {live}"
+                "dataplane assigned worker count ({table_live}) does not match active \
+                 circuit count ({live})"
             ),
             Self::SlotMapDiverged => write!(
                 f,
-                "slot map changed under the same desired key and generation"
+                "dataplane circuit assignments changed unexpectedly while applying the \
+                 same configuration"
             ),
         }
     }
 }
 
-/// The W3 identity rule, naming the first failing term. `Ok` exactly when the
-/// pre-instrument boolean rule held (same terms, same order): the core terms of
-/// [`placement_identity_core`], then the same-generation divergence term.
+/// The W3 identity rule, naming the first failing term: the core terms of
+/// [`placement_identity_core`] in their original order, then the
+/// same-generation divergence term. Stricter than the pre-instrument boolean
+/// since LibreQoS#1189 added the counted leaf-multiset term.
 fn placement_identity_check(
     applied: &applied::AppliedState,
     desired: &DataplaneTransaction,
@@ -2425,10 +2642,25 @@ fn placement_identity_check(
     Ok(())
 }
 
+/// Counted leaf `Upsert` names (`name -> multiplicity`). [`upsert_names`] is the
+/// SET projection the report probe uses; the identity term below needs the
+/// multiplicity, because a set cannot see a duplicated applied leaf
+/// (LibreQoS#1189). Cold path: one `O(leaf_ops)` pass per identity evaluation.
+fn upsert_name_counts(tx: &DataplaneTransaction) -> BTreeMap<&str, usize> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for op in &tx.leaf_ops {
+        if let DataplaneLeafOp::Upsert { circuit_id, .. } = op {
+            *counts.entry(circuit_id.as_str()).or_insert(0) += 1;
+        }
+    }
+    counts
+}
+
 /// Every W3 identity term EXCEPT the same-generation divergence: provenance,
-/// owner table, name set, parallel lists and the numeric owner table. The
-/// adopt path also uses it to decide whether a report's map may become the
-/// converged snapshot (a report that fails it was never converged).
+/// owner table, name set, leaf multiset, parallel lists and the slot-indexed
+/// owner table. The adopt path also uses it to decide whether a report's map
+/// may become the converged snapshot (a report that fails it was never
+/// converged).
 fn placement_identity_core(
     applied: &applied::AppliedState,
     desired: &DataplaneTransaction,
@@ -2468,6 +2700,55 @@ fn placement_identity_core(
                 .collect(),
         });
     }
+    // The report's FOLDED leaf multiset must equal the desired world's leaf
+    // upsert multiset. The slot-row name SET above is the bridge's slot-table
+    // projection, so it cannot see an applied leaf with no row, or one name
+    // applied twice (LibreQoS#1189). A missing report transaction carries no
+    // applied leaf, which the same term reports.
+    let desired_counts = upsert_name_counts(desired);
+    // A `Report`-provenance state without a tx is unreachable through every
+    // writer (`install_report` / `fold_ack_with_desired` / `converge_to_desired`
+    // each store one before setting provenance), so the empty fallback is
+    // defensive only, not a modelled world.
+    let applied_counts = applied.tx().map(upsert_name_counts).unwrap_or_default();
+    if desired_counts != applied_counts {
+        // Count EVERY mismatched name; collect at most
+        // [`IDENTITY_EXAMPLE_NAMES`] examples per side.
+        let mut applied_fewer = 0usize;
+        let mut applied_more = 0usize;
+        let mut fewer: Vec<String> = Vec::new();
+        let mut more: Vec<String> = Vec::new();
+        for (name, &wanted) in &desired_counts {
+            let count = applied_counts.get(name).copied().unwrap_or(0);
+            if count < wanted {
+                applied_fewer += 1;
+                if fewer.len() < IDENTITY_EXAMPLE_NAMES {
+                    fewer.push(format!("{name} (want x{wanted})"));
+                }
+            } else if count > wanted {
+                applied_more += 1;
+                if more.len() < IDENTITY_EXAMPLE_NAMES {
+                    more.push(format!("{name} (got x{count})"));
+                }
+            }
+        }
+        for (name, &count) in &applied_counts {
+            if !desired_counts.contains_key(name) {
+                applied_more += 1;
+                if more.len() < IDENTITY_EXAMPLE_NAMES {
+                    more.push(format!("{name} (got x{count})"));
+                }
+            }
+        }
+        return Err(IdentityMismatch::LeafMultiset {
+            desired: desired_counts.values().sum(),
+            applied: applied_counts.values().sum(),
+            applied_fewer,
+            applied_more,
+            applied_fewer_examples: fewer,
+            applied_more_examples: more,
+        });
+    }
     if applied.slot_order().len() != applied.slot_numbers().len()
         || applied.slot_numbers().len() != applied.owners().len()
     {
@@ -2477,8 +2758,8 @@ fn placement_identity_core(
             owners: applied.owners().len(),
         });
     }
-    // The numeric-indexed table's holes are LEGAL (a removed circuit's row);
-    // a hole in a LIVE numeric slot, or a stale live row at a non-live numeric,
+    // The slot-indexed table's holes are LEGAL (a removed circuit's row);
+    // a hole in a LIVE slot, or a stale live row at a non-live slot,
     // is not. Index 0 is the reserved best-effort row.
     let numbers = applied.slot_numbers();
     let table = applied.slot_owners();
@@ -2563,6 +2844,28 @@ fn refresh_placement_stale(state: &mut BrokerState, desired_now: Option<&Datapla
         }
         return;
     }
+    // An intentional, non-forced `[maintenance_window]` hold is not a failed
+    // convergence: suppress/clear `PLACEMENT_STALE` while the hold is active,
+    // healthy (attached, has base, nothing in flight, not fenced), and still
+    // within `force_apply_hours`.
+    let maintenance_hold_active = state.deferred_maintenance.as_ref().is_some_and(|held| {
+        !held.forced
+            && now_unix().saturating_sub(held.first_deferred_unix)
+                < state.maintenance.force_apply_hours.saturating_mul(3600)
+    }) && state.pending.is_none()
+        && state.segment.is_some()
+        && state.applied.has_base()
+        && state.terminal_fence.is_none();
+    if maintenance_hold_active {
+        let was_stale = state.placement_stale_since.is_some() || state.placement_stale_reported;
+        state.placement_stale_since = None;
+        state.placement_stale_reported = false;
+        state.placement_stale_polls = 0;
+        if was_stale {
+            let _ = urgent::clear_by_identity("PLACEMENT_STALE", "bridge-broker:placement-stale");
+        }
+        return;
+    }
     let now = Instant::now();
     // The IDENTICAL-KEYS race (PLACEMENT_STALE_DIAGNOSIS.md): the keys match but
     // the base is still the interim ACK fold, so only the authoritative report
@@ -2590,12 +2893,9 @@ fn refresh_placement_stale(state: &mut BrokerState, desired_now: Option<&Datapla
             UrgentSeverity::Warning,
             "PLACEMENT_STALE".to_string(),
             format!(
-                "The broker has not converged to the desired placement for {}s \
-                 (applied desired key {:?}, current desired key {:?}; failing term: {}). \
-                 Re-reading the applied report and re-emitting; this is an alert, not a hold.",
+                "The dataplane has not finished applying the latest shaping configuration after \
+                 {}s ({}). Re-checking the dataplane state and retrying automatically.",
                 elapsed.as_secs(),
-                applied_key.as_deref(),
-                desired_key.as_deref(),
                 placement_unconverged_reason(
                     state,
                     applied_key.as_deref(),
@@ -2627,9 +2927,9 @@ fn maybe_report_seam_unrecovered(state: &mut BrokerState, now: Instant) {
         UrgentSeverity::Warning,
         "BRIDGE_SEAM_REPLACED".to_string(),
         format!(
-            "The bridge restarted {}s ago and has not come back: lqosd cannot reach its \
-             control seam, so configuration changes are not reaching the bridge. Check \
-             `systemctl status libreqos-bridge` and `journalctl -u libreqos-bridge`.",
+            "The dataplane bridge restarted {}s ago and has not reconnected yet, so configuration \
+             updates cannot be applied. Check `systemctl status libreqos-bridge` and \
+             `journalctl -u libreqos-bridge`.",
             waited.as_secs()
         ),
         None,
@@ -2651,7 +2951,66 @@ fn note_seam_reattached(state: &mut BrokerState) {
     }
 }
 
+/// Issue #339 U3 (A2): resolves the desired block list from its configured
+/// source. Called once per step, before any emit decision — the list is read at
+/// the emit boundary, never captured at broker start.
+///
+/// A config LOAD FAILURE keeps the previous list and reports once: publishing an
+/// EMPTY list would CLEAR the operator's block table, so a transient read error
+/// must never be mistaken for "the operator removed every rule".
+fn refresh_block_list(state: &mut BrokerState) {
+    match &state.block_list_source {
+        #[cfg(test)]
+        BlockListSource::Fixed(list) => {
+            let list = list.clone();
+            apply_block_list(state, Ok(list));
+        }
+        BlockListSource::Live => {
+            let loaded = lqos_config::load_config()
+                .map(|config| config.blocked_prefixes_parsed())
+                .map_err(|error| format!("{error:?}"));
+            apply_block_list(state, loaded);
+        }
+    }
+}
+
+/// The half of [`refresh_block_list`] that a test can drive: install a resolved
+/// list, or keep the previous one when the config could not be read.
+///
+/// Issue #339 U3 (review REV-T4): the source resolution (`load_config`) is the
+/// only part left untested — it needs the process-global config — while the
+/// state transition that matters (a load failure is NEVER an empty list, so it
+/// must never clear the operator's block table) is pinned here.
+///
+/// Side effects: writes `blocked_prefixes` and `block_list_load_failed`; on the
+/// FIRST failed load it emits one warn (not one per 2 s step).
+fn apply_block_list(
+    state: &mut BrokerState,
+    loaded: Result<Vec<lqos_config::BlockedPrefix>, String>,
+) {
+    match loaded {
+        Ok(list) => {
+            state.blocked_prefixes = list;
+            state.block_list_load_failed = false;
+        }
+        Err(error) => {
+            if !state.block_list_load_failed {
+                state.block_list_load_failed = true;
+                warn!(
+                    event = "BLOCK_LIST_CONFIG_UNREADABLE",
+                    "the block list could not be read from the config ({error}); keeping the \
+                     last known list — a load failure is never an empty list (issue #339 U3)"
+                );
+            }
+        }
+    }
+}
+
 fn step(artifact: &PathBuf, state: &mut BrokerState) {
+    // Issue #339 U3 (A2): resolve the DESIRED block list at the emit boundary —
+    // the list is operator config, so the read happens HERE (per step), not at
+    // broker start.
+    refresh_block_list(state);
     // `lqos-8h8` (c): consume any operator override (apply-now / break-glass).
     refresh_maintenance_control(state);
     // 1. Seam liveness/attach (10s cadence while absent).
@@ -2677,6 +3036,8 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                     );
                     state.pending = None;
                     state.terminal_fence = None;
+                    state.deferred_maintenance = None;
+                    state.maintenance_force_origin_unix = None;
                     // L2-5: a re-attach clears the held set (the bridge re-ran
                     // its site layer or restarted — retry everything).
                     state.held_ops.clear();
@@ -2718,12 +3079,10 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                             UrgentSeverity::Error,
                             "BRIDGE_PROTOCOL_MISMATCH".to_string(),
                             format!(
-                                "The running bridge speaks control protocol {bridge}, but this \
-                                 lqosd speaks {expected} — the control-plane and dataplane \
-                                 packages are at DIFFERENT versions. Config changes will NOT \
-                                 reach the bridge until the pair is upgraded TOGETHER (install \
-                                 libreqos and libreqos-dataplane in the same step). This is \
-                                 fail-closed: no silent misread, and no config change is applied."
+                                "Version mismatch between the dataplane bridge (protocol {bridge}) \
+                                 and lqosd (protocol {expected}). Configuration updates are paused \
+                                 until both the libreqos and libreqos-dataplane packages are \
+                                 upgraded to matching versions."
                             ),
                             None,
                             Some("bridge-broker:protocol-mismatch".to_string()),
@@ -2741,10 +3100,10 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                             UrgentSeverity::Warning,
                             "BRIDGE_SEAM_BAD_LAYOUT".to_string(),
                             format!(
-                                "The bridge control seam attached with an unexpected \
-                                 layout ({why}) — config changes are NOT reaching the \
-                                 bridge. Check bridge/lqosd version agreement; this \
-                                 warning will not repeat until a successful attach."
+                                "The dataplane control channel has an incompatible layout ({why}), \
+                                 so configuration updates cannot be applied. Verify that libreqos \
+                                 and libreqos-dataplane are running matching versions and restart \
+                                 both services."
                             ),
                             None,
                             Some("bridge-broker:bad-layout".to_string()),
@@ -2846,7 +3205,9 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                 UrgentSeverity::Warning,
                 "DUPLICATE_MAPPING_IDENTITY".to_string(),
                 format!(
-                    "{identity} is bound to {} circuits ({}); the LPM can route only one",
+                    "IP or address \"{identity}\" is assigned to {} circuits ({}). Traffic for \
+                     this address can only be shaped under one circuit; remove the duplicate \
+                     assignment in ShapedDevices.csv or your CRM integration.",
                     circuits.len(),
                     circuits.join(", ")
                 ),
@@ -2902,13 +3263,14 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
         // full-world. The A3 cadence (step 2b) re-reads the report so recovery is
         // automatic and the surface clears when a base returns.
         if !state.applied.has_base() {
+            state.deferred_maintenance = None;
             let _ = urgent::submit(
                 UrgentSource::System,
                 UrgentSeverity::Warning,
                 "BRIDGE_APPLIED_UNAVAILABLE".to_string(),
-                "The broker has NO bridge applied-state base (the report is unavailable) — it is \
-                 HOLDING and re-asking (no full-world fabrication). The bridge keeps its own \
-                 world; config changes apply automatically once the applied-state report returns."
+                "Could not read the active shaping state from the dataplane. Existing traffic \
+                 shaping continues normally, and configuration updates will resume automatically \
+                 once the dataplane responds."
                     .to_string(),
                 None,
                 Some("bridge-broker:applied-unavailable".to_string()),
@@ -2928,13 +3290,32 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
         let projected = translate::project_desired(desired, state.applied.tx(), &state.held_ops);
         let floored = translate::apply_suspend_floor(&projected);
         let desired_key = translate::content_key(&floored);
-        let already_applied = state.applied.key() == Some(desired_key.as_str());
+        // Issue #339 U3: the block list's convergence term, BESIDE the world
+        // key. The list is config that rides every emitted transaction in full,
+        // so it must be published when the bridge's applied list is UNKNOWN (a
+        // fresh broker, or a boot/attach reset — the A3 bridge-restart case)
+        // or when it differs from the configured list. `None` (unknown) counts
+        // as "needs publish" in both directions: never assume, always re-assert.
+        let desired_blocked = translate::blocked_prefixes_for_wire(&state.blocked_prefixes);
+        let block_list_needs_publish = state
+            .applied
+            .block_list()
+            .is_none_or(|applied| applied != desired_blocked.as_slice());
+        let already_applied = state.applied.key() == Some(desired_key.as_str())
+            && !block_list_needs_publish;
+        if already_applied {
+            state.deferred_maintenance = None;
+            state.maintenance_force_origin_unix = None;
+        }
         // WP2 (`docs/wp2_wp3_fence_convergence_and_adopt_card.md`): the TERMINAL
         // fence is keyed on the STRUCTURAL identity (never the shaping
         // generation, never the rate-inclusive content key). The M-A Baseline
         // fence-open hunk is DROPPED here — C-A deleted that arm.
         let failed_this_generation =
             terminal_fenced(state.terminal_fence.as_deref(), &desired_structural);
+        if failed_this_generation {
+            state.deferred_maintenance = None;
+        }
         // AVAIL 0(c) MINT seam: the identity is the artifact content key vs
         // the last-applied key; matching identities CONVERGE (reset).
         // L2: NO world-freeze — the projection is always attempted; a held op
@@ -2944,48 +3325,63 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                 &projected,
                 state.applied.tx(),
                 state.slot_order.as_deref(),
+                // Issue #339 U1 (#339 U3: the list itself is read at the emit
+                // boundary, never captured here): the operator's list, in
+                // operator order. The diff never reads the process-global
+                // config (review REV-C4).
+                &state.blocked_prefixes,
+                block_list_needs_publish,
             );
-            // lqos-74t.54: ALWAYS-ON structural-remove capture. The bridge's
-            // dense table is LIFO (a remove is acceptable only at the tail), so
-            // a non-suffix removed set is HELD + FENCED (never a doomed remove,
-            // never a spin); the full set + the dense-table size + the verdict
-            // are persisted in SEAM_STATE so the next occurrence answers
-            // suffix-ness without re-instrumenting.
+            // lqos-74t.54 (#1189): ALWAYS-ON structural-remove capture. The
+            // verdict describes TAIL-CONTIGUITY only; the full removed set is
+            // emitted either way, so this is diagnostic (rationale:
+            // `docs/lqos_74t_54c_removednottail_rebuild_card.md`).
             if outcome.removal_capture.removed.is_empty() {
                 state.last_removal = None;
             } else {
                 let capture = outcome.removal_capture.clone();
-                if capture.non_suffix.is_empty() {
-                    info!(
-                        event = "STRUCTURAL_REMOVE_CAPTURE",
-                        removed = ?capture.removed,
-                        slot_table_len = capture.slot_table_len,
-                        slot_order_available = capture.slot_order_available,
-                        suffix = capture.suffix,
-                        "structural remove set captured (lqos-74t.54)"
-                    );
-                } else {
-                    warn!(
-                        event = "NON_SUFFIX_STRUCTURAL_REMOVE",
-                        removed = ?capture.removed,
-                        slot_table_len = capture.slot_table_len,
-                        suffix = capture.suffix,
-                        held = ?capture.non_suffix,
-                        "structural remove set is not a contiguous suffix of the bridge \
-                         slot table — emitted only the removable tail run and FENCED the \
-                         remainder (held, not spinning; clears on a structural change) \
-                         (lqos-74t.54)"
-                    );
-                    // FENCE: never re-emit a remove the engine rejects. Keyed on
-                    // the desired structural identity, so it clears when the
-                    // structure changes (or on re-attach / the cold rebuild).
-                    // NOTE: the shared `terminal_fence` FREEZES ALL work for this
-                    // structural identity (not only the held remove) until the
-                    // identity changes — a deliberate settled state, not a spin.
-                    // W3: diagnostics-only capture. W2 makes a middle remove
-                    // a row hole, so the normal semantic_diff carries it; the
-                    // convergence rule (applied==desired + PLACEMENT_STALE)
-                    // handles any lag. No gate, no fence, no remove-only R3.
+                // Log on a CHANGE only: the same capture repeats every tick
+                // while the emitted remove is in flight (the rebuild-latency
+                // window), and a routine transient must not log each time. The
+                // capture itself is still published on every tick.
+                match removal_log_decision(&capture, state.last_removal.as_ref()) {
+                    RemovalLogDecision::SingleTailRemove => {
+                        info!(
+                            event = "STRUCTURAL_REMOVE_CAPTURE",
+                            removed = ?capture.removed,
+                            slot_table_len = capture.slot_table_len,
+                            slot_order_available = capture.slot_order_available,
+                            suffix = capture.suffix,
+                            "single tail structural remove captured (lqos-74t.54)"
+                        );
+                    }
+                    RemovalLogDecision::RebuildShaped
+                    | RemovalLogDecision::UnknownWithoutSlotTable => {
+                        // Every other shape — an interior member, two or more
+                        // removals (even a clean tail run), or a mixed delta —
+                        // is converged by the bridge's rebuild, not in place.
+                        // WITHOUT a slot table that route is not KNOWN, and the
+                        // diagnostic must not assert it (review REV-C2).
+                        let route = if capture.slot_order_available {
+                            "the bridge converges it through its forced cold rebuild (R3); \
+                             no hold, no fence"
+                        } else {
+                            "with no slot table the route is UNKNOWN — it may apply in \
+                             place or take the forced rebuild; no hold, no fence"
+                        };
+                        warn!(
+                            event = "NON_SUFFIX_STRUCTURAL_REMOVE",
+                            removed = ?capture.removed,
+                            removed_count = capture.removed.len(),
+                            slot_table_len = capture.slot_table_len,
+                            slot_order_available = capture.slot_order_available,
+                            suffix = capture.suffix,
+                            not_incrementally_appliable = ?capture.non_suffix,
+                            "structural remove set is not a single tail remove — the FULL \
+                             set is emitted and {route} (lqos-74t.54, #1189)"
+                        );
+                    }
+                    RemovalLogDecision::NoLog => {}
                 }
                 state.last_removal = Some(capture);
             }
@@ -3032,17 +3428,17 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
             // longer drains a sequence; the bridge reconciles the change-set
             // against its own applied base.
             //
-            // `lqos-74t.102`: in the capture tick the normal delta is REPLACED
-            // by a remove-only R3 trigger. It carries the non-suffix circuits
-            // (which the engine refuses before mutating) and NO structural ADD,
-            // so the next ADD never reaches the partial slot table.
+            // `lqos-74t.102` / #1189: the normal delta IS the remove payload —
+            // the FULL removed set rides it. The bridge's detector runs before
+            // any mutation and routes it to the cold rebuild, whose
+            // `REBUILD_REQUIRED` ack the broker neither holds nor fences.
             let delta = outcome.delta;
             if let Some(delta) = delta {
                 let baseline = outcome.baseline.unwrap_or_else(|| {
-                    // A non-suffix-only capture may have no normal delta at all;
-                    // the trigger is still emitted. The fold baseline is unused
-                    // on a REBUILD_REQUIRED ack, but keep the old applied world
-                    // as the honest interim.
+                    // Defensive (the emit path always carries a baseline when a
+                    // delta exists): keep the applied world as the honest
+                    // interim. The fold baseline is unused on a
+                    // REBUILD_REQUIRED ack.
                     state
                         .applied
                         .tx()
@@ -3101,8 +3497,11 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                         // TERMINAL fence: keyed on the STRUCTURAL identity (WP2 /
                         // review) so a RATE-ONLY churn does NOT clear it.
                         state.terminal_fence = Some(desired_structural.clone());
+                        state.deferred_maintenance = None;
                     }
                 }
+            } else {
+                state.deferred_maintenance = None;
             }
         }
     }
@@ -3232,6 +3631,8 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
                 state.record_applied_reset();
                 outcomes::record_applied(&pending.generation);
                 state.report_reread_due = false;
+                state.deferred_maintenance = None;
+                state.maintenance_force_origin_unix = None;
                 return Resolve::Cleared;
             }
             // No matching late apply: stay fail-closed. Keep the attempt
@@ -3303,6 +3704,10 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
             state.applied.fold_ack_with_desired(
                 pending.applied_after_current.clone(),
                 pending.desired_key.clone(),
+                // Issue #339 U3: the block list this ACKed frame carried is now
+                // the bridge's applied list (the install seam adopts a broker
+                // frame's list verbatim, empty included).
+                pending.current_tx.blocked_prefixes.clone(),
             );
             // AUDIT GAP 3: the base SETTER marker — folded from an APPLIED ack.
             debug!(
@@ -3313,7 +3718,13 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
             );
             // F3-P: ONE coherent delta ⇒ the pending publish is COMPLETE on its
             // ack — there is no per-step sequence to drain. The final fold above
-            // is the projection.
+            // is the projection. Mark an authoritative report re-read due right
+            // away so step 2b upgrades provenance from `AckFold` to `Report` on
+            // the same tick (avoiding 2s `PLACEMENT_STALE` blips when the stale
+            // timer was already armed before the emit).
+            state.report_reread_due = true;
+            state.deferred_maintenance = None;
+            state.maintenance_force_origin_unix = None;
             outcomes::record_applied(&pending.generation);
             Resolve::Cleared
         }
@@ -3332,6 +3743,7 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
             if pending.attempt_retries >= ATTEMPT_EXHAUSTED_MAX_RETRIES {
                 outcomes::record_rejected(&pending.generation, AckOutcome::AttemptExhausted.wire_name());
                 state.terminal_fence = Some(pending.structural_key.clone());
+                state.deferred_maintenance = None;
                 state.record_reject();
                 // A3 cadence: a terminal reject marks a report re-read DUE.
                 state.report_reread_due = true;
@@ -3408,6 +3820,7 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
                 // version mismatch, envelope) is not projection-fixable —
                 // keep the generation fence.
                 state.terminal_fence = Some(pending.structural_key.clone());
+                state.deferred_maintenance = None;
             }
             state.record_reject();
             // A3 cadence: a terminal reject marks a report re-read DUE.
@@ -3550,6 +3963,7 @@ mod artifact_cache_tests {
             schema_version: Some(2),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -3764,9 +4178,13 @@ mod r3_tests {
             maintenance_tz: None,
             maintenance_override_ops: None,
             deferred_maintenance: None,
+            maintenance_force_origin_unix: None,
             apply_now: false,
             break_glass_until_unix: None,
             maintenance_control_path: None,
+            blocked_prefixes: Vec::new(),
+            block_list_source: BlockListSource::Fixed(Vec::new()),
+            block_list_load_failed: false,
         }
     }
 
@@ -3791,6 +4209,7 @@ mod r3_tests {
             schema_version: None,
             apply_mode: ApplyMode::Incremental,
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         };
         for i in 0..500 {
             delta.leaf_ops.push(DataplaneLeafOp::Upsert {
@@ -3854,7 +4273,7 @@ mod r3_tests {
         let mut interim = world.clone();
         interim.leaf_ops.truncate(1);
         interim.mapping_ops.truncate(1);
-        state.applied.fold_ack(interim);
+        state.applied.fold_ack_with_desired(interim, None, Vec::new());
         state.last_desired_generation = Some(world.generation.clone());
         state.last_desired_world_key = Some(key.clone());
 
@@ -4119,7 +4538,7 @@ mod r3_tests {
                 DataplaneMappingOp::Map { circuit_id, .. } => circuit_id != "c2",
                 _ => true,
             });
-        let outcome = translate::semantic_diff(&desired, Some(&adopted), None);
+        let outcome = translate::semantic_diff(&desired, Some(&adopted), None, &[], false);
         assert_eq!(outcome.deltas().len(), 1, "one drain tx");
         let has_remove = outcome.deltas()[0]
             .leaf_ops
@@ -4222,7 +4641,7 @@ mod r3_tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut state = bare_state(None);
         // The interim ack-fold claims the two-circuit world (c1, c2).
-        state.applied.fold_ack(base_tx());
+        state.applied.fold_ack_with_desired(base_tx(), None, Vec::new());
         // The report disagrees: a one-circuit world.
         let mut report_world = base_tx();
         report_world.leaf_ops.truncate(1);
@@ -4329,7 +4748,7 @@ mod r3_tests {
         // The pending captured B at encode; the ack path passes THAT key.
         state
             .applied
-            .fold_ack_with_desired(b.clone(), Some(b_key.clone()));
+            .fold_ack_with_desired(b.clone(), Some(b_key.clone()), Vec::new());
 
         assert_eq!(state.applied.desired_key(), Some(b_key.as_str()));
         assert_ne!(
@@ -4373,7 +4792,7 @@ mod r3c_matrix_tests {
             mapping_ops: vec![],
             schema_version: Some(2),
         
-            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, }
+            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, blocked_prefixes: Vec::new(), }
     }
 
     /// §2.4 matrix — pure reorder (same set): PROCEED with the paradox
@@ -4446,6 +4865,20 @@ mod ghost_segment_tests {
         std::env::temp_dir().join(format!("lqosd-ghost-absent-{}.json", std::process::id()))
     }
 
+    /// Issue #339 U3 (review REV-T6): the segment (`/dev/shm/SEGMENT_NAME`) and
+    /// the fence artifact are cleaned on EVERY exit, including a panicking
+    /// assertion — `ghost_lock` serializes the segment owners but cannot remove
+    /// what a panicking test leaves behind, and the next run would inherit a
+    /// live segment.
+    struct SegmentCleanup(PathBuf);
+
+    impl Drop for SegmentCleanup {
+        fn drop(&mut self) {
+            unlink_test_segment(SEGMENT_NAME);
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
     /// C3(b): consecutive terminal rejects arm a growing (capped) backoff; an
     /// APPLIED ack resets it.
     #[test]
@@ -4503,12 +4936,369 @@ mod ghost_segment_tests {
             lpm_delta: Vec::new(),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
     fn write_fence_artifact(path: &PathBuf, tx: &DataplaneTransaction) {
         std::fs::write(path, serde_json::to_string(tx).expect("serialize"))
             .expect("write fence artifact");
+    }
+
+    /// Issue #339 U1 + U3 (A2): the PRODUCER seam end-to-end — the broker's
+    /// resolved block list rides `step`'s real diff into the emitted
+    /// transaction, normalized and in operator order, and the list is resolved
+    /// at the EMIT boundary: changing the source between two steps changes what
+    /// the next step emits. Without this pin, a regression that re-captures the
+    /// list at start, empties the resolution, or drops the `step` argument
+    /// leaves every other suite green while the shipped list never reaches the
+    /// wire.
+    #[test]
+    fn step_emits_the_configured_block_list_normalized_and_in_order() {
+        let _guard = ghost_lock();
+        let path = std::env::temp_dir().join(format!(
+            "lqosd-block-list-{}.json",
+            std::process::id()
+        ));
+        create_test_segment(SEGMENT_NAME, [13u8; 16]);
+        let _cleanup = SegmentCleanup(path.clone());
+        let segment = SeamSegment::attach(SEGMENT_NAME).expect("attach");
+        let mut state = test_state(Some(segment));
+        // One IPv4 and one IPv6 prefix, in this order.
+        state.block_list_source = BlockListSource::Fixed(vec![
+            lqos_config::BlockedPrefix {
+                address: "203.0.113.0".parse().expect("v4 network address"),
+                prefix_len: 24,
+            },
+            lqos_config::BlockedPrefix {
+                address: "2001:db8::".parse().expect("v6 network address"),
+                prefix_len: 32,
+            },
+        ]);
+        let desired = fence_tx(&["c1", "c2"]);
+        write_fence_artifact(&path, &desired);
+        step(&path, &mut state);
+        let pending = state
+            .pending
+            .take()
+            .expect("the structured delta must emit");
+        assert_eq!(
+            pending.current_tx.blocked_prefixes,
+            vec![
+                (
+                    96 + 24,
+                    [
+                        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                        203, 0, 113, 0
+                    ]
+                ),
+                (
+                    32,
+                    [
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    ]
+                ),
+            ],
+            "the emitted transaction carries the captured list, normalized, in operator order"
+        );
+        // (`_cleanup` unlinks the segment and the artifact on every exit path.)
+    }
+
+    /// Issue #339 U3 (review REV-T4): the Config → `BrokerState` capture, driven
+    /// from a `Config` fixture through `blocked_prefixes_parsed()` rather than by
+    /// writing `state.blocked_prefixes` directly, plus the load-failure rule: a
+    /// config that cannot be read keeps the last known list — never an empty one
+    /// (an empty list would CLEAR the operator's block table).
+    ///
+    /// NOT pinned here: `lqos_config::load_config()` itself (process-global
+    /// config); its one-line use is the `Live` arm of `refresh_block_list`.
+    #[test]
+    fn the_configured_list_reaches_the_state_and_a_load_failure_keeps_the_last_one() {
+        let mut state = test_state(None);
+        let config = lqos_config::Config {
+            blocked_prefixes: vec![
+                "203.0.113.0/24".to_string(),
+                "2001:db8::/32".to_string(),
+            ],
+            ..Default::default()
+        };
+        let configured = config.blocked_prefixes_parsed();
+        assert_eq!(configured.len(), 2, "the fixture list parses");
+
+        apply_block_list(&mut state, Ok(configured.clone()));
+        assert_eq!(
+            state.blocked_prefixes, configured,
+            "the configured list reaches the state the diff reads"
+        );
+        assert!(!state.block_list_load_failed);
+
+        // A read failure keeps the list AND arms the once-only report.
+        apply_block_list(&mut state, Err("config unreadable".to_string()));
+        assert_eq!(
+            state.blocked_prefixes, configured,
+            "a load failure is never an empty list"
+        );
+        assert!(state.block_list_load_failed);
+
+        // A later success clears the report latch.
+        apply_block_list(&mut state, Ok(configured.clone()));
+        assert!(!state.block_list_load_failed);
+        assert_eq!(state.blocked_prefixes, configured);
+    }
+
+    /// Issue #339 repair 5 (review REV-T3): the PRODUCTION arm of the block-list
+    /// source — `BlockListSource::Live` → `lqos_config::load_config()` — driven
+    /// through ONE real `step`.
+    ///
+    /// Every other broker test resolves the list from `BlockListSource::Fixed`,
+    /// so hollowing the `Live` arm (the line that makes "apply without a
+    /// restart" true) left every suite green and shipped an EMPTY list. This
+    /// installs the shipped example config with two prefixes through the
+    /// process-global config (the same hermetic harness the U5 save round trip
+    /// uses: `runtime_config_test_lock` + `LQOS_CONFIG`), steps once, and reads
+    /// the EMITTED transaction.
+    #[test]
+    fn step_resolves_the_live_block_list_from_the_process_config() {
+        let _ghost = ghost_lock();
+        let _config_guard = crate::test_support::runtime_config_test_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Hermetic runtime dir + the shipped example config, with the operator
+        // list added at the top level (the same key `apply` writes).
+        let runtime_dir = std::env::temp_dir().join(format!(
+            "lqosd-block-list-live-src-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&runtime_dir);
+        std::fs::create_dir_all(runtime_dir.join("state")).expect("create the state directory");
+        let raw = include_str!("../../../lqos_config/src/etc/v15/example.toml")
+            .replace("/opt/libreqos/src", &runtime_dir.display().to_string())
+            .replace(
+                "/opt/libreqos/state",
+                &runtime_dir.join("state").display().to_string(),
+            )
+            .replace("node_id = \"0000-0000-0000\"", "node_id = \"block-list-live\"");
+        let config_path = runtime_dir.join("lqos.conf");
+        // The list rides the TOP of the file: after the first `[table]` header a
+        // bare key would belong to that table, not the document.
+        std::fs::write(
+            &config_path,
+            format!("blocked_prefixes = [\"203.0.113.0/24\", \"2001:db8::/32\"]\n{raw}"),
+        )
+        .expect("write the config fixture");
+        let old_config = std::env::var_os("LQOS_CONFIG");
+        let old_directory = std::env::var_os("LQOS_DIRECTORY");
+        // SAFETY: the env is process-global; `runtime_config_test_lock`
+        // serializes every test that mutates it, and both are restored below.
+        unsafe {
+            std::env::set_var("LQOS_CONFIG", &config_path);
+            std::env::set_var("LQOS_DIRECTORY", &runtime_dir);
+        }
+        lqos_config::clear_cached_config();
+        let _restore = EnvRestore {
+            old_config,
+            old_directory,
+            runtime_dir: runtime_dir.clone(),
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "lqosd-block-list-live-src-step-{}.json",
+            std::process::id()
+        ));
+        create_test_segment(SEGMENT_NAME, [19u8; 16]);
+        let _cleanup = SegmentCleanup(path.clone());
+        let segment = SeamSegment::attach(SEGMENT_NAME).expect("attach");
+        let mut state = test_state(Some(segment));
+        let desired = fence_tx(&["c1", "c2"]);
+        write_fence_artifact(&path, &desired);
+        // The world is already applied and the broker believes the list is
+        // empty: the crate's default. Nothing but the LIST can publish.
+        state.applied.fold_ack_with_desired(desired.clone(), None, Vec::new());
+        state.block_list_source = BlockListSource::Live;
+
+        step(&path, &mut state);
+        assert_eq!(
+            state.blocked_prefixes.len(),
+            2,
+            "the LIVE arm resolved the operator's list out of the process config"
+        );
+        let pending = state
+            .pending
+            .take()
+            .expect("the LIVE list must publish (it is not the believed one)");
+        assert_eq!(
+            pending.current_tx.blocked_prefixes,
+            vec![
+                (
+                    96 + 24,
+                    [
+                        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                        203, 0, 113, 0
+                    ]
+                ),
+                (
+                    32,
+                    [
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    ]
+                ),
+            ],
+            "the emitted transaction carries the config's prefixes, normalized, in operator order"
+        );
+
+        // Second step: the list is now believed applied — no churn. (The ack
+        // fold is what a real bridge sends: the FULL world it applied plus the
+        // list it installed; drive it directly.)
+        let believed = translate::blocked_prefixes_for_wire(&state.blocked_prefixes);
+        state
+            .applied
+            .fold_ack_with_desired(desired.clone(), None, believed);
+        step(&path, &mut state);
+        assert!(
+            state.pending.is_none(),
+            "a converged list must not re-emit (the backoff warning's cause)"
+        );
+        assert_eq!(
+            state.rejects_consecutive, 0,
+            "no reject streak: the observe bridge APPLIES the list-only frame, so the \
+             'control channel is not converging' backoff never arms"
+        );
+        assert!(state.backoff_until.is_none());
+    }
+
+    /// Restores the process-global config env after the `Live`-source test and
+    /// drops its hermetic directory. Held by value so every exit path (including
+    /// a panicking assertion) unwinds through it.
+    struct EnvRestore {
+        old_config: Option<std::ffi::OsString>,
+        old_directory: Option<std::ffi::OsString>,
+        runtime_dir: PathBuf,
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.old_config {
+                Some(value) => unsafe { std::env::set_var("LQOS_CONFIG", value) },
+                None => unsafe { std::env::remove_var("LQOS_CONFIG") },
+            }
+            match &self.old_directory {
+                Some(value) => unsafe { std::env::set_var("LQOS_DIRECTORY", value) },
+                None => unsafe { std::env::remove_var("LQOS_DIRECTORY") },
+            }
+            lqos_config::clear_cached_config();
+            let _ = std::fs::remove_dir_all(&self.runtime_dir);
+        }
+    }
+
+    /// Issue #339 U3 (A1 + A2 + A3) — the LIVE-APPLY contract, one test because
+    /// the three legs are one property ("a configured list reaches a converged
+    /// bridge"):
+    ///
+    /// (A1) a LIST-ONLY config edit emits a transaction — the world is already
+    ///      applied, so the ONLY change is the list;
+    /// (A2) the list is read at the EMIT boundary: the source is re-resolved on
+    ///      every step, so changing it changes what the next step emits;
+    /// (A3) after a bridge (re)start the belief is UNKNOWN (`AppliedState::reset`
+    ///      is what the attach arm does on a boot_id change), and the very next
+    ///      report-adopt re-asserts the configured list even though the world is
+    ///      unchanged — a restarting bridge must never keep an empty table.
+    ///
+    /// The negative control is the first step: a converged world with a list the
+    /// broker believes is applied emits NOTHING (no churn).
+    #[test]
+    fn a_list_only_edit_emits_and_a_bridge_restart_re_asserts_the_configured_list() {
+        let _guard = ghost_lock();
+        let path = std::env::temp_dir().join(format!(
+            "lqosd-block-list-live-{}.json",
+            std::process::id()
+        ));
+        create_test_segment(SEGMENT_NAME, [17u8; 16]);
+        let _cleanup = SegmentCleanup(path.clone());
+        let segment = SeamSegment::attach(SEGMENT_NAME).expect("attach");
+        let mut state = test_state(Some(segment));
+        let desired = fence_tx(&["c1", "c2"]);
+        write_fence_artifact(&path, &desired);
+        // The bridge reported exactly this world and the broker has no list
+        // configured: everything is converged.
+        state.applied.fold_ack_with_desired(desired.clone(), None, Vec::new());
+        state.block_list_source = BlockListSource::Fixed(Vec::new());
+
+        step(&path, &mut state);
+        assert!(
+            state.pending.is_none(),
+            "a converged world with a converged (empty) list emits NOTHING"
+        );
+
+        // (A2) The operator adds a rule. The list is read at the emit boundary,
+        // so THIS step (no artifact change, no world change) publishes it.
+        let configured = vec![lqos_config::BlockedPrefix {
+            address: "203.0.113.0".parse().expect("v4 network address"),
+            prefix_len: 24,
+        }];
+        state.block_list_source = BlockListSource::Fixed(configured.clone());
+        step(&path, &mut state);
+        let pending = state
+            .pending
+            .take()
+            .expect("a list-only edit must emit a transaction");
+        assert!(
+            pending.current_tx.inner_ops.is_empty()
+                && pending.current_tx.leaf_ops.is_empty()
+                && pending.current_tx.mapping_ops.is_empty(),
+            "the emitted delta carries no ops: only the list changed"
+        );
+        assert_eq!(
+            pending.current_tx.blocked_prefixes,
+            translate::blocked_prefixes_for_wire(&configured),
+            "the emitted transaction carries the configured list"
+        );
+        // The ack applies it: the broker now BELIEVES the bridge has the list.
+        state
+            .applied
+            .fold_ack_with_desired(
+                pending.applied_after_current.clone(),
+                pending.desired_key.clone(),
+                pending.current_tx.blocked_prefixes.clone(),
+            );
+        step(&path, &mut state);
+        assert!(
+            state.pending.is_none(),
+            "an applied list is not re-sent (the convergence gate closes)"
+        );
+
+        // (A3) The bridge RESTARTS: the seam boot id changes, so the attach arm
+        // resets the applied belief, then adopts the fresh boot report. The
+        // report cannot carry the block list (the persisted fold excludes
+        // operator config), so the list is UNKNOWN and must be re-asserted.
+        state.applied.reset();
+        let key = translate::content_key(&desired);
+        state.applied.adopt(
+            applied::AppliedGeneration {
+                generation: desired.generation.clone(),
+                content_key: key.clone(),
+                desired_world_content_key: Some(key),
+                slot_order: None,
+                owners: None,
+                slot_numbers: None,
+            },
+            desired.clone(),
+            Some(&desired),
+        );
+        step(&path, &mut state);
+        let reasserted = state
+            .pending
+            .take()
+            .expect("a restart with an unknown applied list must re-send it");
+        assert_eq!(
+            reasserted.current_tx.blocked_prefixes,
+            translate::blocked_prefixes_for_wire(&configured),
+            "the restart re-asserts the operator's list"
+        );
+        assert!(
+            reasserted.current_tx.mapping_ops.is_empty(),
+            "and nothing else: the world is already applied"
+        );
+        // (`_cleanup` unlinks the segment and the artifact on every exit path.)
     }
 
     /// `lqos-101` AT-PUSH equality: the Pending STORES the desired key at
@@ -4882,7 +5672,394 @@ mod ghost_segment_tests {
         assert!(!state.placement_stale_reported);
     }
 
-    /// W3 (pin 2): a hole in a LIVE numeric slot is not a valid placement.
+    /// LibreQoS#1189: the report's FOLDED leaf multiset is compared, not only
+    /// the slot-row name set. The slot rows/owners match the desired 3 leaves
+    /// while the report's transaction carries a 4th applied leaf, so every term
+    /// before this one passes and the broker used to call it converged.
+    #[test]
+    fn placement_identity_names_an_extra_applied_leaf() {
+        let mut state = test_state(None);
+        let key = "tx-1189";
+        let desired = fence_tx(&["c1", "c2", "c3"]);
+        state.last_desired_world_key = Some(key.to_string());
+        state.applied.adopt(
+            map_report("g-1189", key, &["c1", "c2", "c3"], &[0, 1, 2], &[1, 2, 3]),
+            fence_tx(&["c1", "c2", "c3", "c4"]),
+            Some(&desired),
+        );
+        let err = super::placement_identity_check(&state.applied, &desired)
+            .expect_err("an extra applied leaf must fail the identity");
+        assert_eq!(
+            err,
+            super::IdentityMismatch::LeafMultiset {
+                desired: 3,
+                applied: 4,
+                applied_fewer: 0,
+                applied_more: 1,
+                applied_fewer_examples: vec![],
+                applied_more_examples: vec!["c4 (got x1)".to_string()],
+            }
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("leaf multiset") && text.contains("c4 (got x1)"),
+            "the diagnostic names the term and the extra leaf: {text}"
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_some(),
+            "an extra applied leaf is not a converged world"
+        );
+    }
+
+    /// LibreQoS#1189, duplicate multiplicity: the report applies `c3` twice, so
+    /// the term counts occurrences (four applied upserts against three desired).
+    #[test]
+    fn placement_identity_names_a_duplicated_applied_leaf() {
+        let mut state = test_state(None);
+        let key = "tx-1189-dup";
+        let desired = fence_tx(&["c1", "c2", "c3"]);
+        state.last_desired_world_key = Some(key.to_string());
+        state.applied.adopt(
+            map_report("g-dup", key, &["c1", "c2", "c3"], &[0, 1, 2], &[1, 2, 3]),
+            fence_tx(&["c1", "c2", "c3", "c3"]),
+            Some(&desired),
+        );
+        let err = super::placement_identity_check(&state.applied, &desired)
+            .expect_err("a duplicated applied leaf must fail the identity");
+        assert_eq!(
+            err,
+            super::IdentityMismatch::LeafMultiset {
+                desired: 3,
+                applied: 4,
+                applied_fewer: 0,
+                applied_more: 1,
+                applied_fewer_examples: vec![],
+                applied_more_examples: vec!["c3 (got x2)".to_string()],
+            }
+        );
+        assert!(
+            err.to_string().contains("c3 (got x2)"),
+            "the diagnostic shows the multiplicity: {err}"
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_some(),
+            "a duplicate is not converged"
+        );
+    }
+
+    /// LibreQoS#1189, equal count but different names: the totals agree, so the
+    /// term must compare names, not just their number.
+    #[test]
+    fn placement_identity_names_a_swapped_applied_leaf() {
+        let mut state = test_state(None);
+        let key = "tx-1189-swap";
+        let desired = fence_tx(&["c1", "c2", "c3"]);
+        state.applied.adopt(
+            map_report("g-swap", key, &["c1", "c2", "c3"], &[0, 1, 2], &[1, 2, 3]),
+            fence_tx(&["c1", "c2", "c4"]),
+            Some(&desired),
+        );
+        let err = super::placement_identity_check(&state.applied, &desired)
+            .expect_err("an equal-count, different-name multiset must fail");
+        assert_eq!(
+            err,
+            super::IdentityMismatch::LeafMultiset {
+                desired: 3,
+                applied: 3,
+                applied_fewer: 1,
+                applied_more: 1,
+                applied_fewer_examples: vec!["c3 (want x1)".to_string()],
+                applied_more_examples: vec!["c4 (got x1)".to_string()],
+            }
+        );
+    }
+
+    /// REV-T1 (LibreQoS#1189): the counted term keeps the Upsert-only convention
+    /// of the name-set term. A report transaction may also carry `Remove`/`Move`
+    /// ops for circuits that already left the world; those apply nothing, so the
+    /// identity is unchanged and must still converge.
+    #[test]
+    fn placement_identity_ignores_non_upsert_leaf_ops() {
+        let mut state = test_state(None);
+        let key = "tx-1189-non-upsert";
+        let desired = fence_tx(&["c1", "c2"]);
+        let mut report_tx = fence_tx(&["c1", "c2"]);
+        report_tx.leaf_ops.push(DataplaneLeafOp::Remove {
+            circuit_id: "c9".to_string(),
+        });
+        report_tx.leaf_ops.push(DataplaneLeafOp::Move {
+            circuit_id: "c8".to_string(),
+            new_parent_node_id: "site-1".to_string(),
+        });
+        state.applied.adopt(
+            map_report("g-non-upsert", key, &["c1", "c2"], &[0, 1], &[1, 2]),
+            report_tx,
+            Some(&desired),
+        );
+        assert_eq!(
+            super::placement_identity_check(&state.applied, &desired),
+            Ok(()),
+            "a Remove/Move applies no leaf, so the multiset still matches"
+        );
+    }
+
+    /// REV-T2: the mismatched-name examples are CAPPED while the count stays
+    /// exact — four extra applied names still report `applied_more == 4` and
+    /// carry no more than [`super::IDENTITY_EXAMPLE_NAMES`] examples.
+    #[test]
+    fn placement_identity_counts_every_extra_name_but_caps_the_examples() {
+        let mut state = test_state(None);
+        let key = "tx-1189-cap";
+        let desired = fence_tx(&["c1", "c2", "c3"]);
+        state.applied.adopt(
+            map_report("g-cap", key, &["c1", "c2", "c3"], &[0, 1, 2], &[1, 2, 3]),
+            fence_tx(&["c1", "c2", "c3", "c4", "c5", "c6", "c7"]),
+            Some(&desired),
+        );
+        let err = super::placement_identity_check(&state.applied, &desired)
+            .expect_err("four extra applied leaves must fail the identity");
+        let super::IdentityMismatch::LeafMultiset {
+            applied,
+            applied_more,
+            applied_more_examples,
+            ..
+        } = err
+        else {
+            panic!("expected the leaf-multiset term");
+        };
+        assert_eq!(
+            (applied, applied_more),
+            (7, 4),
+            "every extra applied name is counted, not just the examples"
+        );
+        assert_eq!(
+            applied_more_examples.len(),
+            super::IDENTITY_EXAMPLE_NAMES,
+            "the examples are capped"
+        );
+        assert_eq!(
+            applied_more_examples,
+            vec![
+                "c4 (got x1)".to_string(),
+                "c5 (got x1)".to_string(),
+                "c6 (got x1)".to_string(),
+            ],
+            "the examples are the first capped names in name order"
+        );
+    }
+
+    /// REV-T1 (pass 2): the `fewer` side is capped as well. Four desired names
+    /// the report's transaction applies zero times still count 4 while the
+    /// examples stop at [`super::IDENTITY_EXAMPLE_NAMES`], in name order. The
+    /// names stay in `slot_order`, so the name-set term passes and this term is
+    /// the one that fires.
+    #[test]
+    fn placement_identity_counts_every_short_name_but_caps_the_examples() {
+        let mut state = test_state(None);
+        let key = "tx-1189-fewer-cap";
+        let desired = fence_tx(&["d1", "d2", "d3", "d4"]);
+        state.applied.adopt(
+            map_report(
+                "g-fewer-cap",
+                key,
+                &["d1", "d2", "d3", "d4"],
+                &[0, 0, 0, 0],
+                &[1, 2, 3, 4],
+            ),
+            fence_tx(&[]),
+            Some(&desired),
+        );
+        let err = super::placement_identity_check(&state.applied, &desired)
+            .expect_err("four names applied zero times must fail the identity");
+        let super::IdentityMismatch::LeafMultiset {
+            applied,
+            applied_fewer,
+            applied_fewer_examples,
+            ..
+        } = err
+        else {
+            panic!("expected the leaf-multiset term");
+        };
+        assert_eq!(applied, 0, "the report applies no leaf upsert at all");
+        assert_eq!(
+            applied_fewer, 4,
+            "every name the report applies fewer times is counted, not just the examples"
+        );
+        assert_eq!(
+            applied_fewer_examples.len(),
+            super::IDENTITY_EXAMPLE_NAMES,
+            "the examples are capped"
+        );
+        assert_eq!(
+            applied_fewer_examples,
+            vec![
+                "d1 (want x1)".to_string(),
+                "d2 (want x1)".to_string(),
+                "d3 (want x1)".to_string(),
+            ],
+            "the examples are the first capped names in name order"
+        );
+    }
+
+    /// REV-T2 (pass 2): provenance and the owner table precede the counted leaf
+    /// multiset. Both states below would also fail the multiset term, so each
+    /// assertion pins which term the broker reports.
+    #[test]
+    fn the_leaf_multiset_term_does_not_precede_provenance_or_owners() {
+        // `test_state(None)` is ACK-fold, and its folded world has no leaf.
+        let state = test_state(None);
+        let desired = fence_tx(&["c1"]);
+        assert_eq!(
+            super::placement_identity_check(&state.applied, &desired),
+            Err(super::IdentityMismatch::NotReportProvenance),
+            "an ack-folded base is not report-proven, whatever the multiset says"
+        );
+
+        // A report with no owner table whose transaction applies an extra leaf.
+        let mut state = test_state(None);
+        let key = "tx-1189-owners-precedence";
+        let desired = fence_tx(&["c1"]);
+        state.applied.adopt(
+            applied::AppliedGeneration {
+                generation: "g-owners-precedence".to_string(),
+                content_key: key.to_string(),
+                desired_world_content_key: Some(key.to_string()),
+                slot_order: Some(vec!["c1".to_string()]),
+                owners: None,
+                slot_numbers: Some(vec![1]),
+            },
+            fence_tx(&["c1", "c2"]),
+            Some(&desired),
+        );
+        assert_eq!(
+            super::placement_identity_check(&state.applied, &desired),
+            Err(super::IdentityMismatch::OwnersNotReported),
+            "the missing owner table is reported before the leaf multiset"
+        );
+    }
+
+    /// REV-T4: term precedence. A report whose `slot_numbers`/`owners` lengths
+    /// disagree AND whose applied leaf multiset differs fails as `LeafMultiset`,
+    /// because that term is evaluated first.
+    #[test]
+    fn the_leaf_multiset_term_precedes_parallel_lengths() {
+        let mut state = test_state(None);
+        let key = "tx-1189-precedence";
+        let desired = fence_tx(&["c1", "c2"]);
+        let report = applied::AppliedGeneration {
+            generation: "g-precedence".to_string(),
+            content_key: key.to_string(),
+            desired_world_content_key: Some(key.to_string()),
+            slot_order: Some(vec!["c1".to_string(), "c2".to_string()]),
+            owners: Some(vec![0]),
+            slot_numbers: Some(vec![1, 2]),
+        };
+        state
+            .applied
+            .adopt(report, fence_tx(&["c1", "c2", "c3"]), Some(&desired));
+        assert_ne!(
+            state.applied.slot_numbers().len(),
+            state.applied.owners().len(),
+            "the report's parallel lists disagree"
+        );
+        assert!(
+            matches!(
+                super::placement_identity_check(&state.applied, &desired),
+                Err(super::IdentityMismatch::LeafMultiset { .. })
+            ),
+            "the leaf multiset is reported before the parallel lengths"
+        );
+    }
+
+    /// The anti-permanent-false-stale case: an identical leaf multiset passes,
+    /// and the same world stays converged across periodic re-reads.
+    #[test]
+    fn placement_identity_accepts_the_same_leaf_multiset() {
+        let mut state = test_state(None);
+        let key = "tx-same-leaves";
+        let desired = fence_tx(&["c1", "c2", "c3"]);
+        state.last_desired_world_key = Some(key.to_string());
+        let report = map_report("g-same", key, &["c1", "c2", "c3"], &[0, 1, 2], &[1, 2, 3]);
+        state
+            .applied
+            .adopt(report.clone(), desired.clone(), Some(&desired));
+        assert_eq!(
+            super::placement_identity_check(&state.applied, &desired),
+            Ok(())
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_none(),
+            "an identical multiset converges"
+        );
+        state.applied.adopt(report, desired.clone(), Some(&desired));
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_none(),
+            "the re-read stays converged"
+        );
+        assert_eq!(
+            state.placement_stale_episodes, 0,
+            "no PLACEMENT_STALE episode"
+        );
+    }
+
+    /// The adopt path (`applied::AppliedState::install_report`) uses the same
+    /// core, so a report with an extra folded leaf is never the converged
+    /// slot-map snapshot. The corrected report under the SAME key/generation is
+    /// then the FIRST snapshot: its different assignment is not a
+    /// same-generation divergence, and the stale timer clears.
+    #[test]
+    fn a_report_with_an_extra_applied_leaf_never_settles_and_a_correction_does() {
+        let mut state = test_state(None);
+        let key = "tx-1189-recover";
+        let desired = fence_tx(&["c1", "c2", "c3"]);
+        state.last_desired_world_key = Some(key.to_string());
+        // The defective report: rows/owners match the desired world, the folded
+        // leaves carry an extra c4.
+        state.applied.adopt(
+            map_report("g-fix", key, &["c1", "c2", "c3"], &[0, 1, 2], &[1, 2, 3]),
+            fence_tx(&["c1", "c2", "c3", "c4"]),
+            Some(&desired),
+        );
+        assert!(matches!(
+            super::placement_identity_check(&state.applied, &desired),
+            Err(super::IdentityMismatch::LeafMultiset { .. })
+        ));
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_some(),
+            "the extra leaf starts the timer"
+        );
+        // The corrected report, same key/generation, a DIFFERENT assignment: a
+        // snapshot taken from the defective report would read as a divergence.
+        state.applied.adopt(
+            map_report("g-fix", key, &["c1", "c2", "c3"], &[1, 0, 2], &[1, 2, 3]),
+            desired.clone(),
+            Some(&desired),
+        );
+        assert_eq!(
+            super::placement_identity_check(&state.applied, &desired),
+            Ok(())
+        );
+        assert!(
+            !state.applied.slot_map_diverged(),
+            "the report that failed identity was never snapshotted"
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired));
+        assert!(
+            state.placement_stale_since.is_none(),
+            "the corrected report settles"
+        );
+        assert_eq!(
+            state.placement_stale_episodes, 0,
+            "no PLACEMENT_STALE episode"
+        );
+    }
+
+    /// W3 (pin 2): a hole in a LIVE slot is not a valid placement.
     #[test]
     fn placement_identity_rejects_a_hole_in_a_live_slot() {
         let mut state = test_state(None);
@@ -5090,7 +6267,9 @@ mod ghost_segment_tests {
         };
         state.last_desired_world_key = Some("tx-b207".to_string());
         // (1) The race: the ACK fold carries the identical desired key.
-        state.applied.fold_ack_with_desired(tx.clone(), Some("tx-b207".to_string()));
+        state
+            .applied
+            .fold_ack_with_desired(tx.clone(), Some("tx-b207".to_string()), Vec::new());
         state.report_reread_due = false;
         super::refresh_placement_stale(&mut state, Some(&tx));
         assert!(state.report_reread_due, "identical keys + an AckFold base request the report now");
@@ -5112,18 +6291,21 @@ mod ghost_segment_tests {
         assert_eq!(state.placement_stale_episodes, 1);
         assert_eq!(
             super::placement_unconverged_reason(&state, Some("tx-b207"), Some("tx-next"), None),
-            "applied key differs from desired"
+            "the dataplane is still running an older shaping configuration than requested"
         );
         // (4) Semantics kept: identical keys but a report that NEVER confirms still alerts.
         let mut stuck = test_state(None);
         stuck.last_desired_world_key = Some("tx-b207".to_string());
-        stuck.applied.fold_ack_with_desired(tx.clone(), Some("tx-b207".to_string()));
+        stuck
+            .applied
+            .fold_ack_with_desired(tx.clone(), Some("tx-b207".to_string()), Vec::new());
         super::refresh_placement_stale(&mut stuck, Some(&tx));
         stuck.placement_stale_since = Some(Instant::now() - Duration::from_secs(31));
         super::refresh_placement_stale(&mut stuck, Some(&tx));
         assert!(stuck.placement_stale_reported, "an unconfirmed fold still alerts at the bound");
         assert!(
-            super::placement_unconverged_reason(&stuck, Some("tx-b207"), Some("tx-b207"), None).starts_with("applied report pending"),
+            super::placement_unconverged_reason(&stuck, Some("tx-b207"), Some("tx-b207"), None)
+                .contains("confirm the latest update"),
             "the message names the failing term"
         );
     }
@@ -5161,7 +6343,7 @@ mod ghost_segment_tests {
         state.last_desired_world_key = Some(key.to_string());
         let reason = super::placement_unconverged_reason(&state, Some(key), Some(key), Some(&desired));
         assert!(
-            reason.contains("1 desired-only [\"c3\"]"),
+            reason.contains("1 missing from dataplane (c3)"),
             "the alert names the missing circuit: {reason}"
         );
 
@@ -5176,6 +6358,301 @@ mod ghost_segment_tests {
             super::placement_identity_check(&out_of_order.applied, &report_tx),
             Err(super::IdentityMismatch::ParallelLengths { slot_order: 2, slot_numbers: 2, owners: 0 })
         ));
+    }
+
+    #[test]
+    fn placement_stale_suppressed_during_healthy_maintenance_hold_and_alerts_when_forced_or_expired()
+    {
+        let _guard = ghost_lock();
+        let seg_name = format!("lqosd-test-maint-stale-{}", std::process::id());
+        create_full_test_segment(&seg_name, [41u8; 16]);
+        let seg = SeamSegment::attach(&seg_name).expect("attach test segment");
+        let mut state = test_state(Some(seg));
+        let tx = fence_tx(&["c1", "c2"]);
+        state.applied.adopt(
+            map_report("g-1", "tx-old", &["c1", "c2"], &[0, 1], &[1, 2]),
+            tx.clone(),
+            Some(&tx),
+        );
+        state.last_desired_world_key = Some("tx-new".to_string());
+        state.maintenance.force_apply_hours = 24;
+
+        // Healthy intentional hold: suppresses & clears stale timer.
+        state.placement_stale_since = Some(Instant::now() - Duration::from_secs(5));
+        state.deferred_maintenance = Some(maintenance::DeferredMaintenance {
+            class: maintenance::PauseClass::Reparent,
+            first_deferred_unix: now_unix(),
+            held_ops: 3,
+            forced: false,
+        });
+        super::refresh_placement_stale(&mut state, Some(&tx));
+        assert!(state.placement_stale_since.is_none());
+        assert!(!state.placement_stale_reported);
+
+        // Forced hold (after failed apply-now): must NOT suppress.
+        state.deferred_maintenance.as_mut().unwrap().forced = true;
+        super::refresh_placement_stale(&mut state, Some(&tx));
+        assert!(state.placement_stale_since.is_some());
+
+        // Expired past force_apply_hours: must NOT suppress.
+        state.placement_stale_since = None;
+        state.deferred_maintenance = Some(maintenance::DeferredMaintenance {
+            class: maintenance::PauseClass::Reparent,
+            first_deferred_unix: now_unix().saturating_sub(25 * 3600),
+            held_ops: 3,
+            forced: false,
+        });
+        super::refresh_placement_stale(&mut state, Some(&tx));
+        assert!(state.placement_stale_since.is_some());
+
+        // Detached segment: must NOT suppress even with fresh hold.
+        state.placement_stale_since = None;
+        state.segment = None;
+        state.deferred_maintenance = Some(maintenance::DeferredMaintenance {
+            class: maintenance::PauseClass::Reparent,
+            first_deferred_unix: now_unix(),
+            held_ops: 3,
+            forced: false,
+        });
+        super::refresh_placement_stale(&mut state, Some(&tx));
+        assert!(state.placement_stale_since.is_some());
+
+        unlink_test_segment(&seg_name);
+    }
+
+    #[test]
+    fn maintenance_force_origin_preserved_across_failed_forced_emit() {
+        use lqos_dataplane_types::{ApplyMode, DataplaneLeafAqm, DataplaneRatePair};
+
+        let mut state = test_state(None);
+        let now_min = maintenance::now_local_minutes(None);
+        let start = (now_min + 5) % 1440;
+        let end = (now_min + 10) % 1440;
+        state.maintenance.start_local = format!("{:02}:{:02}", start / 60, start % 60);
+        state.maintenance.end_local = format!("{:02}:{:02}", end / 60, end % 60);
+        state.maintenance.max_pause_ms = 25;
+        state.maintenance.force_apply_hours = 24;
+
+        let mut delta = DataplaneTransaction {
+            generation: String::new(),
+            inner_ops: Vec::new(),
+            leaf_ops: Vec::new(),
+            mapping_ops: Vec::new(),
+            lpm_delta: Vec::new(),
+            steering_vlans: Vec::new(),
+            schema_version: None,
+            apply_mode: ApplyMode::Incremental,
+            circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
+        };
+        for i in 0..500 {
+            delta.leaf_ops.push(DataplaneLeafOp::Upsert {
+                circuit_id: format!("c-{i}"),
+                parent_node_id: "root".to_string(),
+                download: DataplaneRatePair {
+                    commit_kbps: 1,
+                    ceil_kbps: 100,
+                },
+                upload: DataplaneRatePair {
+                    commit_kbps: 1,
+                    ceil_kbps: 100,
+                },
+                aqm: DataplaneLeafAqm::Cake {
+                    diffserv4: true,
+                    rtt_ms: None,
+                },
+                admin_up: true,
+            });
+        }
+
+        // Initial hold: forced == false.
+        assert!(maintenance_should_hold(&mut state, &delta, 500, "k"));
+        let origin = state.deferred_maintenance.as_ref().unwrap().first_deferred_unix;
+        assert!(!state.deferred_maintenance.as_ref().unwrap().forced);
+
+        // Apply-now emits and records force origin.
+        state.apply_now = true;
+        assert!(!maintenance_should_hold(&mut state, &delta, 500, "k"));
+        assert!(state.deferred_maintenance.is_none());
+        assert_eq!(state.maintenance_force_origin_unix, Some(origin));
+
+        // Simulated failed emit re-entering hold: forced == true and origin preserved.
+        assert!(maintenance_should_hold(&mut state, &delta, 500, "k"));
+        let held = state.deferred_maintenance.as_ref().unwrap();
+        assert!(held.forced);
+        assert_eq!(held.first_deferred_unix, origin);
+
+        // Once force_apply_hours elapses, repeated failed emits keep emitting (never re-hold).
+        let expired = now_unix().saturating_sub(25 * 3600);
+        state.deferred_maintenance.as_mut().unwrap().first_deferred_unix = expired;
+        state.maintenance_force_origin_unix = Some(expired);
+        assert!(!maintenance_should_hold(&mut state, &delta, 500, "k"));
+        assert!(state.deferred_maintenance.is_none());
+        assert!(!maintenance_should_hold(&mut state, &delta, 500, "k"));
+    }
+
+    #[test]
+    fn applied_ack_marks_report_reread_due_even_when_stale_timer_already_armed() {
+        let _guard = ghost_lock();
+        let seg_name = format!("lqosd-test-ack-reread-{}", std::process::id());
+        create_full_test_segment(&seg_name, [42u8; 16]);
+        let seg = SeamSegment::attach(&seg_name).expect("attach test segment");
+        let mut state = test_state(Some(seg));
+        let tx = fence_tx(&["c1", "c2"]);
+        let frames = seam::encode_transaction(&tx, Some("tx-new")).expect("encode");
+        let pushed = frames.len();
+        state.placement_stale_since = Some(Instant::now() - Duration::from_secs(2));
+        state.report_reread_due = false;
+        state.deferred_maintenance = Some(maintenance::DeferredMaintenance {
+            class: maintenance::PauseClass::Reparent,
+            first_deferred_unix: now_unix(),
+            held_ops: 1,
+            forced: true,
+        });
+        state.maintenance_force_origin_unix = Some(now_unix());
+
+        // Write an Applied ACK directly into the test segment's ack ring.
+        let ack = AckFrame::new(AckOutcome::Applied, &tx.generation, 1);
+        state
+            .segment
+            .as_mut()
+            .unwrap()
+            .push_test_ack(&ack);
+        let pending = Pending {
+            frames,
+            pushed,
+            awaiting_ack: true,
+            generation: tx.generation.clone(),
+            structural_key: translate::structural_identity(&tx),
+            current_tx: tx.clone(),
+            seq_pos: 1,
+            seq_len: 1,
+            applied_after_current: tx.clone(),
+            desired_key: Some("tx-new".to_string()),
+            attempt_retries: 0,
+            ack_timeouts: 0,
+        };
+        assert!(matches!(resolve_pending(&mut state, pending), Resolve::Cleared));
+        assert!(
+            state.report_reread_due,
+            "Applied ACK must immediately request an authoritative report re-read"
+        );
+        assert!(state.deferred_maintenance.is_none());
+        assert!(state.maintenance_force_origin_unix.is_none());
+        unlink_test_segment(&seg_name);
+    }
+
+    /// PHASE B closure (#1189, 2026-12-10): COMPOSED UNIT COVERAGE — the
+    /// pending transaction is the producer's REAL `semantic_diff` emission for
+    /// `[c1,c2,c3] -> [c1,c3]`, then a REAL `REBUILD_REQUIRED` ack (code 11) is
+    /// resolved on a test segment. It is neither a `step()` run nor a live-bridge
+    /// test: it pins the broker's disposition of the ack the bridge raises for
+    /// this delta (no quarantine, no hold, no fence — the cold rebuild IS the
+    /// repair), and that the corrected post-rebuild report — the removed row
+    /// left as a numeric hole — passes the identity check and CONVERGES, so the
+    /// remove is not re-emitted forever.
+    #[test]
+    fn rebuild_required_holds_and_fences_nothing_and_the_rebuilt_report_converges() {
+        let _guard = ghost_lock();
+        let seg_name = format!("lqosd-test-r3-converge-{}", std::process::id());
+        create_full_test_segment(&seg_name, [44u8; 16]);
+        let seg = SeamSegment::attach(&seg_name).expect("attach test segment");
+        let mut state = test_state(Some(seg));
+        // The applied world carries c1,c2,c3; the desired world drops the MIDDLE
+        // circuit. The pending transaction is the producer's own emission.
+        let base_world = fence_tx(&["c1", "c2", "c3"]);
+        let desired_world = fence_tx(&["c1", "c3"]);
+        let order: Vec<String> = ["c1", "c2", "c3"]
+            .iter()
+            .map(|c| (*c).to_string())
+            .collect();
+        let outcome =
+            translate::semantic_diff(&desired_world, Some(&base_world), Some(&order), &[], false);
+        let delta = outcome
+            .delta
+            .clone()
+            .expect("the interior remove must emit");
+        assert_eq!(
+            delta.leaf_ops,
+            vec![DataplaneLeafOp::Remove {
+                circuit_id: "c2".to_string()
+            }],
+            "the composed diff emits exactly the interior Remove(c2)"
+        );
+        assert_eq!(
+            translate::content_key(
+                outcome
+                    .baseline
+                    .as_ref()
+                    .expect("a delta carries a baseline")
+            ),
+            translate::content_key(&desired_world),
+            "the emitted delta folds to the desired world"
+        );
+        let world_key = translate::content_key(&desired_world);
+        let frames = seam::encode_transaction(&delta, Some(&world_key)).expect("encode");
+        let pushed = frames.len();
+        state.last_desired_world_key = Some(world_key.clone());
+        state.held_ops.clear();
+        state.terminal_fence = None;
+        state.report_reread_due = false;
+        state
+            .segment
+            .as_mut()
+            .expect("the test segment is attached")
+            .push_test_ack(&AckFrame::new(
+                AckOutcome::RebuildRequired,
+                &delta.generation,
+                1,
+            ));
+        let pending = Pending {
+            frames,
+            pushed,
+            awaiting_ack: true,
+            generation: delta.generation.clone(),
+            structural_key: translate::structural_identity(&delta),
+            current_tx: delta.clone(),
+            seq_pos: 1,
+            seq_len: 1,
+            applied_after_current: delta.clone(),
+            desired_key: Some(world_key.clone()),
+            attempt_retries: 0,
+            ack_timeouts: 0,
+        };
+        assert!(matches!(
+            resolve_pending(&mut state, pending),
+            Resolve::Cleared
+        ));
+        assert!(
+            state.held_ops.is_empty(),
+            "REBUILD_REQUIRED must not quarantine the emitted remove"
+        );
+        assert!(
+            state.terminal_fence.is_none(),
+            "REBUILD_REQUIRED must not fence (the rebuild is the repair)"
+        );
+        assert!(
+            state.report_reread_due,
+            "the rebuilt world key must be observed on the next report"
+        );
+
+        // The post-rebuild report: the removes applied, the numeric row a hole
+        // (c1@1, c3@3) — the W3 hole shape plus PR-1's leaf multiset (3 -> 2).
+        state.applied.adopt(
+            map_report("g-rebuilt", &world_key, &["c1", "c3"], &[0, 0], &[1, 3]),
+            desired_world.clone(),
+            Some(&desired_world),
+        );
+        super::refresh_placement_stale(&mut state, Some(&desired_world));
+        assert!(
+            state.placement_stale_since.is_none(),
+            "the rebuilt world CONVERGES (the removed row is a legal hole)"
+        );
+        assert!(
+            super::placement_identity_check(&state.applied, &desired_world).is_ok(),
+            "the post-rebuild identity passes (PR-1's leaf-multiset term included)"
+        );
+        unlink_test_segment(&seg_name);
     }
 
     /// W3: the exact 2026-11-12 incident shape. Applied desired key
@@ -5278,6 +6755,7 @@ mod terminal_fence_tests {
             schema_version: None,
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -5374,6 +6852,77 @@ mod wp5_seam_state_tests {
         assert!(capture.slot_order_available);
         assert!(!capture.suffix);
         assert_eq!(capture.non_suffix, vec!["c2".to_string()]);
+    }
+
+    /// Issue #1189 (REV-T1): the tick's structural-remove log decision — the
+    /// log-ONCE gate AND the info/warn arm choice — driven through the pure
+    /// decision, so a regression that logs on every tick, swaps the arms, or
+    /// logs an empty capture fails here instead of passing the suite.
+    ///
+    /// The tick still PUBLISHES the capture every tick (that is the
+    /// `state.last_removal = Some(capture)` line, unchanged and unconditional
+    /// for a non-empty capture); this test pins only the decision, which is
+    /// what used to be untested.
+    #[test]
+    fn structural_remove_log_decision_logs_once_per_capture() {
+        use super::{RemovalLogDecision, removal_log_decision};
+        let capture = |removed: &[&str], available: bool, suffix: bool| super::RemovalCapture {
+            removed: removed.iter().map(|c| (*c).to_string()).collect(),
+            slot_table_len: 3,
+            slot_order_available: available,
+            suffix,
+            non_suffix: Vec::new(),
+        };
+        // (a) First sighting of an INTERIOR (non-suffix) capture: one WARN.
+        let interior = capture(&["c2"], true, false);
+        assert_eq!(
+            removal_log_decision(&interior, None),
+            RemovalLogDecision::RebuildShaped
+        );
+        // (b) The IDENTICAL capture on the next tick logs nothing.
+        assert_eq!(
+            removal_log_decision(&interior, Some(&interior)),
+            RemovalLogDecision::NoLog
+        );
+        // (c) A CHANGED capture logs again.
+        let changed = capture(&["c1", "c2"], true, false);
+        assert_eq!(
+            removal_log_decision(&changed, Some(&interior)),
+            RemovalLogDecision::RebuildShaped
+        );
+        // (d) A single known tail remove is the INFO arm — first sighting or
+        // after a different capture.
+        let single = capture(&["c3"], true, true);
+        assert_eq!(
+            removal_log_decision(&single, None),
+            RemovalLogDecision::SingleTailRemove
+        );
+        assert_eq!(
+            removal_log_decision(&single, Some(&interior)),
+            RemovalLogDecision::SingleTailRemove
+        );
+        // A two-remove tail run is still WARN: a run is not a single remove.
+        assert_eq!(
+            removal_log_decision(&capture(&["c2", "c3"], true, true), Some(&interior)),
+            RemovalLogDecision::RebuildShaped
+        );
+        // (e) An EMPTY capture logs nothing — and clearing it does not re-log a
+        // capture that was already logged.
+        assert_eq!(
+            removal_log_decision(&super::RemovalCapture::default(), None),
+            RemovalLogDecision::NoLog
+        );
+        assert_eq!(
+            removal_log_decision(&capture(&[], true, true), Some(&single)),
+            RemovalLogDecision::NoLog
+        );
+        // (f) REV-C2: with NO slot table the route is unknown, so the decision
+        // never claims the forced rebuild.
+        let unknown = capture(&["c2"], false, true);
+        assert_eq!(
+            removal_log_decision(&unknown, None),
+            RemovalLogDecision::UnknownWithoutSlotTable
+        );
     }
 
     /// Card (`docs/seam_state_truthfulness_card.md`): `written_at_unix` is

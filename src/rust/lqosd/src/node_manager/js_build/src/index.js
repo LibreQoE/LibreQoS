@@ -19,7 +19,8 @@ const defaultLayout = {
                 { tag: "executiveHeatmapUpload", size: 6 },
                 { tag: "executiveHeatmapRtt", size: 6 },
                 { tag: "executiveHeatmapRetrans", size: 6 },
-                { tag: "executiveHelpers", size: 12 }
+                { tag: "executiveHelpers", size: 12 },
+                { tag: "dnsStatus", size: 12 }
             ]
         },
         {
@@ -70,12 +71,21 @@ const defaultLayout = {
             ]
         },
         {
+            id: "dns",
+            name: t("dashboard.tab.dns"),
+            dashlets: [
+                { tag: "dnsLatencyHistogram", size: 6 },
+                { tag: "dnsResolvers", size: 6 }
+            ]
+        },
+        {
             id: "protocols-cake",
             name: t("dashboard.tab.protocols_cake"),
             dashlets: [
                 { tag: "etherProtocols", size: 6 },
                 { tag: "ipProtocols", size: 6 },
-                { tag: "totalCakeStats", size: 6 }
+                { tag: "totalCakeStats", size: 6 },
+                { tag: "acmV2Lanes", size: 12 }
             ]
         },
         {

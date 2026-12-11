@@ -10,7 +10,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tracing::{debug, error, info, warn};
 use tungstenite::Message;
 
-use crate::bridge_analytics::lts2_flow_export::{circuit_hash_for, median_us};
+use crate::bridge_analytics::lts2_flow_export::{circuit_hash_for_flow, median_us};
 use crate::lts2_sys::capabilities;
 use crate::lts2_sys::license_grant;
 use crate::lts2_sys::lts2_client::{LicenseStatus, set_license_status};
@@ -19,12 +19,9 @@ use lqos_utils::units::DownUpOrder;
 
 mod messages;
 use crate::throughput_tracker::{
-    flow_data::for_each_active_flow_for_circuit, retire_check, THROUGHPUT_TRACKER,
+    THROUGHPUT_TRACKER, flow_data::for_each_active_flow_for_circuit, retire_check,
 };
-pub use messages::{
-    RemoteInsightRequest, SupportTicket, SupportTicketComment, SupportTicketStatus,
-    SupportTicketSummary, WsMessage,
-};
+pub use messages::{RemoteInsightRequest, SupportTicket, SupportTicketSummary};
 
 const SHAPER_VERSION_STRING: &str = include_str!("../../../../VERSION_STRING");
 const CONTROL_CHANNEL_QUEUE_DEPTH: usize = 256;
@@ -34,9 +31,40 @@ const STREAMING_CIRCUIT_FLOW_WINDOW: Duration = Duration::from_secs(300);
 
 type ControlSocketWriter = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 
-fn current_shaper_version() -> Option<String> {
+/// The shaper's build version, shared by the `License` message and the
+/// Insight sign-up start request so both report the same string.
+pub(crate) fn current_shaper_version() -> Option<String> {
     let version = SHAPER_VERSION_STRING.trim();
     (!version.is_empty()).then(|| version.to_string())
+}
+
+/// Builds the connect-time and periodic `License` message from one config.
+///
+/// Both senders share this so a new License field cannot drift between them;
+/// transport stays at the call sites.
+fn license_message(config: &lqos_config::Config) -> anyhow::Result<messages::WsMessage> {
+    let Some(license) = &config.long_term_stats.license_key else {
+        bail!("No license key found");
+    };
+    let Ok(license) = license.replace("-", "").parse::<uuid::Uuid>() else {
+        bail!("Invalid license key format");
+    };
+
+    let (hardware_id, provenance) = match lqos_config::hardware_fingerprint()
+        .map(lqos_config::HardwareFingerprint::wire_parts)
+    {
+        Some((id, provenance)) => (Some(id), Some(provenance)),
+        None => (None, None),
+    };
+
+    Ok(messages::WsMessage::License {
+        license,
+        node_id: config.node_id.clone(),
+        node_name: config.node_name.clone(),
+        shaper_version: current_shaper_version(),
+        hardware_id,
+        provenance,
+    })
 }
 
 #[derive(Debug)]
@@ -64,9 +92,6 @@ pub enum ControlChannelCommand {
     ChatSend {
         request_id: u64,
         text: String,
-    },
-    ChatStop {
-        request_id: u64,
     },
     SupportTicketList {
         responder: oneshot::Sender<Result<Vec<messages::SupportTicketSummary>, ()>>,
@@ -109,9 +134,6 @@ pub enum ConnectionCommand {
     ChatSend {
         request_id: u64,
         text: String,
-    },
-    ChatStop {
-        request_id: u64,
     },
     SupportTicketList {
         responder: oneshot::Sender<Result<Vec<messages::SupportTicketSummary>, ()>>,
@@ -194,9 +216,6 @@ async fn control_channel_loop(mut builder: ControlChannelBuilder) -> Result<()> 
             }
             ControlChannelCommand::ChatSend { request_id, text } => {
                 let _ = tx.try_send(ConnectionCommand::ChatSend { request_id, text });
-            }
-            ControlChannelCommand::ChatStop { request_id } => {
-                let _ = tx.try_send(ConnectionCommand::ChatStop { request_id });
             }
             ControlChannelCommand::SupportTicketList { responder } => {
                 if let Err(err) = tx.try_send(ConnectionCommand::SupportTicketList { responder })
@@ -783,22 +802,6 @@ async fn persistent_connection(
                                     }
                                 }
                             }
-                            Some(ConnectionCommand::ChatStop { request_id }) => {
-                                chatbot_streams.remove(&request_id);
-                                let message = messages::WsMessage::ChatbotStop { request_id };
-                                if let Ok((_, _, bytes)) = message.to_bytes() {
-                                    if permitted {
-                                        let _ = socket_sender_tx.try_send(Message::Binary(bytes.clone()));
-                                    } else {
-                                        debug!("Queuing ChatbotStop until connection permitted (request_id={})", request_id);
-                                        if pending_chatbot_messages.len() >= MAX_PENDING_CHATBOT_MESSAGES {
-                                            warn!("Pending chatbot queue full ({}); dropping oldest", MAX_PENDING_CHATBOT_MESSAGES);
-                                            let _ = pending_chatbot_messages.drain(..1);
-                                        }
-                                        pending_chatbot_messages.push(bytes);
-                                    }
-                                }
-                            }
                             None => {
                                 // Channel closed
                                 error!("Command channel closed");
@@ -1115,18 +1118,8 @@ async fn persistent_connection(
                         let Ok(config) = lqos_config::load_config() else {
                             break 'message_pump;
                         };
-                        let Some(license) = &config.long_term_stats.license_key else {
+                        let Ok(message) = license_message(config.as_ref()) else {
                             break 'message_pump;
-                        };
-                        let Ok(license) = license.replace("-", "").parse::<uuid::Uuid>() else {
-                            break 'message_pump;
-                        };
-
-                        let message = messages::WsMessage::License {
-                            license,
-                            node_id: config.node_id.clone(),
-                            node_name: config.node_name.clone(),
-                            shaper_version: current_shaper_version(),
                         };
                         let Ok((_, _, bytes)) = message.to_bytes() else {
                             error!("Failed to serialize license message");
@@ -1257,19 +1250,7 @@ async fn send_license(
     let Ok(config) = lqos_config::load_config() else {
         bail!("Failed to load config");
     };
-    let Some(license) = &config.long_term_stats.license_key else {
-        bail!("No license key found");
-    };
-    let Ok(license) = license.replace("-", "").parse::<uuid::Uuid>() else {
-        bail!("Invalid license key format");
-    };
-
-    let message = messages::WsMessage::License {
-        license,
-        node_id: config.node_id.clone(),
-        node_name: config.node_name.clone(),
-        shaper_version: current_shaper_version(),
-    };
+    let message = license_message(config.as_ref())?;
     let (_, _, bytes) = message.to_bytes()?;
     timeout(
         TCP_TIMEOUT,
@@ -1504,7 +1485,7 @@ fn bridge_flow_snapshots(
             if age_nanos > window_nanos {
                 return None;
             }
-            if circuit_hash_for(row.id.subscriber_ip) != circuit_hash {
+            if circuit_hash_for_flow(row) != circuit_hash {
                 return None;
             }
             let rate = rates.get(&row.id).copied().unwrap_or_default();
@@ -1610,7 +1591,6 @@ async fn circuit_snapshot_streaming(
     circuit_hash: i64,
     reply: tokio::sync::mpsc::Sender<Message>,
 ) -> anyhow::Result<()> {
-
     // Helper: choose a host IP for ping (only /32 or /128)
     fn choose_host_ip(
         v4: &[(std::net::Ipv4Addr, u32)],
@@ -1674,6 +1654,7 @@ async fn circuit_snapshot_streaming(
         let snapshot = crate::bridge_analytics::snapshot();
         for (device_hash, rates) in crate::bridge_analytics::circuit_device_delivered_rates(
             &snapshot.by_ip,
+            &snapshot.by_circuit_id,
             &catalog,
             circuit_hash,
         ) {
@@ -1898,14 +1879,14 @@ async fn tree_snapshot_streaming(
 mod tests {
     use super::*;
     use crate::test_support::{ActiveFlowSnapshotTestContext, active_flow_entry};
-    use crate::throughput_tracker::{replace_raw_throughput_for_test, RawThroughputTestEntry};
     use crate::throughput_tracker::flow_data::{
         FlowbeeEffectiveDirection, RttBuffer, RttData, replace_active_flows_for_test,
         replace_active_flows_live_for_test,
     };
+    use crate::throughput_tracker::{RawThroughputTestEntry, replace_raw_throughput_for_test};
     use lqos_config::ShapedDevice;
-    use lqos_utils::units::DownUpOrder;
     use lqos_utils::hash_to_i64;
+    use lqos_utils::units::DownUpOrder;
     use std::net::Ipv4Addr;
 
     #[test]
@@ -2527,5 +2508,78 @@ mod tests {
         .expect("legacy flow snapshot should deserialize");
 
         assert_eq!(decoded.age_nanos_wire, 1_000_000_000);
+    }
+
+    #[test]
+    fn license_message_reports_the_host_hardware_pair() {
+        let mut config = lqos_config::Config::default();
+        config.long_term_stats.license_key =
+            Some("11111111-2222-3333-4444-555555555555".to_string());
+        let expected =
+            lqos_config::hardware_fingerprint().map(lqos_config::HardwareFingerprint::wire_parts);
+
+        match license_message(&config).expect("a valid license key must build a License message") {
+            messages::WsMessage::License {
+                hardware_id,
+                provenance,
+                ..
+            } => {
+                match expected {
+                    Some((id, source)) => {
+                        assert_eq!(hardware_id.as_deref(), Some(id.as_str()));
+                        assert_eq!(provenance.as_deref(), Some(source.as_str()));
+                    }
+                    None => {
+                        assert_eq!(hardware_id, None, "a host with no fingerprint sends no id");
+                        assert_eq!(
+                            provenance, None,
+                            "a host with no fingerprint sends no source"
+                        );
+                    }
+                }
+                // The builder must never split the pair: id and provenance are
+                // both present or both absent.
+                assert_eq!(
+                    hardware_id.is_some(),
+                    provenance.is_some(),
+                    "hardware_id and provenance must be produced together"
+                );
+            }
+            other => panic!("unexpected license message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn license_message_reports_the_build_shaper_version() {
+        let mut config = lqos_config::Config::default();
+        config.long_term_stats.license_key =
+            Some("11111111-2222-3333-4444-555555555555".to_string());
+
+        match license_message(&config).expect("a valid license key must build a License message") {
+            messages::WsMessage::License { shaper_version, .. } => {
+                // The sign-up start request reuses this same helper; keep the
+                // one source of truth for what version the shaper claims.
+                assert_eq!(shaper_version, current_shaper_version());
+            }
+            other => panic!("unexpected license message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn license_message_rejects_missing_and_malformed_keys() {
+        let mut config = lqos_config::Config::default();
+        config.long_term_stats.license_key = None;
+        assert!(
+            license_message(&config).is_err(),
+            "a missing license key must not build a License message"
+        );
+
+        for malformed in ["", "   ", "not-a-uuid", "1111111122223333444455555555555"] {
+            config.long_term_stats.license_key = Some(malformed.to_string());
+            assert!(
+                license_message(&config).is_err(),
+                "license key {malformed:?} must be rejected"
+            );
+        }
     }
 }

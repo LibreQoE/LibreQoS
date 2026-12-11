@@ -170,7 +170,30 @@ pub fn rebuild_circuit_live_snapshot() -> Arc<CircuitLiveSnapshot> {
 
         let mut finalized: FxHashMap<String, CircuitLiveRollup> = FxHashMap::default();
         for (circuit_id, live) in snapshot.by_circuit_id.iter() {
-            let acc = by_circuit_id.remove(circuit_id).unwrap_or_default();
+            // `lqos-74t.219` follow-up: a tunnel-only circuit has no `by_ip`
+            // row (no catalog IP), but the catalog still carries its plan and
+            // device identity by circuit id. Rate stays `live` (by_circuit_id).
+            let acc = match by_circuit_id.remove(circuit_id) {
+                Some(acc) => acc,
+                None => {
+                    let mut acc = CircuitAccumulator::default();
+                    if let Some(device) = lqos_network_devices::shaped_devices_catalog()
+                        .devices_for_circuit_id(circuit_id)
+                        .into_iter()
+                        .next()
+                    {
+                        acc.circuit_hash = Some(device.circuit_hash);
+                        acc.circuit_name = device.circuit_name.clone();
+                        acc.parent_node = device.parent_node.clone();
+                        if !device.device_name.trim().is_empty() {
+                            acc.device_names.insert(device.device_name.clone());
+                        }
+                        acc.plan_mbps.down = device.download_max_mbps;
+                        acc.plan_mbps.up = device.upload_max_mbps;
+                    }
+                    acc
+                }
+            };
             let parent_node = super::effective_parent_for_circuit(circuit_id)
                 .map(|parent| parent.name)
                 .filter(|name| !name.trim().is_empty())

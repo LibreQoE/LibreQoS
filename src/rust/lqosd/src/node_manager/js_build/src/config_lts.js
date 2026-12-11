@@ -9,11 +9,18 @@ import {
     validateLocalApiKeyName,
 } from "./config/local_api_token";
 import {t, tHtml} from "./i18n/index.js";
-import {formatMappedCircuitLimit, renderAvailabilityAlert} from "./config/license_availability.mjs";
+import {
+    copyHardwareId,
+    formatMappedCircuitLimit,
+    renderAvailabilityAlert,
+    renderHardwareId,
+} from "./config/license_availability.mjs";
 
 const licenseKeyInput = document.getElementById("licenseKey");
 const toggleLicenseKeyButton = document.getElementById("toggleLicenseKey");
 const clearLicenseKeyButton = document.getElementById("clearLicenseKey");
+const hardwareIdValueInput = document.getElementById("hardwareIdValue");
+const copyHardwareIdButton = document.getElementById("copyHardwareId");
 const localApiKeyModalElement = document.getElementById("localApiKeyModal");
 const localApiKeyNameInput = document.getElementById("localApiKeyName");
 const newLocalApiKeyInput = document.getElementById("newLocalApiKey");
@@ -357,6 +364,12 @@ function renderAvailability(capabilities) {
     document.getElementById("mappedCircuitLimit").textContent = formatMappedCircuitLimit(
         capabilities.mapped_circuit_limit,
     );
+    renderHardwareId(
+        document.getElementById("hardwareIdRow"),
+        hardwareIdValueInput,
+        copyHardwareIdButton,
+        capabilities,
+    );
 
     renderCapabilityBadges(capabilities);
 
@@ -459,6 +472,14 @@ function wireActions() {
             copyStatus.textContent = "";
             alert(error instanceof Error ? error.message : t("config.lts.api_key.copy_failed"));
         }
+    });
+    copyHardwareIdButton.addEventListener("click", async () => {
+        const failure = await copyHardwareId({
+            input: hardwareIdValueInput,
+            button: copyHardwareIdButton,
+            status: document.getElementById("hardwareIdCopyStatus"),
+        });
+        if (failure) alert(failure);
     });
     const removeLegacyButton = document.getElementById("removeLegacyLocalApiKey");
     removeLegacyButton.addEventListener("click", () => removeLegacyLocalApiKey(removeLegacyButton));

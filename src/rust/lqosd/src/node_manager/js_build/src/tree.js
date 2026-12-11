@@ -46,6 +46,8 @@ var subscribed = false;
 var expandedNodes = new Set();
 var childrenByParentId = new Map();
 var stormguardNodes = new Set();
+var acmSharedNodes = new Set();
+var acmActiveLanesByNode = new Map();
 var stormguardDebugBySite = new Map();
 var stormguardRuntime = normalizeStormguardRuntime(null);
 var stormguardDirection = "download";
@@ -536,6 +538,29 @@ function isStormguardNode(node) {
     return node && typeof node.name === "string" && stormguardNodes.has(node.name);
 }
 
+function isAcmSharedNode(node) {
+    return node && typeof node.name === "string" && acmSharedNodes.has(node.name);
+}
+
+function acmActiveLaneCountForNode(node) {
+    if (!node || typeof node.name !== "string") {
+        return 0;
+    }
+    return acmActiveLanesByNode.get(node.name) ?? 0;
+}
+
+function sameNumberMap(a, b) {
+    if (a.size !== b.size) {
+        return false;
+    }
+    for (const [key, value] of a.entries()) {
+        if (b.get(key) !== value) {
+            return false;
+        }
+    }
+    return true;
+}
+
 function renderHeaderStatusIcons(node) {
     const target = document.getElementById("nodeStateBadges");
     if (!target) {
@@ -550,6 +575,21 @@ function renderHeaderStatusIcons(node) {
             "fa-cloud-bolt",
             "text-primary",
             t("tree.stormguard.managed_node")
+        ));
+    }
+    if (isAcmSharedNode(node)) {
+        target.appendChild(buildStatusIcon(
+            "fa-triangle-exclamation",
+            "text-warning",
+            t("tree.acm.shared_node_active")
+        ));
+    }
+    const laneCount = acmActiveLaneCountForNode(node);
+    if (laneCount > 0) {
+        target.appendChild(buildStatusIcon(
+            "fa-road",
+            "text-info",
+            t("tree.acm.active_lanes_node", {count: laneCount})
         ));
     }
     enableTooltipsWithin(target);
@@ -1426,7 +1466,6 @@ async function clearNodeRateOverride() {
     }
 }
 
-
 function formatQooScore(score0to100, fallback = "-") {
     if (score0to100 === null || score0to100 === undefined) {
         return fallback;
@@ -1580,7 +1619,7 @@ function getInitialTree() {
 
         if (!subscribed) {
             subscribeWS(
-                ["NetworkTree", "StormguardStatus", "StormguardDebug", "StormguardRuntime"],
+                ["NetworkTree", "StormguardStatus", "StormguardDebug", "StormguardRuntime", "AcmV2Summary"],
                 onMessage,
             );
             subscribed = true;
@@ -1692,6 +1731,23 @@ function buildRow(i, depth=0) {
         t("tree.stormguard.active"),
         t("tree.stormguard.inactive"),
     ));
+    if (isAcmSharedNode(node)) {
+        statusWrap.appendChild(buildTreeRowStatusIcon(
+            "fa-triangle-exclamation",
+            true,
+            t("tree.acm.shared_node_active"),
+            t("tree.acm.shared_node_active"),
+        ));
+    }
+    const rowLaneCount = acmActiveLaneCountForNode(node);
+    if (rowLaneCount > 0) {
+        statusWrap.appendChild(buildTreeRowStatusIcon(
+            "fa-road",
+            true,
+            t("tree.acm.active_lanes_node", {count: rowLaneCount}),
+            t("tree.acm.active_lanes_node", {count: rowLaneCount}),
+        ));
+    }
     nameWrap.appendChild(statusWrap);
     col.appendChild(nameWrap);
     row.appendChild(col);
@@ -2114,6 +2170,34 @@ function stormguardRuntimeUpdate(msg) {
     renderTreeStormguard();
 }
 
+function acmV2SummaryUpdate(msg) {
+    const data = msg?.data ?? {};
+    const nextShared = new Set();
+    const sharedRows = Array.isArray(data.shared_nodes) ? data.shared_nodes : [];
+    for (const entry of sharedRows) {
+        if (typeof entry?.node_name === "string" && entry.node_name.length > 0) {
+            nextShared.add(entry.node_name);
+        }
+    }
+    const nextLanes = new Map();
+    const laneRows = Array.isArray(data.active_lanes) ? data.active_lanes : [];
+    for (const entry of laneRows) {
+        const parentName = entry?.parent_node;
+        if (typeof parentName === "string" && parentName.length > 0) {
+            nextLanes.set(parentName, (nextLanes.get(parentName) ?? 0) + 1);
+        }
+    }
+    if (sameStringSet(acmSharedNodes, nextShared) && sameNumberMap(acmActiveLanesByNode, nextLanes)) {
+        return;
+    }
+    acmSharedNodes = nextShared;
+    acmActiveLanesByNode = nextLanes;
+    if (tree && tree[parent] !== undefined) {
+        fillHeader(tree[parent][1]);
+        renderTree();
+    }
+}
+
 function onMessage(msg) {
     if (msg.event === "NetworkTree") {
         treeUpdate(msg);
@@ -2123,6 +2207,8 @@ function onMessage(msg) {
         stormguardDebugUpdate(msg);
     } else if (msg.event === "StormguardRuntime") {
         stormguardRuntimeUpdate(msg);
+    } else if (msg.event === "AcmV2Summary") {
+        acmV2SummaryUpdate(msg);
     }
 }
 

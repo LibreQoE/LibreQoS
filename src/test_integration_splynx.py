@@ -4,6 +4,7 @@ import io
 import sys
 import types
 import unittest
+from unittest import mock
 
 
 def install_splynx_stubs():
@@ -386,6 +387,486 @@ class TestIntegrationSplynxStableIds(unittest.TestCase):
         )
         self.assertEqual(parent_node_id, "20")
         self.assertEqual(assignment_method, "sector_id")
+
+
+class TestIntegrationSplynxFupRates(unittest.TestCase):
+    def test_fup_compiler_maps_service_ids(self):
+        with mock.patch.object(
+            integrationSplynx,
+            "splynx_request",
+            return_value=[
+                {
+                    "service_id": 93,
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                }
+            ],
+        ):
+            rows = integrationSplynx.getFupCompiler({})
+
+        self.assertIn("93", rows)
+        self.assertEqual(rows["93"]["current_download_speed"], 4000)
+
+    def test_fup_compiler_falls_back_on_request_error(self):
+        with mock.patch.object(
+            integrationSplynx,
+            "splynx_request",
+            side_effect=RuntimeError("403 Forbidden"),
+        ):
+            rows = integrationSplynx.getFupCompiler({})
+
+        self.assertEqual(rows, {})
+
+    def test_fup_compiler_falls_back_on_unexpected_response(self):
+        with mock.patch.object(
+            integrationSplynx,
+            "splynx_request",
+            return_value={"error": "Forbidden"},
+        ):
+            rows = integrationSplynx.getFupCompiler({})
+
+        self.assertEqual(rows, {})
+
+    def test_build_fup_rate_overrides_reduces_rate(self):
+        download, upload = integrationSplynx.buildFupRateOverrides(
+            [{"id": 93, "status": "active", "tariff_id": 32}],
+            {
+                "93": {
+                    "service_id": 93,
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                }
+            },
+            {32: 8000.0},
+            {32: 1000.0},
+        )
+
+        self.assertAlmostEqual(download["93"], 4.0)
+        self.assertAlmostEqual(upload["93"], 0.5)
+
+    def test_build_fup_rate_overrides_keeps_equal_base_rate(self):
+        download, upload = integrationSplynx.buildFupRateOverrides(
+            [{"id": 93, "status": "active", "tariff_id": 32}],
+            {
+                "93": {
+                    "service_id": 93,
+                    "current_download_speed": 8000,
+                    "current_upload_speed": 1000,
+                }
+            },
+            {32: 8000.0},
+            {32: 1000.0},
+        )
+
+        self.assertEqual(download, {})
+        self.assertEqual(upload, {})
+
+    def test_build_fup_rate_overrides_keeps_cap_increase(self):
+        download, upload = integrationSplynx.buildFupRateOverrides(
+            [{"id": 93, "status": "active", "tariff_id": 32}],
+            {
+                "93": {
+                    "service_id": 93,
+                    "current_download_speed": 10000,
+                    "current_upload_speed": 1200,
+                }
+            },
+            {32: 8000.0},
+            {32: 1000.0},
+        )
+
+        self.assertAlmostEqual(download["93"], 10.0)
+        self.assertAlmostEqual(upload["93"], 1.2)
+
+    def test_build_fup_rate_overrides_skips_blocked_and_inactive(self):
+        download, upload = integrationSplynx.buildFupRateOverrides(
+            [
+                {"id": 93, "status": "active", "tariff_id": 32},
+                {"id": 94, "status": "active", "tariff_id": 32},
+                {"id": 95, "status": "stopped", "tariff_id": 32},
+            ],
+            {
+                "93": {
+                    "service_id": 93,
+                    "blocked": 1,
+                    "current_download_speed": 0,
+                    "current_upload_speed": 0,
+                },
+                "94": {
+                    "service_id": 94,
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                },
+                "95": {
+                    "service_id": 95,
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                },
+            },
+            {32: 8000.0},
+            {32: 1000.0},
+        )
+
+        self.assertNotIn("93", download)
+        self.assertNotIn("95", download)
+        self.assertIn("94", download)
+
+    def test_build_fup_rate_overrides_skips_malformed_row(self):
+        download, upload = integrationSplynx.buildFupRateOverrides(
+            [
+                {"id": 93, "status": "active", "tariff_id": 32},
+                {"id": 94, "status": "active", "tariff_id": 32},
+                {"id": 96, "status": "active", "tariff_id": 32},
+            ],
+            {
+                "93": {
+                    "service_id": 93,
+                    "blocked": "true",
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                },
+                "94": {
+                    "service_id": 94,
+                    "current_download_speed": "fast",
+                    "current_upload_speed": 500,
+                },
+                "96": {"service_id": 96},
+            },
+            {32: 8000.0},
+            {32: 1000.0},
+        )
+
+        self.assertEqual(download, {})
+        self.assertEqual(upload, {})
+
+    def test_create_client_and_device_uses_fup_override(self):
+        net = integrationCommon.NetworkGraph()
+        integrationSplynx.createClientAndDevice(
+            net,
+            serviceItem={
+                "id": 93,
+                "customer_id": 29547,
+                "tariff_id": 32,
+                "mac": "2CC81BBDC9AB",
+            },
+            cust_id_to_name={29547: "Customer"},
+            downloadForTariffID={32: 8.0},
+            uploadForTariffID={32: 1.0},
+            parent_node_id=None,
+            ipv4_list=["192.0.2.1"],
+            ipv6_list=[],
+            downloadForServiceID={"93": 4.0},
+            uploadForServiceID={"93": 0.5},
+        )
+
+        self.assertEqual(net.nodes[1].downloadMbps, 4.0)
+        self.assertEqual(net.nodes[1].uploadMbps, 0.5)
+
+    def test_online_fallback_uses_fup_override(self):
+        net = integrationCommon.NetworkGraph()
+        matched = integrationSplynx.create_devices_from_online_for_unhandled_services(
+            net,
+            allServices=[
+                {
+                    "id": 93,
+                    "customer_id": 29547,
+                    "status": "active",
+                    "tariff_id": 32,
+                    "mac": "2CC81BBDC9AB",
+                }
+            ],
+            service_ids_handled=[],
+            customersOnline=[
+                {
+                    "service_id": 93,
+                    "ipv4": "192.0.2.1",
+                    "ipv6": "",
+                }
+            ],
+            cust_id_to_name={29547: "Customer"},
+            downloadForTariffID={32: 8.0},
+            uploadForTariffID={32: 1.0},
+            allocated_ipv4s={},
+            allocated_ipv6s={},
+            parent_selector=lambda service: "ap_1",
+            device_by_service_id={},
+            downloadForServiceID={"93": 4.0},
+            uploadForServiceID={"93": 0.5},
+        )
+
+        self.assertEqual(matched, 1)
+        self.assertEqual(net.nodes[1].downloadMbps, 4.0)
+        self.assertEqual(net.nodes[1].uploadMbps, 0.5)
+
+    def _run_flat_pipeline(
+        self, tariff, services, fup, customers=None, online=None, return_all=False
+    ):
+        if customers is None:
+            customers = [{"id": 29547, "name": "Customer"}]
+        if online is None:
+            online = []
+
+        def fake_request(target, headers):
+            if target == "admin/tariffs/internet":
+                return tariff
+            if target == "admin/customers/customer":
+                return customers
+            if target == "admin/customers/customers-online":
+                return online
+            if target.startswith("admin/customers/customer/0/internet-services"):
+                return services
+            if target == "admin/fup/compiler":
+                return fup
+            raise AssertionError(f"unexpected Splynx target: {target}")
+
+        captured = {}
+
+        def capture(self, source, compile_mode):
+            captured["nodes"] = list(self.nodes)
+
+        with mock.patch.object(
+            integrationSplynx, "splynx_request", side_effect=fake_request
+        ), mock.patch.object(
+            integrationCommon.NetworkGraph, "materializeCompiledTopology", capture
+        ):
+            integrationSplynx.run_splynx_pipeline("flat")
+
+        if return_all:
+            return captured["nodes"]
+        return [
+            node
+            for node in captured["nodes"]
+            if node.type == integrationCommon.NodeType.client
+        ]
+
+    @staticmethod
+    def _service(service_id, ipv4, tariff_id=32, customer_id=29547):
+        return {
+            "id": service_id,
+            "customer_id": customer_id,
+            "tariff_id": tariff_id,
+            "status": "active",
+            "mac": "2CC81BBDC9AB",
+            "ipv4": ipv4,
+            "ipv6": "",
+        }
+
+    def test_pipeline_uses_fup_compiler_rate(self):
+        clients = self._run_flat_pipeline(
+            tariff=[{"id": 32, "speed_download": 8000, "speed_upload": 1000}],
+            services=[self._service(93, "192.0.2.1/32")],
+            fup=[
+                {
+                    "service_id": 93,
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                    "blocked": 0,
+                }
+            ],
+        )
+
+        self.assertEqual(len(clients), 1)
+        self.assertAlmostEqual(clients[0].downloadMbps, 4.0)
+        self.assertAlmostEqual(clients[0].uploadMbps, 0.5)
+
+    def test_pipeline_preserves_burst_when_fup_rate_equals_base(self):
+        clients = self._run_flat_pipeline(
+            tariff=[
+                {
+                    "id": 32,
+                    "speed_download": 8000,
+                    "speed_upload": 1000,
+                    "burst_limit_fixed_down": 12000,
+                    "burst_limit_fixed_up": 1500,
+                }
+            ],
+            services=[self._service(93, "192.0.2.1/32")],
+            fup=[
+                {
+                    "service_id": 93,
+                    "current_download_speed": 8000,
+                    "current_upload_speed": 1000,
+                    "blocked": 0,
+                }
+            ],
+        )
+
+        self.assertEqual(len(clients), 1)
+        self.assertAlmostEqual(clients[0].downloadMbps, 12.0)
+        self.assertAlmostEqual(clients[0].uploadMbps, 1.5)
+
+    def test_pipeline_fup_reduction_wins_over_burst(self):
+        clients = self._run_flat_pipeline(
+            tariff=[
+                {
+                    "id": 32,
+                    "speed_download": 8000,
+                    "speed_upload": 1000,
+                    "burst_limit_fixed_down": 12000,
+                    "burst_limit_fixed_up": 1500,
+                }
+            ],
+            services=[self._service(93, "192.0.2.1/32")],
+            fup=[
+                {
+                    "service_id": 93,
+                    "current_download_speed": 4000,
+                    "current_upload_speed": 500,
+                    "blocked": 0,
+                }
+            ],
+        )
+
+        self.assertEqual(len(clients), 1)
+        self.assertAlmostEqual(clients[0].downloadMbps, 4.0)
+        self.assertAlmostEqual(clients[0].uploadMbps, 0.5)
+
+    def test_filter_drops_services_owned_by_suspended_customers(self):
+        kept, dropped = integrationSplynx.filter_services_for_shapeable_customers(
+            allServices=[
+                {"id": 1, "customer_id": 10},
+                {"id": 2, "customer_id": 11},
+                {"id": 3, "customer_id": 12},
+                {"id": 4, "customer_id": 99},
+            ],
+            customers=[
+                {"id": 10, "status": "blocked"},
+                {"id": 11, "status": "disabled"},
+                {"id": 12, "status": "active"},
+            ],
+        )
+
+        self.assertEqual([service["id"] for service in kept], [3, 4])
+        self.assertEqual(dropped, 2)
+
+    def test_pipeline_excludes_blocked_customer_before_ip_allocation(self):
+        nodes = self._run_flat_pipeline(
+            tariff=[{"id": 32, "speed_download": 8000, "speed_upload": 1000}],
+            services=[
+                self._service(90, "10.200.105.253", customer_id=1),
+                self._service(93, "10.200.105.253", customer_id=2),
+            ],
+            fup=[],
+            customers=[
+                {"id": 1, "name": "Suspended", "status": "blocked"},
+                {"id": 2, "name": "Live", "status": "active"},
+            ],
+            return_all=True,
+        )
+
+        clients = [
+            node for node in nodes
+            if node.type == integrationCommon.NodeType.client
+        ]
+        devices = [
+            node for node in nodes
+            if node.type == integrationCommon.NodeType.device
+        ]
+        self.assertEqual([client.id for client in clients], [93])
+        self.assertEqual([device.ipv4 for device in devices], [["10.200.105.253"]])
+
+    def test_pipeline_excludes_blocked_customer_from_online_fallback(self):
+        nodes = self._run_flat_pipeline(
+            tariff=[{"id": 32, "speed_download": 8000, "speed_upload": 1000}],
+            services=[
+                self._service(90, "", customer_id=1),
+                self._service(93, "", customer_id=2),
+            ],
+            fup=[],
+            customers=[
+                {"id": 1, "name": "Suspended", "status": "blocked"},
+                {"id": 2, "name": "Live", "status": "active"},
+            ],
+            online=[
+                {"service_id": 90, "ipv4": "10.200.99.56", "ipv6": ""},
+                {"service_id": 93, "ipv4": "10.200.99.56", "ipv6": ""},
+            ],
+            return_all=True,
+        )
+
+        clients = [
+            node for node in nodes
+            if node.type == integrationCommon.NodeType.client
+        ]
+        devices = [
+            node for node in nodes
+            if node.type == integrationCommon.NodeType.device
+        ]
+        self.assertEqual([client.id for client in clients], [93])
+        self.assertEqual([device.ipv4 for device in devices], [["10.200.99.56"]])
+
+    def test_online_fallback_skips_ips_already_allocated(self):
+        net = integrationCommon.NetworkGraph()
+        matched = integrationSplynx.create_devices_from_online_for_unhandled_services(
+            net,
+            allServices=[
+                {
+                    "id": 93,
+                    "customer_id": 29547,
+                    "status": "active",
+                    "tariff_id": 32,
+                    "mac": "",
+                }
+            ],
+            service_ids_handled=[],
+            customersOnline=[
+                {"service_id": 93, "ipv4": "192.0.2.1", "ipv6": ""}
+            ],
+            cust_id_to_name={29547: "Customer"},
+            downloadForTariffID={32: 8.0},
+            uploadForTariffID={32: 1.0},
+            allocated_ipv4s={"192.0.2.1": True},
+            allocated_ipv6s={},
+            parent_selector=lambda service: "ap_1",
+        )
+
+        devices = [
+            node for node in net.nodes
+            if node.type == integrationCommon.NodeType.device
+        ]
+        self.assertEqual(matched, 0)
+        self.assertEqual(devices, [])
+
+    def test_online_fallback_deduplicates_across_services(self):
+        net = integrationCommon.NetworkGraph()
+        matched = integrationSplynx.create_devices_from_online_for_unhandled_services(
+            net,
+            allServices=[
+                {
+                    "id": 93,
+                    "customer_id": 29547,
+                    "status": "active",
+                    "tariff_id": 32,
+                    "mac": "",
+                },
+                {
+                    "id": 94,
+                    "customer_id": 29547,
+                    "status": "active",
+                    "tariff_id": 32,
+                    "mac": "",
+                },
+            ],
+            service_ids_handled=[],
+            customersOnline=[
+                {"service_id": 93, "ipv4": "192.0.2.1", "ipv6": ""},
+                {"service_id": 94, "ipv4": "192.0.2.1", "ipv6": ""},
+            ],
+            cust_id_to_name={29547: "Customer"},
+            downloadForTariffID={32: 8.0},
+            uploadForTariffID={32: 1.0},
+            allocated_ipv4s={},
+            allocated_ipv6s={},
+            parent_selector=lambda service: "ap_1",
+        )
+
+        devices = [
+            node for node in net.nodes
+            if node.type == integrationCommon.NodeType.device
+        ]
+        self.assertEqual(matched, 1)
+        self.assertEqual(len(devices), 1)
+        self.assertEqual(devices[0].ipv4, ["192.0.2.1"])
 
 
 if __name__ == "__main__":

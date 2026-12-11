@@ -1351,6 +1351,7 @@ fn overrides_circuit_adjustments(py: Python<'_>) -> PyResult<Vec<PyObject>> {
                 max_download_bandwidth,
                 min_upload_bandwidth,
                 max_upload_bandwidth,
+                ..
             } => {
                 d.set_item("type", "circuit_adjust_speed")?;
                 d.set_item("circuit_id", circuit_id.clone())?;
@@ -1461,6 +1462,7 @@ fn overrides_circuit_adjustments_effective(py: Python<'_>) -> PyResult<Vec<PyObj
                 max_download_bandwidth,
                 min_upload_bandwidth,
                 max_upload_bandwidth,
+                ..
             } => {
                 d.set_item("type", "circuit_adjust_speed")?;
                 d.set_item("circuit_id", circuit_id.clone())?;
@@ -1570,6 +1572,7 @@ fn circuit_adjustments_to_py(
                 max_download_bandwidth,
                 min_upload_bandwidth,
                 max_upload_bandwidth,
+                ..
             } => {
                 d.set_item("type", "circuit_adjust_speed")?;
                 d.set_item("circuit_id", circuit_id.clone())?;

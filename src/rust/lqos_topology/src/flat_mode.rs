@@ -165,6 +165,27 @@ fn runtime_flat_bucket_network(config: &Config) -> Value {
     Value::Object(root)
 }
 
+/// Stable 64-bit FNV-1a hash + splitmix64 finalizer for flat-mode bucket
+/// placement when `use_binpacking = false`.
+///
+/// Deterministic across compiles/restarts and independent of `BTreeMap` sort
+/// order, so adding or removing a circuit never shifts surviving circuits into
+/// different `libreqos:generated:flat:bucket:<k>` nodes. The splitmix64
+/// finalizer eliminates raw FNV-1a's low-bit parity correlation on short ASCII
+/// suffixes (e.g. `c0, c2, c4` at `bucket_count = 2`).
+fn stable_flat_bucket_hash(circuit_id: &str) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in circuit_id.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash ^= hash >> 30;
+    hash = hash.wrapping_mul(0xbf58476d1ce4e5b9);
+    hash ^= hash >> 27;
+    hash = hash.wrapping_mul(0x94d049bb133111eb);
+    hash ^ (hash >> 31)
+}
+
 fn build_flat_bucket_assignments(
     config: &Config,
     devices: &[lqos_config::ShapedDevice],
@@ -182,6 +203,27 @@ fn build_flat_bucket_assignments(
         .enumerate()
         .map(|(index, name)| (name.clone(), runtime_flat_bucket_id(index)))
         .collect::<HashMap<_, _>>();
+    let previous_assignments = previous_flat_bucket_assignments(config, &bucket_names);
+
+    if !config.queues.use_binpacking {
+        let mut assignments = HashMap::new();
+        for device in devices {
+            if assignments.contains_key(&device.circuit_id) {
+                continue;
+            }
+            let bucket_name = previous_assignments
+                .get(&device.circuit_id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    let index = (stable_flat_bucket_hash(&device.circuit_id) as usize) % bucket_count;
+                    bucket_names[index].clone()
+                });
+            if let Some(bucket_id) = bucket_ids_by_name.get(&bucket_name) {
+                assignments.insert(device.circuit_id.clone(), (bucket_id.clone(), bucket_name));
+            }
+        }
+        return assignments;
+    }
 
     let mut item_weights = BTreeMap::<String, f64>::new();
     for device in devices {
@@ -205,16 +247,6 @@ fn build_flat_bucket_assignments(
         .into_iter()
         .map(|(id, weight)| TopLevelPlannerItem { id, weight })
         .collect::<Vec<_>>();
-    let previous_assignments = if config.queues.use_binpacking {
-        previous_flat_bucket_assignments(config, &bucket_names)
-    } else {
-        BTreeMap::new()
-    };
-    let planner_mode = if config.queues.use_binpacking {
-        TopLevelPlannerMode::StableGreedy
-    } else {
-        TopLevelPlannerMode::RoundRobin
-    };
     let planner = plan_top_level_assignments(
         &items,
         &bucket_names,
@@ -224,7 +256,7 @@ fn build_flat_bucket_assignments(
             .map(|timestamp| timestamp as f64)
             .unwrap_or(0.0),
         &TopLevelPlannerParams {
-            mode: planner_mode,
+            mode: TopLevelPlannerMode::StableGreedy,
             hysteresis_threshold: 0.03,
             cooldown_seconds: 0.0,
             move_budget_per_run: 1,

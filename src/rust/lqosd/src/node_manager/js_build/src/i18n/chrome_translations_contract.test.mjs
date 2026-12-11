@@ -43,7 +43,9 @@ const RENDERED_KEYS = [
     "common.reload.confirm",
     "common.reload.resyncing",
     "common.reload.failed",
-    "common.reload.saving_queue_mode",
+    "queue_mode.saved_restart_required",
+    "common.nav.queue_mode_summary",
+    "common.nav.queue_mode_restart_required",
 ];
 
 // Rendered by the shell markup: the Display switches' tooltips and labels, the

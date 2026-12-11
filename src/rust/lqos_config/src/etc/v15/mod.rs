@@ -3,7 +3,7 @@
 mod top_config;
 pub use top_config::Config;
 pub use top_config::RttThresholds;
-pub use top_config::{SslConfig, normalize_external_hostname};
+pub use top_config::{BlockedPrefix, SslConfig, normalize_external_hostname, parse_blocked_prefix};
 mod ap_polling;
 pub use ap_polling::{ApPollingConfig, ApPollingMode};
 mod bridge;

@@ -43,12 +43,14 @@ members = [
     "lqos_overrides", # A CLI tool and library for unifying the override system and allowing API support for changing network.json and ShapedDevices.csv
     "lqos_topology", # Shared topology runtime domain logic and health/effective-state helper.
     "lqos_dataplane_types", # Shared lqosd<->bridge dataplane transaction schema (the wire contract).
+    "libreqos_hardware", # Shared hardware fingerprint + licence grant policy (lqos_config and bridge_rs).
     "lqos_topology_compile", # Shared topology compilation and mode projection layer.
     "lqos_support_tool", # Support/sanity-check CLI for gathering and submitting support dumps.
     "lqos_netplan_helper", # Managed netplan inspection/transaction helper.
     "lqos_preflight", # The v2->v3 pre-install qualification core (pure, shared by the standalone checker + the deb preinst).
     "lqos_api", # Node API library (GPL-2.0-only), mounted by lqosd at /api/v3.
     "dudarchy_poller", # Vendored dudarchy poller library (GPL-2.0-only; see its README).
+    "lqos_mcp", # Read-only MCP server, mounted by lqosd beside /api/v3.
 ]
 
 # The API smoke-test CLI is a standalone package with its own lockfile.

@@ -1,0 +1,29 @@
+[package]
+name = "lqos_mcp"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+
+[dependencies]
+axum = { version = "0.8.9" }
+lqos_api = { path = "../lqos_api" }
+percent-encoding = "2"
+rmcp = { version = "=3.11.0", default-features = false, features = [
+    "macros",
+    "schemars",
+    "server",
+    "transport-streamable-http-server",
+] }
+schemars = "=1.2.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+lqos_config = { path = "../lqos_config" }
+reqwest = { version = "0.13", default-features = false }
+rmcp = { version = "=3.11.0", default-features = false, features = [
+    "client",
+    "transport-streamable-http-client-reqwest",
+] }
+tokio = { version = "1", features = ["full"] }

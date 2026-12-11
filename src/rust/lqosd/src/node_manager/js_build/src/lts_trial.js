@@ -249,8 +249,6 @@ async function fetchCircuitCount() {
             $('#circuitState').text(isConfigured
                 ? tn("trial.count.configured_circuits", displayCount)
                 : tn("trial.count.active_circuits", displayCount));
-            const monthlyPrice = (displayCount * 0.30).toFixed(2);
-            $('#monthlyPrice').text(monthlyPrice);
             $('#circuitCount').fadeIn();
         }
     } catch (error) {
@@ -261,7 +259,7 @@ async function fetchCircuitCount() {
 
 // Show/hide sections
 function showSection(sectionId) {
-    const sections = ['teaserSection', 'licenseKeySection', 'licenseRecoverySection', 'signupSection', 'successSection'];
+    const sections = ['optionsSection', 'licenseKeySection', 'licenseRecoverySection', 'signupSection', 'successSection'];
     sections.forEach(id => {
         $(`#${id}`).hide();
     });
@@ -350,19 +348,21 @@ function attachEventHandlers() {
         trackingImg.src = getLtsUrl('signupPing') + '?t=' + Date.now() + '&type=existing';
         showSection('licenseKeySection');
     });
-    $('#btnNewCustomer').on('click', () => {
+    // Every purchase path funnels into the Insight sign-up, so one class owns it.
+    // translatable: false — ".js-start-trial" is a DOM selector
+    $('.js-start-trial').on('click', () => {
         // Analytics tracking for new customer path
         const trackingImg = new Image();
         // translatable: false — "&type=new" is a query-string parameter the signup ping records
         trackingImg.src = getLtsUrl('signupPing') + '?t=' + Date.now() + '&type=new';
         redirectToTrialSetup();
     });
-    $('#btnBackFromLicense').on('click', () => showSection('teaserSection'));
-    $('#btnBackFromSignup').on('click', () => showSection('teaserSection'));
+    $('#btnBackFromLicense').on('click', () => showSection('optionsSection'));
+    $('#btnBackFromSignup').on('click', () => showSection('optionsSection'));
     $('#btnForgotLicense').on('click', () => showSection('licenseRecoverySection'));
     $('#btnBackFromRecovery').on('click', () => showSection('licenseKeySection'));
     $('#btnDashboard').on('click', () => window.location.href = '/');
-    
+
     // License key form
     $('#licenseKeyForm').on('submit', async function(e) {
         e.preventDefault();

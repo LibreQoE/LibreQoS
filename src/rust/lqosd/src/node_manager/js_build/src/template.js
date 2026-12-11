@@ -42,6 +42,9 @@ let schedulerModalRequestInFlight = false;
 let schedulerModalInstance = null;
 let cachedSchedulerDetailsData = null;
 let cachedQueueModeConfig = null;
+// True while a queue-mode save is in flight, so a health poll re-render cannot
+// re-enable the buttons mid-write.
+let queueModeBusy = false;
 
 function schedulerProgressSummary(progress) {
     if (!progress) return "";
@@ -902,6 +905,11 @@ function bridgeHealthDetailText(data) {
 
 function renderBridgeHealthStatus(container, data) {
     lastBridgeHealthData = data || null;
+    // The queue-mode row shows configured vs RUNNING; refresh its summary once
+    // the Supervisor's report (the running source) arrives.
+    if (cachedQueueModeConfig && document.getElementById("observeShapeNav")) {
+        renderQueueModeState(inferQueueMode(cachedQueueModeConfig), queueModeBusy);
+    }
     if (!container) return;
     if (!data) {
         container.classList.add("d-none");
@@ -1099,11 +1107,29 @@ function openSchedulerModal() {
     schedulerModalInstance.show();
 }
 
+function updateVirtualLanesNavBadge(activeCount, enabled) {
+    const badge = document.getElementById("virtualLanesCount");
+    if (!badge) return;
+    const count = Number(activeCount || 0);
+    badge.textContent = String(count);
+    const shouldShow = count > 0 || Boolean(enabled);
+    badge.classList.toggle("d-none", !shouldShow);
+    badge.classList.toggle("lqos-chip-warn", count > 0);
+    badge.classList.toggle("lqos-chip-ok", count === 0);
+}
+
+window.updateVirtualLanesNavBadge = updateVirtualLanesNavBadge;
+
 function getDeviceCounts() {
     listenOnce("DeviceCount", (msg) => {
         if (!msg || !msg.data) return;
         $("#shapedDeviceCount").text(msg.data.shaped_devices);
         $("#unknownIpCount").text(msg.data.unknown_ips);
+        $("#ethernetCapsCount").text(msg.data.ethernet_caps);
+        updateVirtualLanesNavBadge(
+            msg.data.active_virtual_lanes,
+            msg.data.virtual_lanes_enabled,
+        );
     });
     wsClient.send({ DeviceCount: {} });
 }
@@ -1316,7 +1342,24 @@ function inferQueueMode(config) {
     return queues.monitor_only ? "observe" : "shape";
 }
 
+function runningQueueMode() {
+    // The bridge's OWN resolved mode, from the Supervisor health report (the
+    // shell already polls it). Never inferred from the editable lqos.conf.
+    const report = lastBridgeHealthData && lastBridgeHealthData.report
+        ? lastBridgeHealthData.report
+        : null;
+    const mode = report ? String(report.queue_mode || "").trim().toLowerCase() : "";
+    return mode === "observe" || mode === "shape" ? mode : null;
+}
+
+function queueModeLabel(mode) {
+    // The row's label, buttons and value all read from the catalog; the
+    // English text matches the markup the server renders pre-translation.
+    return mode === "observe" ? t("common.nav.observe") : t("common.nav.shape");
+}
+
 function renderQueueModeState(mode, busy = false) {
+    queueModeBusy = busy;
     const nav = document.getElementById("observeShapeNav");
     const observeBtn = document.getElementById("btnQueueModeObserve");
     const shapeBtn = document.getElementById("btnQueueModeShape");
@@ -1328,9 +1371,21 @@ function renderQueueModeState(mode, busy = false) {
     shapeBtn.className = `btn btn-sm ${mode === "shape" ? "btn-success" : "btn-outline-secondary"}`;
     const summary = document.getElementById("queueModeSummary");
     if (summary) {
-        // The row's label, buttons and value all read from the catalog; the
-        // English text matches the markup the server renders pre-translation.
-        summary.textContent = mode === "observe" ? t("common.nav.observe") : t("common.nav.shape");
+        // The buttons reflect the CONFIGURED value; the summary names the
+        // RUNNING value and the restart requirement when they differ. The mode
+        // is resolved at boot, so saving never applies it live.
+        const running = runningQueueMode();
+        if (!running) {
+            summary.textContent = queueModeLabel(mode);
+        } else {
+            summary.textContent = t("common.nav.queue_mode_summary", {
+                configured: queueModeLabel(mode),
+                running: queueModeLabel(running),
+            });
+            if (running !== mode) {
+                summary.textContent += " · " + t("common.nav.queue_mode_restart_required");
+            }
+        }
     }
 }
 
@@ -1376,7 +1431,7 @@ function loadObserveShapeControl() {
     wsClient.send({ AdminCheck: {} });
 }
 
-function saveQueueModeAndReload(nextMode) {
+function saveQueueMode(nextMode) {
     if (!cachedQueueModeConfig || !cachedQueueModeConfig.queues) {
         alert(t("queue_mode.load_failed"));
         return;
@@ -1417,7 +1472,9 @@ function saveQueueModeAndReload(nextMode) {
         }
         cachedQueueModeConfig = updated;
         renderQueueModeState(nextMode, false);
-        triggerReloadLibreQoS(t("common.reload.saving_queue_mode", {mode: nextMode}));
+        // The mode is boot-resolved: saving to lqos.conf does NOT apply it.
+        // Say so plainly; the scheduler reload is not an apply and is not run.
+        alert(t("queue_mode.saved_restart_required"));
     };
     const onError = (msg) => {
         if (done) return;
@@ -1433,10 +1490,10 @@ function saveQueueModeAndReload(nextMode) {
 
 function initObserveShapeToggle() {
     $(document).off("click", "#btnQueueModeObserve").on("click", "#btnQueueModeObserve", () => {
-        saveQueueModeAndReload("observe");
+        saveQueueMode("observe");
     });
     $(document).off("click", "#btnQueueModeShape").on("click", "#btnQueueModeShape", () => {
-        saveQueueModeAndReload("shape");
+        saveQueueMode("shape");
     });
     loadObserveShapeControl();
 }
@@ -1740,6 +1797,39 @@ function initUrgentIssues() {
                 }
                 const list = document.createElement('div');
                 list.className = 'lqos-alert-list';
+                const formatAlertTitle = (code) => {
+                    switch (code) {
+                        case "PLACEMENT_STALE": return t("common.alerts.title.placement_stale");
+                        case "CIRCUIT_BLACKHOLE": return t("common.alerts.title.circuit_blackhole");
+                        case "CIRCUIT_BLACKHOLE_RECOVERED": return t("common.alerts.title.circuit_blackhole_recovered");
+                        case "WORKER_STARVATION": return t("common.alerts.title.worker_starvation");
+                        case "CONTROL_PLANE_CHURN": return t("common.alerts.title.control_plane_churn");
+                        case "OUTAGE_CONTAINMENT_NOT_SPAWNED": return t("common.alerts.title.outage_containment_not_spawned");
+                        case "BRIDGE_PUBLISH_ATTEMPT_EXHAUSTED": return t("common.alerts.title.bridge_publish_attempt_exhausted");
+                        case "BRIDGE_PUBLISH_REJECTED_OBSERVE_MODE": return t("common.alerts.title.bridge_publish_rejected_observe_mode");
+                        case "BRIDGE_PUBLISH_REJECTED": return t("common.alerts.title.bridge_publish_rejected");
+                        case "BRIDGE_REBUILD_REQUIRED": return t("common.alerts.title.bridge_rebuild_required");
+                        case "BRIDGE_BROKER_NOT_SPAWNED": return t("common.alerts.title.bridge_broker_not_spawned");
+                        case "DEFERRED_SITE_CREATE_AGED": return t("common.alerts.title.deferred_site_create_aged");
+                        case "DEFERRED_SITE_RETIRE_AGED": return t("common.alerts.title.deferred_site_retire_aged");
+                        case "BRIDGE_STATE_REPORT_UNAVAILABLE": return t("common.alerts.title.bridge_state_report_unavailable");
+                        case "BRIDGE_SLOT_ORDER_STRAY": return t("common.alerts.title.bridge_slot_order_stray");
+                        case "BRIDGE_SLOT_ORDER_PARADOX": return t("common.alerts.title.bridge_slot_order_paradox");
+                        case "BRIDGE_APPLIED_DIVERGENCE": return t("common.alerts.title.bridge_applied_divergence");
+                        case "BRIDGE_SEAM_REPLACED": return t("common.alerts.title.bridge_seam_replaced");
+                        case "BRIDGE_PROTOCOL_MISMATCH": return t("common.alerts.title.bridge_protocol_mismatch");
+                        case "BRIDGE_SEAM_BAD_LAYOUT": return t("common.alerts.title.bridge_seam_bad_layout");
+                        case "DUPLICATE_MAPPING_IDENTITY": return t("common.alerts.title.duplicate_mapping_identity");
+                        case "BRIDGE_APPLIED_UNAVAILABLE": return t("common.alerts.title.bridge_applied_unavailable");
+                        case "CLASSIFIER_STALE_RESTART_REQUIRED": return t("common.alerts.title.classifier_stale_restart_required");
+                        case "CLASSIFIER_STALE_RESTART_REQUIRED_RECOVERED": return t("common.alerts.title.classifier_stale_restart_required_recovered");
+                        case "TUNNEL_CIRCUITS_RETIRED": return t("common.alerts.title.tunnel_circuits_retired");
+                        case "TUNNEL_CLASSIFICATION_OFF": return t("common.alerts.title.tunnel_classification_off");
+                        case "LIBREQOS_NETWORK_REJECTED": return t("common.alerts.title.libreqos_network_rejected");
+                        default:
+                            return null;
+                    }
+                };
                 items.forEach((it) => {
                     const card = document.createElement('div');
                     const isError = it.severity === 'Error';
@@ -1747,6 +1837,8 @@ function initUrgentIssues() {
                     const alertTime = Number(it.ts) * 1000;
                     const when = Number.isFinite(alertTime) ? formatDateTime(alertTime) : "—";
                     const chipClass = isError ? 'lqos-chip-danger' : 'lqos-chip-warn';
+                    const alertTitle = formatAlertTitle(it.code);
+                    const alertTitleHtml = alertTitle ? escapeHtml(alertTitle) : escapeHtml(it.code);
                     const clearControl = it.clearable === false
                         ? `<span class="lqos-chip lqos-chip-neutral">${escapeHtml(t("common.alerts.active"))}</span>`
                         : `<button type="button" class="btn btn-link btn-sm text-body-secondary p-0 urgent-clear" data-id="${escapeAttr(it.id)}" title="${escapeAttr(t("common.alerts.acknowledge"))}" aria-label="${escapeAttr(t("common.alerts.acknowledge_code", {code: it.code}))}"><i class="fa fa-times" aria-hidden="true"></i></button>`;
@@ -1757,7 +1849,7 @@ function initUrgentIssues() {
                     <div class="lqos-alert-item-head">
                         <div class="d-flex align-items-center gap-2 flex-wrap">
                             <span class="lqos-chip ${chipClass}">${escapeHtml(it.severity)}</span>
-                            <strong class="small">${escapeHtml(it.code)}</strong>
+                            <strong class="small" title="${escapeAttr(it.code)}">${alertTitleHtml}</strong>
                             <span class="text-body-secondary small">${escapeHtml(it.source)}</span>
                         </div>
                         <div class="d-flex align-items-center gap-2 flex-shrink-0">

@@ -21,6 +21,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::local_api_keys::bytes_to_lower_hex;
+use crate::node_manager::constant_time::constant_time_eq;
 
 /// The header the local API contract has always used.
 const BEARER_HEADER: &str = "x-bearer";
@@ -39,20 +40,6 @@ fn unauthorised() -> Response {
         }),
     )
         .into_response()
-}
-
-/// Compares two byte strings without early exit.
-///
-/// Length is not hidden (digests are a fixed 64 characters); content is.
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut difference = 0_u8;
-    for (a, b) in left.iter().zip(right.iter()) {
-        difference |= a ^ b;
-    }
-    difference == 0
 }
 
 /// Whether `bearer` is a configured named key or the legacy token.
@@ -77,17 +64,24 @@ pub(crate) fn authorises(config: &Config, bearer: &str) -> bool {
 
 /// Reads the request's `x-bearer` and decides against the current config.
 fn request_authorised(req: &Request) -> bool {
-    let Some(bearer) = req
-        .headers()
+    req.headers()
         .get(BEARER_HEADER)
         .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
+        .is_some_and(|bearer| verify(bearer).is_ok())
+}
+
+/// Decides whether `token` is a configured local API key, against the config
+/// snapshot that is current now.
+///
+/// The one verification seam both key-only boundaries share: `/api/v3` reads its
+/// raw `x-bearer` header, and the MCP mount at `/api/v3/mcp` accepts `x-bearer`
+/// or `Authorization: Bearer`. A revoke therefore lands on the next request of
+/// either surface, and an unreadable config fails closed for both. The token is
+/// never logged.
+pub(crate) fn verify(token: &str) -> Result<(), StatusCode> {
     match lqos_config::load_config() {
-        Ok(config) => authorises(config.as_ref(), bearer),
-        // Fail closed: an unreadable config must not open the API.
-        Err(_) => false,
+        Ok(config) if authorises(config.as_ref(), token) => Ok(()),
+        _ => Err(StatusCode::UNAUTHORIZED),
     }
 }
 
@@ -104,7 +98,7 @@ pub(crate) async fn require_api_key(req: Request, next: Next) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{authorises, constant_time_eq};
+    use super::authorises;
     use lqos_config::{Config, LocalApiKeyConfig};
     use sha2::{Digest, Sha256};
 
@@ -194,13 +188,5 @@ mod tests {
         // A `User-Token` cookie value is not a bearer key and must not match.
         let config = config_with_key("lqos_api_key_one");
         assert!(!authorises(&config, "User-Token=abc123"));
-    }
-
-    #[test]
-    fn constant_time_eq_matches_normal_equality() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"ab"));
-        assert!(constant_time_eq(b"", b""));
     }
 }

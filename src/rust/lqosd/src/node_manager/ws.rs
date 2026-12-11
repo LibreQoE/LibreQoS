@@ -874,6 +874,151 @@ async fn receive_channel_message(
                 }
             }
         }
+        WsRequest::SetCircuitAcmOverride {
+            circuit_id,
+            enabled,
+        } => {
+            let global_enabled = lqos_config::load_config()
+                .map(|c| c.tuning.virtual_lanes_enabled)
+                .unwrap_or_else(|_| {
+                    crate::bridge_analytics::acm_v2_snapshot()
+                        .as_ref()
+                        .as_ref()
+                        .is_some_and(|s| s.enabled)
+                });
+            if *request_state.login != crate::node_manager::auth::LoginResult::Admin {
+                let current_override = crate::acm_overrides::override_for_circuit(&circuit_id);
+                let response = WsResponse::SetCircuitAcmOverrideResult {
+                    ok: false,
+                    message: "Unauthorized".to_string(),
+                    circuit_id,
+                    acm_override: current_override,
+                    acm_effective_enabled: current_override.unwrap_or(global_enabled),
+                };
+                if send_ws_response(&tx, response).await {
+                    return true;
+                }
+            } else {
+                // Persist explicit Some(false) (Exclude) and Some(true) (Enable)
+                // overrides regardless of the current global default so operators
+                // can pre-exclude commercial NAT / DIA circuits before turning
+                // Virtual Lanes on fleet-wide. Clear only on explicit None
+                // ("Reset to Default").
+                let persisted = resolve_acm_override_write(enabled);
+                let (ok, message) =
+                    match crate::acm_overrides::set_circuit_acm_override(&circuit_id, persisted) {
+                        Ok(_) => (true, "Ok".to_string()),
+                        Err(e) => (false, format!("{e:?}")),
+                    };
+                let current_override = crate::acm_overrides::override_for_circuit(&circuit_id);
+                let response = WsResponse::SetCircuitAcmOverrideResult {
+                    ok,
+                    message,
+                    circuit_id,
+                    acm_override: current_override,
+                    acm_effective_enabled: current_override.unwrap_or(global_enabled),
+                };
+                if send_ws_response(&tx, response).await {
+                    return true;
+                }
+            }
+        }
+        WsRequest::VirtualLanesHistory { window_mins } => {
+            let points = crate::bridge_analytics::virtual_lanes_history(window_mins);
+            let response = WsResponse::VirtualLanesHistory {
+                data: messages::VirtualLanesHistoryData {
+                    window_mins: window_mins.clamp(1, 1_440),
+                    points,
+                },
+            };
+            if send_ws_response(&tx, response).await {
+                return true;
+            }
+        }
+        WsRequest::VirtualLanesOverrides => {
+            let global_default_enabled = lqos_config::load_config()
+                .map(|c| c.tuning.virtual_lanes_enabled)
+                .unwrap_or(false);
+            let load_failed = crate::acm_overrides::is_load_failed();
+            let raw_overrides = crate::acm_overrides::all_overrides();
+
+            let mut circuit_meta: std::collections::HashMap<String, (String, String)> =
+                std::collections::HashMap::new();
+            for dev in lqos_network_devices::shaped_devices_catalog().iter_devices() {
+                circuit_meta
+                    .entry(dev.circuit_id.clone())
+                    .or_insert_with(|| (dev.circuit_name.clone(), dev.parent_node.clone()));
+            }
+            for dyn_c in lqos_network_devices::dynamic_circuits_snapshot().iter() {
+                circuit_meta
+                    .entry(dyn_c.shaped.circuit_id.clone())
+                    .or_insert_with(|| {
+                        (
+                            dyn_c.shaped.circuit_name.clone(),
+                            dyn_c.shaped.parent_node.clone(),
+                        )
+                    });
+            }
+
+            let overrides = raw_overrides
+                .iter()
+                .map(|(circuit_id, &enabled)| {
+                    let (circuit_name, parent_node) = circuit_meta
+                        .get(circuit_id)
+                        .cloned()
+                        .unwrap_or_else(|| (circuit_id.clone(), String::new()));
+                    messages::VirtualLaneOverrideRow {
+                        circuit_id: circuit_id.clone(),
+                        circuit_name,
+                        parent_node,
+                        enabled,
+                    }
+                })
+                .collect();
+
+            let response = WsResponse::VirtualLanesOverrides {
+                data: messages::VirtualLanesOverridesData {
+                    global_default_enabled,
+                    load_failed,
+                    overrides,
+                },
+            };
+            if send_ws_response(&tx, response).await {
+                return true;
+            }
+        }
+        WsRequest::SetVirtualLanesDefault { enabled } => {
+            let result = config::set_virtual_lanes_default(*request_state.login, enabled).await;
+            let (ok, message, effective_enabled) = match result {
+                Ok(v) => (true, "Ok".to_string(), v),
+                Err(message) => {
+                    let current = lqos_config::load_config()
+                        .map(|c| c.tuning.virtual_lanes_enabled)
+                        .unwrap_or(false);
+                    (false, message, current)
+                }
+            };
+            let response = WsResponse::SetVirtualLanesDefaultResult {
+                ok,
+                message,
+                enabled: effective_enabled,
+            };
+            if send_ws_response(&tx, response).await {
+                return true;
+            }
+        }
+        WsRequest::ImpactHistory { window_mins } => {
+            let points = crate::bridge_analytics::impact_history(window_mins);
+            let response = WsResponse::ImpactHistory {
+                data: messages::ImpactHistoryData {
+                    window_mins: window_mins.clamp(1, 1_440),
+                    points,
+                },
+            };
+            if send_ws_response(&tx, response).await {
+                return true;
+            }
+        }
         WsRequest::RequestAnalysis { ip } => {
             let response = WsResponse::RequestAnalysisResult {
                 data: packet_analysis::request_analysis_data(&ip, *request_state.login),
@@ -3441,4 +3586,47 @@ mod tests {
             other => panic!("unexpected request: {other:?}"),
         }
     }
+
+    #[test]
+    fn pre_exclusion_override_persists_across_global_default_flip_and_clears_on_none() {
+        // Explicit Exclude (Some(false)) while global default is OFF must persist
+        // so flipping global default to ON keeps the commercial circuit excluded.
+        let mut of = lqos_overrides::OverrideFile::default();
+        let global_off = false;
+        let persisted_exclude = super::resolve_acm_override_write(Some(false));
+        assert_eq!(persisted_exclude, Some(false));
+        assert!(of.set_circuit_acm_override_return_changed("comm-nat-431", persisted_exclude));
+        assert_eq!(of.acm_circuit_overrides().get("comm-nat-431"), Some(&false));
+
+        // Flip global default to ON -> explicit Some(false) still evaluates to disabled!
+        let global_on = true;
+        let effective_before = of
+            .acm_circuit_overrides()
+            .get("comm-nat-431")
+            .copied()
+            .unwrap_or(global_off);
+        let effective_after_global_on = of
+            .acm_circuit_overrides()
+            .get("comm-nat-431")
+            .copied()
+            .unwrap_or(global_on);
+        assert!(!effective_before);
+        assert!(
+            !effective_after_global_on,
+            "pre-excluded circuit must stay excluded after global Virtual Lanes is enabled"
+        );
+
+        // Explicit None ("Reset to Default") clears the override back to inherit.
+        let persisted_clear = super::resolve_acm_override_write(None);
+        assert_eq!(persisted_clear, None);
+        assert!(of.set_circuit_acm_override_return_changed("comm-nat-431", persisted_clear));
+        assert_eq!(of.acm_circuit_overrides().get("comm-nat-431"), None);
+    }
+}
+
+/// Preserves explicit `Some(false)` / `Some(true)` overrides regardless of the
+/// current global default; only `None` clears an override back to inherit.
+#[inline]
+fn resolve_acm_override_write(enabled: Option<bool>) -> Option<bool> {
+    enabled
 }

@@ -210,10 +210,10 @@ fn warn_if_retired_tunnel_circuits_present(config: &Config) {
         UrgentSeverity::Warning,
         "TUNNEL_CIRCUITS_RETIRED".to_string(),
         format!(
-            "{} is no longer read. Its circuits now belong in libreqos_network.json \
-             (match mode \"vxlan+ip\"): run `/opt/libreqos/src/bin/lqos_convert_tunnel_circuits` \
-             to convert it, add each subscriber's prefixes, then select \"LibreQoS network\" \
-             as the topology source.",
+            "The legacy tunnel file ({}) is no longer used. Migrate those circuits into \
+             libreqos_network.json (using match mode \"vxlan+ip\") by running \
+             /opt/libreqos/src/bin/lqos_convert_tunnel_circuits, add each subscriber's IP \
+             prefixes, and choose \"LibreQoS network\" as your topology source in Configuration.",
             legacy.display()
         ),
         None,
@@ -250,10 +250,10 @@ fn warn_if_tunnel_mode_without_bridge_classification(config: &Config) {
             UrgentSource::System,
             UrgentSeverity::Warning,
             "TUNNEL_CLASSIFICATION_OFF".to_string(),
-            "libreqos_network.json uses a vxlan match mode, but the bridge's tunnel \
-             classification is off, so these circuits will not shape traffic. Add \
-             LIBREQOS_DPDK_TUNNEL_CLASSIFICATION=1 to a /etc/libreqos/bridge.env.d/*.conf \
-             drop-in and restart libreqos-bridge."
+            "Your libreqos_network.json topology uses VXLAN matching, but VXLAN tunnel \
+             classification is turned off in the shaper, so those circuits will not be shaped. \
+             Add LIBREQOS_DPDK_TUNNEL_CLASSIFICATION=1 to a file in /etc/libreqos/bridge.env.d/ \
+             and restart the libreqos-bridge service."
                 .to_string(),
             None,
             Some("libreqos-network:tunnel-classification-off".to_string()),
@@ -435,8 +435,8 @@ fn record_reject(config: &Config, key: String, reason: String) {
             UrgentSeverity::Warning,
             "LIBREQOS_NETWORK_REJECTED".to_string(),
             format!(
-                "The libreqos_network.json topology file was rejected; the previous \
-                 last-good topology remains in force. Reason: {reason}"
+                "The updated libreqos_network.json topology file could not be loaded, so the \
+                 previous working topology remains active. Reason: {reason}"
             ),
             None,
             Some("libreqos-network:rejected".to_string()),

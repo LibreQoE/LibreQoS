@@ -55,9 +55,10 @@ pub use device_ref::DeviceRef;
 pub use dynamic_circuits::{
     DYNAMIC_CIRCUITS_FILENAME, DYNAMIC_CIRCUITS_STATE_FILENAME, DynamicCircuit,
     DynamicCircuitsFile, dynamic_circuits_path, dynamic_circuits_state_path,
+    dynamic_circuits_store_live,
 };
 pub use etc::{
-    ApPollingConfig, ApPollingMode, BridgeConfig, BridgeWireConfig, Config, DEFAULT_ANALYTICS_SOCKET, DEFAULT_CONFIG_PATH,
+    ApPollingConfig, ApPollingMode, BlockedPrefix, BridgeConfig, BridgeWireConfig, Config, DEFAULT_ANALYTICS_SOCKET, DEFAULT_CONFIG_PATH,
     DataplaneBridgeConfig, DynamicCircuitRangeRule, DynamicCircuitsConfig, LocalApiKeyConfig, MAX_BRIDGE_WIRES,
     MAX_LOCAL_API_KEYS, MaintenanceWindowConfig, MikrotikIpv6Config, PowerConfig, PowerProfile,
     QueueMode, RadiusAccountingClient, RadiusAccountingConfig, RadiusClientSource,
@@ -65,13 +66,14 @@ pub use etc::{
     RateProfileValidationError, RttThresholds, SingleInterfaceConfig, SslConfig, StormguardConfig,
     StormguardStrategy, TopologyConfig, TopologySource, TopologySourceConflict,
     TopologySourceOrigin, TopologySourceRuntime, Tunables, clear_cached_config, config_path,
-    load_config, normalize_external_hostname, topology_source_is, update_config,
-    validate_rate_profile_mbps, validate_topology_selection,
+    load_config, normalize_external_hostname, parse_blocked_prefix, topology_source_is,
+    update_config, validate_rate_profile_mbps, validate_topology_selection,
 };
 pub use ethernet_port_limits::{
     DEFAULT_ETHERNET_PORT_LIMIT_MULTIPLIER, EthernetPortLimitPolicy, EthernetPortObservation,
     EthernetRateDecision, RequestedCircuitRates, apply_ethernet_rate_cap, usable_ethernet_cap_mbps,
 };
+pub use libreqos_hardware::{HardwareFingerprint, hardware_fingerprint};
 pub use mikrotik_ipv6_credentials::{
     MikrotikIpv6CredentialError, MikrotikIpv6CredentialsFile, MikrotikIpv6RouterCredential,
     load_mikrotik_ipv6_router_credentials, migrate_legacy_mikrotik_ipv6_credentials,

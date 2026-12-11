@@ -3,7 +3,7 @@ use crate::node_manager::WarningLevel;
 use crate::node_manager::local_api::circuit::CircuitByIdData;
 use crate::node_manager::local_api::circuit_activity::{
     CircuitFlowSankeyRow, CircuitSummaryData, CircuitTopAsnsData, CircuitTopAsnsQuery,
-    CircuitTrafficFlowsPage, CircuitTrafficFlowsQuery,
+    CircuitTrafficFlowsPage, CircuitTrafficFlowsQuery, DnsResolverRow,
 };
 use crate::node_manager::local_api::config::{ConfigSecretClearRequest, ConfigView};
 use crate::node_manager::local_api::dashboard_themes::{DashletIdentity, ThemeEntry};
@@ -11,7 +11,6 @@ use crate::node_manager::local_api::device_counts::DeviceCount;
 use crate::node_manager::local_api::directories::{
     CircuitDirectoryPage, CircuitDirectoryQuery, NodeDirectoryEntry,
 };
-use crate::node_manager::local_api::ethernet_caps::{EthernetCapsPage, EthernetCapsPageQuery};
 use crate::node_manager::local_api::executive::{
     ExecutiveDashboardSummary, ExecutiveHeatmapPage, ExecutiveHeatmapPageQuery,
     ExecutiveLeaderboardPage, ExecutiveLeaderboardPageQuery,
@@ -29,6 +28,7 @@ use crate::node_manager::local_api::scheduler::{SchedulerDetails, SchedulerStatu
 use crate::bridge_supervisor::BridgeHealthStatus;
 use crate::bridge_broker::outcomes::PublishRecord;
 use crate::bridge_broker::BridgeConvergenceSnapshot;
+use lqos_api::api::{EthernetCapsPage, EthernetCapsPageQuery};
 use lqos_overrides::CircuitSpeedOverride;
 use crate::node_manager::local_api::search::SearchResult;
 use crate::node_manager::local_api::shaped_devices_page::{
@@ -329,6 +329,20 @@ pub enum WsRequest {
         circuit_id: String,
         excluded: bool,
     },
+    SetCircuitAcmOverride {
+        circuit_id: String,
+        enabled: Option<bool>,
+    },
+    VirtualLanesHistory {
+        window_mins: u32,
+    },
+    VirtualLanesOverrides,
+    SetVirtualLanesDefault {
+        enabled: bool,
+    },
+    ImpactHistory {
+        window_mins: u32,
+    },
     RequestAnalysis {
         ip: String,
     },
@@ -417,6 +431,99 @@ pub struct ThroughputData {
     /// counters by summing a different pair in the UI.
     pub unmapped_pct: f32,
     pub max: DownUpOrder<u64>,
+}
+
+/// Network-wide DNS resolution summary for the dashboard's DNS channel.
+///
+/// `Serialize`-only: the additive guarantee is that old readers see new CBOR
+/// map keys they ignore. Empty/`None` fields mean "no DNS sample this tick",
+/// never a zeroed latency.
+#[derive(Debug, Serialize)]
+pub struct DnsSummaryData {
+    /// 50 × 10 ms bins (index = the wire `latency_bucket`); empty without
+    /// samples.
+    pub histogram: Vec<u64>,
+    /// Total DNS samples pooled across all circuits.
+    pub samples: u64,
+    /// Exact pooled sample median in milliseconds; `None` without samples.
+    pub p50_ms: Option<f64>,
+    /// p90 in milliseconds (histogram rank, bucket lower bound); `None`
+    /// without samples.
+    pub p90_ms: Option<f64>,
+    /// Top answering resolvers by sample count (already capped server-side).
+    pub resolvers: Vec<DnsResolverRow>,
+}
+
+/// One live ACM v2 virtual lane row broadcast at 1 Hz to Dashboard & Tree views.
+#[derive(Debug, Serialize)]
+pub struct AcmV2LaneSummaryRow {
+    pub bridge_circuit_id: u64,
+    pub circuit_id: String,
+    pub circuit_name: String,
+    pub parent_node: String,
+    pub reason: String,
+    pub entry_peak_delta_us: u32,
+    pub active_secs: u64,
+    pub overflow_drops: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attention_reason: Option<String>,
+    pub lane: lqos_bus::AcmVirtualLaneSample,
+}
+
+/// One AP/OLT node currently firing `ACM-SHARED` broadcast at 1 Hz.
+#[derive(Debug, Serialize)]
+pub struct AcmV2SharedNodeSummaryRow {
+    pub node_id: u32,
+    pub node_name: String,
+    pub signals: u64,
+}
+
+/// Global ACM v2 status, active virtual lanes, and shared AP/OLT signals (1 Hz).
+#[derive(Debug, Serialize)]
+pub struct AcmV2SummaryData {
+    pub enabled: bool,
+    pub global_default_enabled: bool,
+    pub overrides_opt_in: usize,
+    pub overrides_exclude: usize,
+    pub overrides_load_failed: bool,
+    pub tracked_dirs: u32,
+    pub monitored_circuits: usize,
+    pub shared_node_signals: u64,
+    pub flagged_lanes_now: u32,
+    pub impact: crate::bridge_analytics::VirtualLanesImpactSummary,
+    pub active_lanes: Vec<AcmV2LaneSummaryRow>,
+    pub shared_nodes: Vec<AcmV2SharedNodeSummaryRow>,
+}
+
+/// Rolling time-series points for the Virtual Lanes history chart.
+#[derive(Debug, Serialize)]
+pub struct VirtualLanesHistoryData {
+    pub window_mins: u32,
+    pub points: Vec<crate::bridge_analytics::VirtualLaneHistoryPoint>,
+}
+
+/// One explicit per-circuit Virtual Lanes override from `lqos_overrides.json`.
+#[derive(Debug, Serialize)]
+pub struct VirtualLaneOverrideRow {
+    pub circuit_id: String,
+    pub circuit_name: String,
+    pub parent_node: String,
+    pub enabled: bool,
+}
+
+/// Current global default + explicit per-circuit overrides for the Virtual Lanes page.
+#[derive(Debug, Serialize)]
+pub struct VirtualLanesOverridesData {
+    pub global_default_enabled: bool,
+    pub load_failed: bool,
+    pub overrides: Vec<VirtualLaneOverrideRow>,
+}
+
+/// Rolling timeline points for the Shaping Impact chart.
+#[derive(Debug, Serialize)]
+pub struct ImpactHistoryData {
+    pub window_mins: u32,
+    pub points: Vec<crate::bridge_analytics::ImpactHistoryPoint>,
 }
 
 #[derive(Debug, Serialize)]
@@ -855,6 +962,12 @@ pub enum WsResponse {
     RttHistogram {
         data: Vec<u32>,
     },
+    DnsSummary {
+        data: DnsSummaryData,
+    },
+    AcmV2Summary {
+        data: AcmV2SummaryData,
+    },
     FlowCount {
         active: u64,
         recent: u64,
@@ -964,6 +1077,30 @@ pub enum WsResponse {
         message: String,
         circuit_id: String,
         excluded: bool,
+    },
+    SetCircuitAcmOverrideResult {
+        ok: bool,
+        message: String,
+        circuit_id: String,
+        acm_override: Option<bool>,
+        acm_effective_enabled: bool,
+    },
+    VirtualLanesHistory {
+        data: VirtualLanesHistoryData,
+    },
+    VirtualLanesOverrides {
+        data: VirtualLanesOverridesData,
+    },
+    SetVirtualLanesDefaultResult {
+        ok: bool,
+        message: String,
+        enabled: bool,
+    },
+    ImpactSummary {
+        data: crate::bridge_analytics::ImpactSummaryData,
+    },
+    ImpactHistory {
+        data: ImpactHistoryData,
     },
     PingMonitor {
         ip: String,

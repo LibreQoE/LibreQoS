@@ -1,7 +1,14 @@
 import {t} from "../i18n/index.js";
 import {lerpGreenToRedViaOrange} from "../helpers/scaling.js";
 import {isColorBlindMode} from "../helpers/colorblind.js";
-import {heatRowAriaLabel, typeMonoMarkup} from "../executive_heat_labels.mjs";
+import {
+    formatUtilization,
+    formatUtilizationRaw,
+    heatRowAriaLabel,
+    typeMonoMarkup,
+} from "../executive_heat_labels.mjs";
+
+export {formatUtilization, formatUtilizationRaw};
 
 export const MAX_HEATMAP_ROWS = 10;
 
@@ -417,6 +424,7 @@ function heatmapRowSplit(topValues, bottomValues, colorFn, formatValue, options 
     const topLabel = options.topLabel || t("common.table.upload");
     const bottomLabel = options.bottomLabel || t("common.table.download");
     const meaning = options.meaning || t("executive.heat.split_meaning");
+    const tooltipFormatValue = options.tooltipFormatValue || formatValue;
     let cells = "";
     for (let i = 0; i < length; i++) {
         const top = topValues?.[i];
@@ -431,7 +439,7 @@ function heatmapRowSplit(topValues, bottomValues, colorFn, formatValue, options 
         }
 
         const numOrNull = (v) => (v === null || v === undefined ? null : Number(v));
-        const fmt = (v) => formatValue(numOrNull(v));
+        const fmt = (v) => tooltipFormatValue(numOrNull(v));
         const tooltipLines = splitTooltipLines(
             i + 1,
             topLabel,
@@ -492,6 +500,8 @@ function splitHeatRow(label, badge, topValues, bottomValues, colorFn, formatValu
 }
 
 export function retransmitHeatRow(label, badge, blocks, colorFn, formatValue, link = null) {
+    // Retransmit has no separate raw formatter: the display value is the raw value.
+    const rawValue = formatValue;
     const topValues = blocks?.retransmit_up || [];
     const bottomValues = blocks?.retransmit_down || [];
     const latestTop = latestValue(topValues);
@@ -519,11 +529,11 @@ export function retransmitHeatRow(label, badge, blocks, colorFn, formatValue, li
     const arrow = direction === "upload" ? "↑" : direction === "download" ? "↓" : "";
     const formattedLatest = max === null
         ? `<span class="exec-latest-pair">—</span>`
-        : `<span class="exec-latest-pair" title="${escapeHeatAttr(t("executive.heat.tooltip.upload_download", {upload: formatValue(latestTop), download: formatValue(latestBottom)}))}"><span>${formatValue(max)}</span>${arrow ? `<span class="exec-latest-dir">${arrow}</span>` : ""}</span>`;
-    const pair = `${formatValue(latestTop)} / ${formatValue(latestBottom)}`;
+        : `<span class="exec-latest-pair" title="${escapeHeatAttr(t("executive.heat.tooltip.upload_download", {upload: rawValue(latestTop), download: rawValue(latestBottom)}))}"><span>${formatValue(max)}</span>${arrow ? `<span class="exec-latest-dir">${arrow}</span>` : ""}</span>`;
+    const pair = `${rawValue(latestTop)} / ${rawValue(latestBottom)}`;
     const latestLabel = both
         ? (direction ? t("executive.heat.aria.higher", {pair, direction: directionLabel(direction)}) : pair)
-        : formatValue(max);
+        : rawValue(max);
     const redactClass =
         badge === "Site" || badge === "Circuit" ? " redactable" : "";
     const labelMarkup = link ? `<a href="${link}">${label}</a>` : label;
@@ -542,7 +552,16 @@ export function retransmitHeatRow(label, badge, blocks, colorFn, formatValue, li
     `;
 }
 
-export function utilizationHeatRow(label, badge, blocks, colorFn, formatValue, link = null) {
+export function utilizationHeatRow(
+    label,
+    badge,
+    blocks,
+    colorFn,
+    formatValue,
+    link = null,
+    rawFormatValue = null,
+) {
+    const rawValue = rawFormatValue || formatValue;
     const topValues = blocks?.upload || [];
     const bottomValues = blocks?.download || [];
     const latestTop = latestValue(topValues);
@@ -570,11 +589,11 @@ export function utilizationHeatRow(label, badge, blocks, colorFn, formatValue, l
     const arrow = direction === "upload" ? "↑" : direction === "download" ? "↓" : "";
     const formattedLatest = max === null
         ? `<span class="exec-latest-pair">—</span>`
-        : `<span class="exec-latest-pair" title="${escapeHeatAttr(t("executive.heat.tooltip.upload_download", {upload: formatValue(latestTop), download: formatValue(latestBottom)}))}"><span>${formatValue(max)}</span>${arrow ? `<span class="exec-latest-dir">${arrow}</span>` : ""}</span>`;
-    const pair = `${formatValue(latestTop)} / ${formatValue(latestBottom)}`;
+        : `<span class="exec-latest-pair" title="${escapeHeatAttr(t("executive.heat.tooltip.upload_download", {upload: rawValue(latestTop), download: rawValue(latestBottom)}))}"><span>${formatValue(max)}</span>${arrow ? `<span class="exec-latest-dir">${arrow}</span>` : ""}</span>`;
+    const pair = `${rawValue(latestTop)} / ${rawValue(latestBottom)}`;
     const latestLabel = both
         ? (direction ? t("executive.heat.aria.higher", {pair, direction: directionLabel(direction)}) : pair)
-        : formatValue(max);
+        : rawValue(max);
     const redactClass =
         badge === "Site" || badge === "Circuit" ? " redactable" : "";
     const labelMarkup = link ? `<a href="${link}">${label}</a>` : label;
@@ -587,6 +606,7 @@ export function utilizationHeatRow(label, badge, blocks, colorFn, formatValue, l
                 topLabel: t("executive.heat.label.upload_utilization"),
                 bottomLabel: t("executive.heat.label.download_utilization"),
                 meaning: t("executive.heat.utilization_meaning"),
+                tooltipFormatValue: rawValue,
             })}</div>
             <div class="text-muted small text-end exec-latest">${formattedLatest}</div>
         </div>

@@ -4,7 +4,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 mod active_users;
+mod ap_polling;
 mod asn_top;
+mod circuit_queue;
 mod circuit_rollups;
 mod circuit_stats;
 mod circuits_at_capacity;
@@ -13,11 +15,13 @@ mod combined_status;
 mod counts;
 mod cpu_workers;
 mod current_throughput;
+mod ethernet_caps;
 mod flow_explorer;
 mod flows;
 mod health_check;
 mod host_counters;
 mod host_counts;
+mod identify;
 mod lqosd_control;
 mod missing_users;
 mod network_map;
@@ -48,7 +52,9 @@ mod scheduler_status;
 mod warnings;
 
 pub use active_users::*;
+pub use ap_polling::*;
 pub use asn_top::*;
+pub use circuit_queue::*;
 pub use circuit_rollups::*;
 pub use circuit_stats::*;
 pub use circuits_at_capacity::*;
@@ -58,11 +64,13 @@ pub use configuration::*;
 pub use counts::*;
 pub use cpu_workers::*;
 pub use current_throughput::*;
+pub use ethernet_caps::*;
 pub use flow_explorer::*;
 pub use flows::*;
 pub use health_check::*;
 pub use host_counters::*;
 pub use host_counts::*;
+pub use identify::*;
 pub use lqosd_control::*;
 pub use missing_users::*;
 pub use network_json::*;
@@ -96,6 +104,9 @@ pub use warnings::*;
 /// Every field is a handle to a source `lqosd` already runs and already shows
 /// on its own pages: the mount must not start a second sampler, watcher, or
 /// topology detector, because two copies of the same measurement can disagree.
+/// The identify inventory is read on demand from the two artifacts the daemon
+/// already publishes (its shaped-device snapshot and the operator view), so it
+/// is a view of those, never a second catalog.
 /// The handles are plain values on purpose — no trait, no channel, no spawn.
 pub struct ApiState {
     /// The daemon's boot-time shaping-CPU snapshot (the cell its CPU & Workers
@@ -105,6 +116,17 @@ pub struct ApiState {
     system_stats: fn() -> SystemUsageSnapshot,
     /// The daemon's circuit directory: `circuit_id -> circuit_name`.
     circuit_names: fn() -> HashMap<String, String>,
+    /// The daemon's AP-polling status: the snapshot the node manager's Poller
+    /// page reads, in this mount's wire shape.
+    ap_polling: fn() -> ApPollingResponse,
+    /// The daemon's searchable inventory: its shaped-device catalog and the
+    /// operator view's logical sites.
+    ///
+    /// MAY BLOCK: the daemon's assembly loads `/etc/lqos.conf` and parses the
+    /// operator view, so `/identify` calls it through `spawn_blocking` instead of
+    /// on a runtime worker. A handle that is cheap in memory but slow on disk is
+    /// the one exception this state makes to "handles, not work".
+    identify_inventory: fn() -> Result<IdentifyInventory, String>,
 }
 
 impl ApiState {
@@ -113,11 +135,15 @@ impl ApiState {
         cpu_topology: &'static OnceLock<Option<CpuTopologySection>>,
         system_stats: fn() -> SystemUsageSnapshot,
         circuit_names: fn() -> HashMap<String, String>,
+        ap_polling: fn() -> ApPollingResponse,
+        identify_inventory: fn() -> Result<IdentifyInventory, String>,
     ) -> Arc<Self> {
         Arc::new(Self {
             cpu_topology,
             system_stats,
             circuit_names,
+            ap_polling,
+            identify_inventory,
         })
     }
 
@@ -137,5 +163,19 @@ impl ApiState {
     /// The daemon's `circuit_id -> circuit_name` directory.
     pub fn circuit_names(&self) -> HashMap<String, String> {
         (self.circuit_names)()
+    }
+
+    /// The daemon's latest AP-polling status, in this mount's wire shape.
+    pub fn ap_polling(&self) -> ApPollingResponse {
+        (self.ap_polling)()
+    }
+
+    /// The daemon's searchable inventory, or why it cannot be read.
+    ///
+    /// Blocking: it reads the daemon's configuration and the operator view. The
+    /// router calls it on the blocking pool; call it the same way from anywhere
+    /// async.
+    pub fn identify_inventory(&self) -> Result<IdentifyInventory, String> {
+        (self.identify_inventory)()
     }
 }

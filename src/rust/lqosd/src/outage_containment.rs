@@ -104,8 +104,9 @@ pub fn start_outage_containment() {
                 UrgentSeverity::Warning,
                 "OUTAGE_CONTAINMENT_NOT_SPAWNED".to_string(),
                 format!(
-                    "The circuit-outage containment monitor failed to spawn ({err:?}) — a \
-                     held circuit will not raise an alarm until lqosd restarts."
+                    "The stalled-traffic monitor could not start ({err}). Stalled subscriber \
+                     circuits will not trigger automatic alerts until the libreqos-lqosd service \
+                     is restarted."
                 ),
                 None,
                 Some("outage-containment:spawn".to_string()),
@@ -248,10 +249,11 @@ fn record_blackhole_recovered(
         "CIRCUIT_BLACKHOLE",
         &format!("circuit-blackhole:{circuit_id}"),
         format!(
-            "RECOVERED: circuit '{circuit_id}' had traffic ENQUEUED but nothing delivered \
-             (alarmed for {duration_s}s); delivery resumed at >= {BLACKHOLE_CLEAR_MIN_DELIVERED_BPS} \
-             for {}s. Kept for review: check the bridge log around the raise time for a stuck \
-             move/drain or a refused admission. Acknowledge to dismiss.",
+            "Recovered: traffic for circuit '{circuit_id}' resumed after being stalled for \
+             {duration_s}s (delivering at least {} bps for {}s). This notice stays visible for \
+             review — check the libreqos-bridge service log around the alert time if you want \
+             to investigate, or click X to dismiss.",
+            BLACKHOLE_CLEAR_MIN_DELIVERED_BPS,
             BLACKHOLE_CLEAR_SUSTAIN.as_secs()
         ),
         Some(format!(
@@ -267,7 +269,7 @@ fn record_blackhole_recovered(
 /// hide the circuit.
 struct ZeroDelivery {
     id: String,
-    /// Applied placement worker (numeric slot -> owner); `None` when the
+    /// Applied placement worker (slot-table index -> owner); `None` when the
     /// broker has no consistent owner table yet.
     owner: Option<u16>,
     enqueued_bps: u64,
@@ -475,7 +477,7 @@ fn scan_blackholes_with(
                 None
             }
         };
-        // P0.1 identity: `bridge_circuit_id` IS the numeric slot, and the
+        // P0.1 identity: `bridge_circuit_id` IS the slot-table index, and the
         // broker keeps the applied slot-indexed owner vector. Never a name
         // lookup, never `checked_owner_of(service_id)`.
         let owner = if row.bridge_circuit_id == 0 {
@@ -583,17 +585,18 @@ fn scan_blackholes_with(
                      ({queue_empty} of {circuits} have an EMPTY own queue — enqueued > 0, queue \
                      empty). This is a WORKER-level starvation, not a global sampling window."
                 );
+                let top_list = top.join(", ");
                 urgent::submit(
                     UrgentSource::System,
                     UrgentSeverity::Error,
                     "WORKER_STARVATION".to_string(),
                     format!(
-                        "Worker {worker} has {circuits} circuits with traffic ENQUEUED but nothing \
-                         delivered for at least {BLACKHOLE_SECONDS}s (symptom: enqueued > 0, queue \
-                         empty on {queue_empty} of them; total enqueued {total_enqueued} bps). This \
-                         is a WORKER-level starvation, not a global sampling window. Check the \
-                         bridge log for a stuck move/drain or a refused admission on this worker. \
-                         Top circuits: {top:?}."
+                        "Shaper worker core {worker} has {circuits} subscriber circuits receiving \
+                         traffic but delivering nothing for at least {BLACKHOLE_SECONDS}s \
+                         ({queue_empty} with empty queues; total incoming {total_enqueued} bps). \
+                         This points to a stall on worker {worker} rather than a single \
+                         subscriber. Check the libreqos-bridge log for errors on worker {worker}. \
+                         Affected circuits: {top_list}."
                     ),
                     Some(format!(
                         "worker={worker} circuits={circuits} queue_empty={queue_empty} \
@@ -708,10 +711,9 @@ fn scan_blackholes_with(
                 UrgentSeverity::Error,
                 "CIRCUIT_BLACKHOLE".to_string(),
                 format!(
-                    "Circuit '{circuit_id}' has traffic ENQUEUED but nothing delivered for at \
-                     least {BLACKHOLE_SECONDS}s — the bridge may be holding its packets. Check \
-                     the bridge log for a stuck move/drain or a refused admission for this \
-                     circuit."
+                    "Circuit '{circuit_id}' has incoming traffic queued, but zero packets have \
+                     been delivered for at least {BLACKHOLE_SECONDS}s. Check the libreqos-bridge \
+                     log for a stalled queue or circuit update affecting this subscriber."
                 ),
                 Some(format!(
                     "bridge_circuit_id={} enqueued_bps={} sent_bps=0",
@@ -824,8 +826,9 @@ fn raise_refused(
             UrgentSeverity::Error,
             "CIRCUIT_BLACKHOLE".to_string(),
             format!(
-                "The bridge is refusing traffic for {} circuits (parked or unowned) with nothing \
-                 delivered for at least {BLACKHOLE_SECONDS}s. First: {}.",
+                "The shaper is unable to forward traffic for {} subscriber circuits (not \
+                 currently assigned to an active worker queue) for at least {BLACKHOLE_SECONDS}s. \
+                 First affected: {}.",
                 ids.len(),
                 ids[..ids.len().min(10)].join(", ")
             ),
@@ -852,8 +855,8 @@ fn raise_refused(
             UrgentSeverity::Error,
             "CIRCUIT_BLACKHOLE".to_string(),
             format!(
-                "Circuit '{circuit_id}': the bridge is refusing its traffic (parked or unowned) \
-                 and nothing has been delivered for at least {BLACKHOLE_SECONDS}s."
+                "The shaper is unable to forward traffic for circuit '{circuit_id}' (not \
+                 currently assigned to an active worker queue) for at least {BLACKHOLE_SECONDS}s."
             ),
             Some(format!(
                 "reason=bridge_refusing bridge_circuit_id={} enqueued_bps={}",
@@ -919,9 +922,9 @@ fn scan_churn(state: &mut ContainmentState, now: Instant) {
             UrgentSeverity::Warning,
             "CONTROL_PLANE_CHURN".to_string(),
             format!(
-                "The bridge control plane emitted {} generation applies and {} rejects in the \
-                 last {}s — a re-emit/reject loop is thrashing the control channel. Check the \
-                 bridge log for structural rejects (a held circuit usually accompanies it).",
+                "LibreQoS sent {} topology updates and received {} rejections in the last {}s, \
+                 indicating a repeated retry loop. Check the libreqos-bridge log and any \
+                 companion topology alerts for the change that is failing to apply.",
                 applied_delta,
                 rejected_delta,
                 CHURN_WINDOW.as_secs()

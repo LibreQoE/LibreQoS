@@ -92,6 +92,81 @@ fn k1_dynamic_fold_emits_device_rows_and_map_ops() {
     );
 }
 
+/// #347: `enabled = false` is the store's kill switch. A previously populated
+/// store must not resurrect dynamic circuits at publish — it is not a shaping
+/// source on its own, it folds no rows into a world that has other sources, and
+/// the file itself is left exactly as it was.
+#[test]
+fn disabled_dynamic_circuits_fold_nothing_and_are_not_a_shaping_source() {
+    let mut config = tunnel_test_config("issue347-disabled-store");
+    config.dynamic_circuits = Some(lqos_config::DynamicCircuitsConfig {
+        enabled: false,
+        ..lqos_config::DynamicCircuitsConfig::default()
+    });
+    let store_path = lqos_config::dynamic_circuits_path(&config);
+    write_dynamic_store(
+        &config,
+        vec![dynamic_circuit("stale-dyn", "site-1", "10.70.0.5", 32)],
+    );
+    let store_before = std::fs::read_to_string(&store_path).expect("the store reads");
+    let canonical = tunnel_canonical(&["site-1"]);
+    let artifacts = tunnel_artifacts(&config, &canonical);
+
+    // Store only: a disabled feature is no live shaping source at all.
+    assert!(
+        build_shaping_inputs(&config, &artifacts)
+            .expect("shaping inputs should build")
+            .is_none(),
+        "a disabled store is not a shaping source (`dynamic_store_present` must be false)"
+    );
+
+    // With a provisioned source the world exists — and still carries no stale row.
+    std::fs::write(
+        ConfigShapedDevices::path_for_config(&config),
+        static_shaped_devices_csv(),
+    )
+    .expect("the provisioned csv should write");
+    let inputs = build_shaping_inputs(&config, &artifacts)
+        .expect("shaping inputs should build")
+        .expect("the provisioned CSV is a live source");
+    assert!(
+        inputs
+            .circuits
+            .iter()
+            .all(|circuit| circuit.circuit_id != "stale-dyn"),
+        "a disabled store must fold zero rows: {:?}",
+        inputs
+            .circuits
+            .iter()
+            .map(|circuit| circuit.circuit_id.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // The file is the operator's: the gate never deletes or rewrites it.
+    assert_eq!(
+        std::fs::read_to_string(&store_path).expect("the store still exists"),
+        store_before,
+        "a disabled store stays byte-identical"
+    );
+
+    // The boundary: `enabled = true` still folds the same store.
+    config
+        .dynamic_circuits
+        .as_mut()
+        .expect("the test config carries the section")
+        .enabled = true;
+    let enabled_inputs = build_shaping_inputs(&config, &artifacts)
+        .expect("shaping inputs should build")
+        .expect("an enabled store is a shaping source");
+    assert!(
+        enabled_inputs
+            .circuits
+            .iter()
+            .any(|circuit| circuit.circuit_id == "stale-dyn"),
+        "enabled = true must keep folding the store"
+    );
+}
+
 /// The root node NAME of the exported effective tree: the top-level object's
 /// `name` (the same precedence `collect_exported_effective_nodes` uses), else its
 /// key. This is what a blank rule attachment means for a promoted row (u12).

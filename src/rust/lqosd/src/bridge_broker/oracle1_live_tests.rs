@@ -11,8 +11,8 @@
 //!      driven through `build_effective_topology_artifacts_from_canonical_with_
 //!      runtime_queue_context` → `publish_effective_topology_artifacts` →
 //!      `dataplane_transaction.json`, the REAL desired `DataplaneTransaction`;
-//!   2. `translate::semantic_diff(desired, base, slot_order)` produces the REAL
-//!      per-op sequence (`deltas`);
+//!   2. `translate::semantic_diff(desired, base, slot_order, blocked_prefixes)`
+//!      produces the REAL per-op sequence (`deltas`);
 //!   3. the coherent delta `D*` is the union of the deltas' CHANGED ops.
 //!
 //! The corpus includes a plain tree, an AP served through a station (an
@@ -785,6 +785,7 @@ fn coherent_delta(base: &DataplaneTransaction, deltas: &[DataplaneTransaction]) 
         lpm_delta: Vec::new(),
         apply_mode: Default::default(),
         circuit_capacity: None,
+        blocked_prefixes: Vec::new(),
     }
 }
 
@@ -804,6 +805,7 @@ fn all_ops_union(deltas: &[DataplaneTransaction]) -> DataplaneTransaction {
         lpm_delta: Vec::new(),
         apply_mode: Default::default(),
         circuit_capacity: None,
+        blocked_prefixes: Vec::new(),
     };
     for delta in deltas {
         tx.inner_ops.extend(delta.inner_ops.iter().cloned());
@@ -952,7 +954,7 @@ fn build_case_tx(
     _held: bool,
     ap_with_attachment: bool,
 ) -> GoldenCase {
-    let outcome = semantic_diff(&desired_tx, Some(&base_tx), None);
+    let outcome = semantic_diff(&desired_tx, Some(&base_tx), None, &[], false);
     // P7/B3 retired: the producer no longer HOLDS a changed
     // `libreqos:generated:*` subtree — every real transition emits a coherent
     // delta (a steady/no-op transition is `None`). The caller's historical
@@ -968,6 +970,7 @@ fn build_case_tx(
         lpm_delta: Vec::new(),
         apply_mode: Default::default(),
         circuit_capacity: None,
+        blocked_prefixes: Vec::new(),
     });
     // The producer IS the coherent delta now; `all_ops_delta` is retained as an
     // alias for the (retired) fallback corpus.
@@ -2072,7 +2075,7 @@ fn structural_view_emits_explicit_del_for_a_survivors_removed_mapping() {
         "198.51.100.77",
         (5.0, 2.0, 50.0, 20.0),
     );
-    let outcome = semantic_diff(&desired.compile(), Some(&base.compile()), None);
+    let outcome = semantic_diff(&desired.compile(), Some(&base.compile()), None, &[], false);
     let delta = outcome
         .delta
         .expect("the transition must emit a coherent delta");
@@ -2102,7 +2105,7 @@ fn structural_view_does_not_del_a_pending_circuits_mapping_early() {
     let base = canonical_base();
     let mut desired = base.clone();
     remove_circuit(&mut desired, "circuit-beta");
-    let outcome = semantic_diff(&desired.compile(), Some(&base.compile()), None);
+    let outcome = semantic_diff(&desired.compile(), Some(&base.compile()), None, &[], false);
 
     let delta = outcome
         .delta

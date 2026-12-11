@@ -34,9 +34,11 @@ LibreQoS v3 documentation, configuration, and the Node Manager UI.
 - **Worker (DPDK Worker Core):** A dedicated CPU core running a `bridge_rs`
   packet-processing loop. Setup reserves 2 cores for the OS/control plane and
   sizes workers from available cores, NIC hardware queues, and link rate.
-- **Queue Mode (`shape` vs `observe`):** Controlled in `bridge_rs` by
-  `bridge.conf.queue_mode` or `LIBREQOS_DPDK_QUEUE_MODE` (latched at bridge
-  launch; requires restarting `libreqos-bridge`). `shape` runs full
+- **Queue Mode (`shape` vs `observe`):** Resolved by `bridge_rs` from
+  `LIBREQOS_DPDK_QUEUE_MODE`, rendered by `lqos_setup` from
+  `lqos.conf [queues] queue_mode` (the typed `bridge.conf.queue_mode` is a
+  deprecated, warned fallback; latched at bridge launch and requires restarting
+  `libreqos-bridge`). `shape` runs full
   hierarchical HTB/DRR + CakeCore shaping; `observe` forwards packets through
   a single-FIFO pass-through with per-circuit counters and **no** shaping or
   AQM protection.

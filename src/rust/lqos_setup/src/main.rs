@@ -3,6 +3,7 @@ mod bridge_mode;
 mod config_builder;
 mod interfaces;
 mod ip_range;
+mod migrate_classic;
 mod preflight;
 mod service_handoff;
 mod setup_actions;
@@ -97,6 +98,31 @@ enum Command {
         #[arg(long, default_value_t = false)]
         dry_run: bool,
     },
+    /// Optional one-way migration from the legacy classic pair
+    /// (network.json + ShapedDevices.csv) to libreqos_network.json.
+    MigrateClassicTopology {
+        /// Print the generated document and change nothing.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
+        /// Do not prompt for confirmation.
+        #[arg(long, default_value_t = false)]
+        yes: bool,
+        /// Replace an existing libreqos_network.json (it is backed up first).
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Write/validate/back up, but leave the topology source unchanged.
+        #[arg(long, default_value_t = false)]
+        no_switch: bool,
+    },
+    /// Internal runtime arm: re-render the managed ports plan from the current
+    /// lqos.conf + persisted hardware facts. Runs from
+    /// libreqos-ports-plan.service before the bridge's EnvironmentFile load.
+    #[command(hide = true)]
+    RenderPortsPlan {
+        /// NIC/VM RX queue count override (recovery when the netdev is bound).
+        #[arg(long)]
+        queues: Option<u32>,
+    },
 }
 
 /// Derive + write the managed ports plan (B.4 wiring). Returns a process code.
@@ -121,7 +147,16 @@ fn run_ports_plan(
             return 1;
         }
     };
-    let facts = match gather_facts(&cfg, wan, queues, !dry_run) {
+    let live_queues = lqos_setup::port_class::min_live_queue_count(&[wan, lan]);
+    if let (Some(requested), Some(live)) = (queues, live_queues)
+        && requested > live
+    {
+        eprintln!(
+            "ports-plan: WARNING --queues {requested} exceeds the live netdev queue count {live}; \
+             verify the VF/NIC queue capability"
+        );
+    }
+    let facts = match gather_facts(&cfg, wan, queues.or(live_queues), !dry_run) {
         Ok(f) => f,
         Err(e) => {
             eprintln!("ports-plan: {e}");
@@ -135,13 +170,22 @@ fn run_ports_plan(
             facts.physical_cores
         );
     }
-    let driver = driver
-        .or_else(|| lqos_setup::bootstrap::bridge_env_value("LQOS_DPDK_ORIG_WAN_DRIVER"))
-        .unwrap_or_else(|| "mlx5_core".to_string());
+    let Some(driver) = driver
+        .or_else(|| lqos_setup::port_class::resolve_pre_bind_driver(wan, "WAN"))
+    else {
+        eprintln!(
+            "ports-plan: cannot resolve the WAN NIC driver for {wan}; pass --driver or set \
+             LIBREQOS_SETUP_NIC_DRIVER in bridge.env"
+        );
+        return 1;
+    };
     // (the reviewer (3)) NEVER hardcode iommu_present: an Intel no-IOMMU host must
     // get VfioNoiommu, else the bind fails.
     let Some(plan) = plan(&driver, lqos_setup::port_class::iommu_present()) else {
-        eprintln!("ports-plan: unsupported NIC driver '{driver}' (Tier 3: no managed plan)");
+        eprintln!(
+            "ports-plan: no packaged DPDK plan for NIC driver '{driver}' (check \
+             pmds_expected.txt / the support matrix)"
+        );
         return 1;
     };
     // (the reviewer (4)) the dry-run takes the SAME provenance-aware path as the
@@ -172,6 +216,23 @@ fn run_ports_plan(
         }
         Err(e) => {
             eprintln!("ports-plan: write failed: {e}");
+            1
+        }
+    }
+}
+
+fn run_render_ports_plan(queues: Option<u32>) -> i32 {
+    match lqos_setup::port_class::render_ports_plan_from_current_facts(queues) {
+        Ok((_out, message, degraded)) => {
+            if degraded {
+                eprintln!("{message}");
+            } else {
+                println!("{message}");
+            }
+            0
+        }
+        Err(err) => {
+            eprintln!("ports-plan: render failed and no fallback was possible: {err}");
             1
         }
     }
@@ -340,12 +401,20 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
                         (ENV_ORIG_WAN_DRIVER, &wp.wan),
                         (ENV_ORIG_LAN_DRIVER, &wp.lan),
                     ] {
-                        let drv = lqos_setup::port_class::driver_of_bdf(bdf)
-                            .filter(|driver| !lqos_setup::nic_bind::is_dpdk_driver(driver))
-                            .or_else(|| state_original_driver_for_bdf(bdf))
-                            .or_else(|| lqos_setup::nic_bind::kernel_driver_for(&sysfs, bdf))
-                            .or_else(|| bridge_env_value(role_key))
-                            .unwrap_or_else(|| "mlx5_core".to_string());
+                        let role = if role_key == ENV_ORIG_WAN_DRIVER {
+                            "WAN"
+                        } else {
+                            "LAN"
+                        };
+                        let Some(drv) =
+                            lqos_setup::port_class::resolve_pre_bind_driver(bdf, role)
+                        else {
+                            eprintln!(
+                                "bind-nics (wires): cannot resolve the pre-bind driver for \
+                                 {role} {bdf}"
+                            );
+                            return 1;
+                        };
                         port_drivers_owned.push((bdf.clone(), drv));
                     }
                 }
@@ -486,13 +555,18 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
             // Derive from the NIC CLASS, not the host's available drivers: a
             // virtio port needs `uio_pci_generic` (+ the 1af4 1041 new_id),
             // not vfio; an mlx5 stays in place. `decide_mode` alone would pick
-            // vfio for a virtio VM (the .37.8 bind hole).
-            let driver = lqos_setup::port_class::driver_of_bdf(&pair.wan)
-                .filter(|driver| !lqos_setup::nic_bind::is_dpdk_driver(driver))
-                .or_else(|| bridge_env_value(ENV_ORIG_WAN_DRIVER))
-                .unwrap_or_else(|| "mlx5_core".to_string());
-            match lqos_setup::port_class::plan(&driver, lqos_setup::port_class::iommu_present()) {
-                Some(plan) => match plan.bind_mode {
+            // vfio for a virtio VM (the .37.8 bind hole). Never default an
+            // unresolved driver to mlx5.
+            match lqos_setup::port_class::resolve_pre_bind_driver(&pair.wan, "WAN").and_then(
+                |driver| {
+                    lqos_setup::port_class::plan(
+                        &driver,
+                        lqos_setup::port_class::iommu_present(),
+                    )
+                    .map(|plan| (driver, plan))
+                },
+            ) {
+                Some((driver, plan)) => match plan.bind_mode {
                     Some(mode) => mode,
                     None => {
                         println!("bind-nics: {driver} stays in place (no bind required)");
@@ -503,8 +577,8 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
                     Some(mode) => mode,
                     None => {
                         eprintln!(
-                            "UNTESTED: no DPDK class for '{driver}' and neither vfio-pci nor \
-                             uio_pci_generic is available on this host."
+                            "UNTESTED: no packaged DPDK class for the resolved WAN driver, and \
+                             neither vfio-pci nor uio_pci_generic is available on this host."
                         );
                         return 1;
                     }
@@ -541,6 +615,27 @@ fn run_bind_nics(mode: Option<String>, unbind: bool, original_driver: Option<Str
         ENV_ORIGINAL_DRIVER,
         lan_now.as_deref().or(wan_now.as_deref()),
     );
+
+    // Persist the pre-bind NIC queue fact before the netdev disappears. The
+    // packaged shell bind does this too; this covers the `lqos_setup bind-nics`
+    // path. A bound/absent NIC leaves the prior fact untouched.
+    let mut queue_fact: Option<u32> = None;
+    for bdf in [&pair.wan, &pair.lan] {
+        if let Some(queues) = lqos_setup::port_class::nic_rx_queue_count(bdf) {
+            queue_fact = Some(queue_fact.map_or(queues, |current| current.min(queues)));
+        }
+    }
+    if let Some(queues) = queue_fact {
+        if let Err(err) = bootstrap::set_state_value("LQOS_DPDK_NIC_QUEUES", &queues.to_string()) {
+            eprintln!("WARN: could not persist LQOS_DPDK_NIC_QUEUES={queues}: {err}");
+        } else {
+            println!("persisted NIC queue fact: min RX queues={queues}");
+        }
+    } else {
+        eprintln!(
+            "WARN: no live netdev queue fact; keeping any persisted LQOS_DPDK_NIC_QUEUES"
+        );
+    }
 
     for bdf in [&pair.lan, &pair.wan] {
         match bind(&sysfs, bdf, mode) {
@@ -595,6 +690,7 @@ fn run_tui(skip_if_ready: bool) {
         let config = lqos_config::load_config().unwrap_or_default();
         (config.node_id.clone(), config.node_name.clone())
     };
+    let config_warning = CURRENT_CONFIG.lock().config_warning.clone();
 
     ui.add_layer(
         Dialog::new()
@@ -632,6 +728,7 @@ fn run_tui(skip_if_ready: bool) {
                             )
                             .child(TextView::new(" - Admin user exists?")),
                     )
+                    .child(TextView::new(config_warning.unwrap_or_default()))
                     .child(TextView::new(" "))
                     .child(
                         LinearLayout::horizontal()
@@ -663,6 +760,17 @@ fn run_tui(skip_if_ready: bool) {
             .button("Web Users", webusers::webusers_menu)
             .button("SAVE CONFIG", finalize),
     );
+
+    if let Some(message) = existing_config_load_error() {
+        ui.add_layer(
+            Dialog::around(TextView::new(message))
+                .title("Existing Config Unreadable")
+                .button("OK", |s| {
+                    s.pop_layer();
+                }),
+        );
+    }
+
     ui.run();
 }
 
@@ -744,6 +852,21 @@ fn main() {
             driver,
             dry_run,
         }) => std::process::exit(run_ports_plan(&wan, &lan, queues, driver, dry_run)),
+        Some(Command::MigrateClassicTopology {
+            dry_run,
+            yes,
+            force,
+            no_switch,
+        }) => match migrate_classic::run(dry_run, yes, force, !no_switch) {
+            Ok(()) => std::process::exit(0),
+            Err(error) => {
+                eprintln!("migration failed: {error:#}");
+                std::process::exit(1);
+            }
+        },
+        Some(Command::RenderPortsPlan { queues }) => {
+            std::process::exit(run_render_ports_plan(queues))
+        }
         Some(Command::Tui) | None => run_tui(args.skip_if_ready),
     }
 }

@@ -59,6 +59,8 @@ const TRANSLATED_NAMESPACES = new Set([
     "flow_rtt_exclude",
     "graph",
     "help",
+    "impact",
+    "license",
     "login",
     "queue_mode",
     "sankey",
@@ -76,6 +78,7 @@ const TRANSLATED_NAMESPACES = new Set([
     "trial",
     "unknown_ips",
     "version",
+    "virtual_lanes",
 ]);
 
 const CONFIG_PREFIX = "config.";
@@ -148,6 +151,10 @@ const IDENTICAL_BY_DESIGN = new Map([
     ["common.table.up", "`Up` is the direction token the campaign keeps literal"],
     ["common.table.upload", "`Upload` is the loanword Brazilian operators use, and the table head names the direction"],
     ["common.worker", "the campaign keeps `worker` literal for the runtime concept, so badge and fact label share the word"],
+    ["common.value.zero_ms", "a measured zero and the `ms` unit: the campaign keeps `ms` literal, so the zero reading is the same text in both locales"],
+    ["dashlet.category.dns", "`DNS` is the acronym the campaign keeps literal, and it groups the three DNS widgets in the menu"],
+    ["circuit.tab.dns", "`DNS` is the acronym the campaign keeps literal; it names the circuit tab and the header row beside `RTT`"],
+    ["dashboard.tab.dns", "`DNS` is the acronym the campaign keeps literal; it names the dashboard tab beside the other tab labels"],
     ["config.devices.sqm_down", "`SQM` names the kernel facility and `Down` is a kept direction token, so only a space separates the two locales"],
     ["config.devices.sqm_up", "`SQM` names the kernel facility and `Up` is a kept direction token, so only a space separates the two locales"],
     ["config.dynamic_circuits.ranges.down_aria", "`Down` is a kept direction token plus the `Mbps` unit: an attribute label, not prose"],

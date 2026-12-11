@@ -27,6 +27,9 @@ disable_offload = [ "gso", "tso", "lro", "sg", "gro" ]
 # Default 1125; high-performance preset 2000. This is the soft cold-placement
 # packing objective, not a commit/ceiling cap.
 worker_capacity_mbps = 1125
+# Enable Virtual Lanes (ACM v2) fleet-wide by default for all subscribers.
+# Default false (per-circuit opt-in via the Circuit UI). Applied live (0-pause).
+virtual_lanes_enabled = false
 
 # EITHER:
 [bridge]

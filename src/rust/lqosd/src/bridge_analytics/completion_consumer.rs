@@ -372,6 +372,8 @@ pub(crate) struct Handoff {
 }
 
 impl Handoff {
+    /// Test-only: the test harness starts from an all-succeeded handoff.
+    #[cfg(test)]
     pub(crate) fn ok() -> Self {
         Self {
             netflow: true,

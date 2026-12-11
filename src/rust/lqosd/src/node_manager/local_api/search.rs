@@ -58,16 +58,28 @@ pub enum SearchResult {
     Circuit {
         id: String,
         name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plan_down_mbps: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plan_up_mbps: Option<f32>,
     },
     Device {
         circuit_id: String,
         name: String,
         circuit_name: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plan_down_mbps: Option<f32>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        plan_up_mbps: Option<f32>,
     },
     Site {
         idx: usize,
         name: String,
     },
+}
+
+fn positive_mbps(v: f32) -> Option<f32> {
+    (v.is_finite() && v > 0.0).then_some(v)
 }
 
 fn dynamic_longest_match_for_ip(
@@ -163,6 +175,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                     circuit_id: dev.circuit_id.clone(),
                     name,
                     circuit_name: dev.circuit_name.clone(),
+                    plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                    plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                 },
                 MAX_RESULTS,
             );
@@ -176,6 +190,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                     circuit_id: dev.circuit_id.clone(),
                     name,
                     circuit_name: dev.circuit_name.clone(),
+                    plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                    plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                 },
                 MAX_RESULTS,
             );
@@ -213,6 +229,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                                     circuit_id: dev.circuit_id.clone(),
                                     name,
                                     circuit_name: dev.circuit_name.clone(),
+                                    plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                                    plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                                 },
                                 MAX_RESULTS,
                             );
@@ -248,6 +266,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                                         circuit_id: dev.circuit_id.clone(),
                                         name,
                                         circuit_name: dev.circuit_name.clone(),
+                                        plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                                        plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                                     },
                                     MAX_RESULTS,
                                 );
@@ -273,6 +293,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                                         circuit_id: dev.circuit_id.clone(),
                                         name,
                                         circuit_name: dev.circuit_name.clone(),
+                                        plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                                        plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                                     },
                                     MAX_RESULTS,
                                 );
@@ -297,6 +319,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                             circuit_id: dev.circuit_id.clone(),
                             name,
                             circuit_name: dev.circuit_name.clone(),
+                            plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                            plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                         },
                         MAX_RESULTS,
                     );
@@ -328,6 +352,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                                 circuit_id: dev.circuit_id.clone(),
                                 name,
                                 circuit_name: dev.circuit_name.clone(),
+                                plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                                plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                             },
                             MAX_RESULTS,
                         );
@@ -354,6 +380,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                                 circuit_id: dev.circuit_id.clone(),
                                 name,
                                 circuit_name: dev.circuit_name.clone(),
+                                plan_down_mbps: positive_mbps(dev.download_max_mbps),
+                                plan_up_mbps: positive_mbps(dev.upload_max_mbps),
                             },
                             MAX_RESULTS,
                         );
@@ -377,6 +405,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                     SearchResult::Circuit {
                         id: sd.circuit_id.clone(),
                         name: sd.circuit_name.clone(),
+                        plan_down_mbps: positive_mbps(sd.download_max_mbps),
+                        plan_up_mbps: positive_mbps(sd.upload_max_mbps),
                     },
                     MAX_RESULTS,
                 );
@@ -393,6 +423,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                         circuit_id: sd.circuit_id.clone(),
                         name: sd.device_name.clone(),
                         circuit_name: sd.circuit_name.clone(),
+                        plan_down_mbps: positive_mbps(sd.download_max_mbps),
+                        plan_up_mbps: positive_mbps(sd.upload_max_mbps),
                     },
                     MAX_RESULTS,
                 );
@@ -412,6 +444,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                     SearchResult::Circuit {
                         id: sd.circuit_id.clone(),
                         name: sd.circuit_name.clone(),
+                        plan_down_mbps: positive_mbps(sd.download_max_mbps),
+                        plan_up_mbps: positive_mbps(sd.upload_max_mbps),
                     },
                     MAX_RESULTS,
                 );
@@ -428,6 +462,8 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
                         circuit_id: sd.circuit_id.clone(),
                         name: sd.device_name.clone(),
                         circuit_name: sd.circuit_name.clone(),
+                        plan_down_mbps: positive_mbps(sd.download_max_mbps),
+                        plan_up_mbps: positive_mbps(sd.upload_max_mbps),
                     },
                     MAX_RESULTS,
                 );
@@ -458,4 +494,32 @@ pub fn search_results(search: SearchRequest) -> Vec<SearchResult> {
     }
 
     results
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_result_serializes_optional_plan_speeds_without_breaking_omitted_fields() {
+        let with_plan = SearchResult::Circuit {
+            id: "cid-431".to_string(),
+            name: "Pathway Commercial".to_string(),
+            plan_down_mbps: positive_mbps(1000.0),
+            plan_up_mbps: positive_mbps(1000.0),
+        };
+        let json_with = serde_json::to_string(&with_plan).expect("serialize circuit");
+        assert!(json_with.contains("\"plan_down_mbps\":1000.0"));
+        assert!(json_with.contains("\"plan_up_mbps\":1000.0"));
+
+        let without_plan = SearchResult::Circuit {
+            id: "cid-0".to_string(),
+            name: "Unplanned".to_string(),
+            plan_down_mbps: positive_mbps(0.0),
+            plan_up_mbps: positive_mbps(-1.0),
+        };
+        let json_without = serde_json::to_string(&without_plan).expect("serialize omitted");
+        assert!(!json_without.contains("plan_down_mbps"));
+        assert!(!json_without.contains("plan_up_mbps"));
+    }
 }

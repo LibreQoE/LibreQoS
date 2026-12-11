@@ -508,7 +508,7 @@ fn dynamic_circuit_lifecycle_create_publish_apply_expire_and_no_churn() {
     );
 
     // 5. The semantic delta against the applied world is EXACTLY the create.
-    let create_diff = translate::semantic_diff(&desired, Some(&baseline), None);
+    let create_diff = translate::semantic_diff(&desired, Some(&baseline), None, &[], false);
     let create_delta = create_diff.delta.expect("a create publishes a delta");
     assert_eq!(
         leaf_upserts(&create_delta),
@@ -568,7 +568,7 @@ fn dynamic_circuit_lifecycle_create_publish_apply_expire_and_no_churn() {
         "a converged applied world re-emits nothing for the same artifact"
     );
     assert!(
-        translate::semantic_diff(&desired, state.applied.tx(), None)
+        translate::semantic_diff(&desired, state.applied.tx(), None, &[], false)
             .delta
             .is_none(),
         "the applied world IS the desired world — zero broker op delta"
@@ -598,7 +598,7 @@ fn dynamic_circuit_lifecycle_create_publish_apply_expire_and_no_churn() {
         "the reload must leave the dynamic circuit shaped"
     );
     assert!(
-        translate::semantic_diff(&after_reload, state.applied.tx(), None)
+        translate::semantic_diff(&after_reload, state.applied.tx(), None, &[], false)
             .delta
             .is_none(),
         "the reload must not emit a Remove op for the surviving circuit"
@@ -666,7 +666,7 @@ fn dynamic_circuit_lifecycle_create_publish_apply_expire_and_no_churn() {
         expired.generation, baseline.generation,
         "expiry returns the world to the baseline generation"
     );
-    let expiry_diff = translate::semantic_diff(&expired, state.applied.tx(), None);
+    let expiry_diff = translate::semantic_diff(&expired, state.applied.tx(), None, &[], false);
     let expiry_delta = expiry_diff.delta.expect("expiry publishes a delta");
     assert_eq!(
         leaf_removes(&expiry_delta),
@@ -756,7 +756,7 @@ fn dynamic_circuit_lifecycle_create_publish_apply_expire_and_no_churn() {
         || !store_has_circuit(&config),
     );
     let superseded = super::oracle1_live_tests::run_pipeline(&config);
-    let supersede_diff = translate::semantic_diff(&superseded, state.applied.tx(), None);
+    let supersede_diff = translate::semantic_diff(&superseded, state.applied.tx(), None, &[], false);
     let supersede_delta = supersede_diff.delta.expect("the supersede publishes a delta");
     assert_eq!(
         leaf_removes(&supersede_delta),

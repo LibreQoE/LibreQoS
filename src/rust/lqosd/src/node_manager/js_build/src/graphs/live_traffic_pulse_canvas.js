@@ -257,7 +257,7 @@ export class LiveTrafficPulseCanvas {
         const yLabel = (v) => {
             const abs = Math.abs(v);
             // translatable: false — "$1bps" is a regex replacement template that appends the unit, not copy
-            const text = abs < 1 ? "0" : scaleNumber(abs, 1).replace(/([TGMK])$/, " $1bps");
+            const text = abs < 1 ? "0" : String(scaleNumber(abs, 1)).replace(/([TGMK])$/, " $1bps");
             return v < 0 ? `-${text}` : text;
         };
         ctx.fillText(yLabel(this._downMax), axisW - 6, mid - plotH + 3);

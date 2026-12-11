@@ -34,6 +34,17 @@
                                     <div class="fw-semibold" id="mappedCircuitLimit" data-i18n="config.lts.status.checking">Checking...</div>
                                 </div>
                             </div>
+                            <div class="mt-3 d-none" id="hardwareIdRow">
+                                <div class="small text-body-secondary" data-i18n="config.lts.status.hardware_id">Hardware ID</div>
+                                <div class="input-group mt-1">
+                                    <input type="text" class="form-control font-monospace" id="hardwareIdValue" readonly autocomplete="off" spellcheck="false" aria-describedby="hardwareIdHelp">
+                                    <button type="button" class="btn btn-outline-secondary" id="copyHardwareId" data-i18n="config.lts.status.hardware_id_copy" data-i18n-aria-label="config.lts.status.hardware_id_copy_aria">
+                                        <i class="fa fa-copy me-1"></i> Copy
+                                    </button>
+                                </div>
+                                <div class="form-text" id="hardwareIdHelp" data-i18n="config.lts.status.hardware_id_help">Derived from this machine; used to bind a capacity licence.</div>
+                                <div class="visually-hidden" id="hardwareIdCopyStatus" aria-live="polite"></div>
+                            </div>
                             <p class="small text-body-tertiary mb-0 mt-2" data-cancel-cap-notice></p>
                             <div class="mt-3">
                                 <div class="small text-body-secondary" data-i18n="config.lts.status.capabilities">Capabilities</div>

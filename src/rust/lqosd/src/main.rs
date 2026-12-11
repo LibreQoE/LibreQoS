@@ -11,6 +11,7 @@ mod blackboard;
 pub mod bridge_analytics;
 pub mod bridge_broker;
 pub mod bridge_supervisor;
+mod classifier_freshness;
 mod dynamic_circuits;
 mod e2_rates;
 mod file_lock;
@@ -28,6 +29,7 @@ mod probe_provider;
 mod program_control;
 mod radius_accounting;
 mod remote_commands;
+mod acm_overrides;
 mod rtt_exclusions;
 mod scheduler_control;
 mod shaped_devices_tracker;
@@ -318,6 +320,9 @@ fn main() -> Result<()> {
     // powers the orphaned LTS submission trigger.
     bridge_analytics::start_bridge_analytics(&config, system_usage_tx.clone());
     bridge_supervisor::start_bridge_supervisor(&config);
+    // Observe-mode classifier freshness (Optimus Unit 2B): surface the
+    // boot-frozen bridge when the current topology artifact has moved ahead.
+    classifier_freshness::start(&config);
     // C2 (circuit-outage containment): the cold-path black-hole + churn
     // tripwire — ONE operator-visible surface that names a held circuit.
     outage_containment::start_outage_containment();
@@ -1303,13 +1308,14 @@ fn tree_summary_l2_data() -> Vec<(usize, Vec<(usize, lqos_config::NetworkJsonTra
 
 fn search_result_to_bus(entry: node_manager::SearchResult) -> lqos_bus::SearchResultEntry {
     match entry {
-        node_manager::SearchResult::Circuit { id, name } => {
+        node_manager::SearchResult::Circuit { id, name, .. } => {
             lqos_bus::SearchResultEntry::Circuit { id, name }
         }
         node_manager::SearchResult::Device {
             circuit_id,
             name,
             circuit_name,
+            ..
         } => lqos_bus::SearchResultEntry::Device {
             circuit_id,
             name,

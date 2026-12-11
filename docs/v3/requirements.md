@@ -16,20 +16,26 @@ LibreQoS v3 runs on a dedicated physical server or in a VM.
 
 ## CPU
 
-The DPDK bridge runs one worker per available physical CPU core after
-reserving two cores for the OS, `lqosd`, and the bridge's control threads, and
-each worker polls its NIC queues continuously:
+The DPDK bridge runs one worker per available physical CPU core on the
+dataplane NIC's NUMA node after reserving two cores for the OS, `lqosd`, and
+the bridge's control threads, and each worker polls its NIC queues
+continuously:
 
-`workers = min(physical cores − 2, NIC queues, target for the link rate)` (above
-1,070 Mbps the link target uses `ceil(link / 250)`).
+`workers = min(NIC-node physical cores − 2, NIC queues, target for the link rate)`
+(above 1,070 Mbps the link target uses `ceil(link / 250)`).
 
-- **More physical cores mean more workers** and more capacity. Setup counts
-  physical cores only; hyper-threads (SMT) are not used as workers.
+- **More physical cores on the NIC's NUMA node mean more workers** and more
+  capacity. Setup counts physical cores on the dataplane NIC's local NUMA node
+  only (`topology/thread_siblings_list`); hyper-threads (SMT) are not counted
+  for auto-sizing and are avoided automatically by worker placement up to the
+  node's available dedicated physical cores.
 - **Single-thread performance matters.** Each worker shapes the circuits placed
   on it, so a faster core carries more traffic per worker.
-- **Disable Hyper-Threading / SMT** in the BIOS/UEFI (recommended). A worker
-  polls without pause, and a busy sibling thread on the same core slows it
-  down.
+- **Disable Hyper-Threading / SMT** in the BIOS/UEFI (recommended). Even though
+  v3 avoids placing two dataplane workers on sibling threads up to the NIC
+  node's available dedicated physical cores, disabling SMT/HT eliminates
+  OS/control-thread contention on a polling core's sibling thread and maximizes
+  per-worker headroom.
   - AMD: usually `Advanced → AMD CBS → CPU Common Options → Thread Enablement →
     SMT Control`, set to `Disabled`.
   - Intel: the "Hyper-Threading" option, for example on HP servers under
@@ -38,6 +44,44 @@ each worker polls its NIC queues continuously:
 
 Throughput depends on the number of active circuits as well as the hardware;
 quote the two together. See [Known limitations](known-limitations.md).
+
+### Multi-socket, NUMA, and AMD EPYC BIOS settings
+
+LibreQoS v3 automatically pins the dataplane's hugepages, mbuf pool, and
+polling workers to the **dataplane NIC's local NUMA node** (choosing distinct
+physical cores first and avoiding `main_lcore`'s core/HT sibling when it shares
+that node). On a dual-socket server with a single dataplane NIC pair, the NIC's
+socket runs the DPDK dataplane and the second socket remains available for
+Linux, `lqosd`, and the WebUI.
+
+Verify the BIOS/UEFI settings below on multi-socket Intel Xeon and AMD EPYC
+servers (`libreqos-v3-preflight` flags the most common misconfigurations):
+
+- **Disable Node / Memory Interleaving (required on multi-socket servers).**
+  Leaving BIOS Node Interleaving or Memory Interleaving enabled collapses
+  multiple sockets into a single NUMA node in Linux, hiding locality from DPDK
+  and causing silent cross-socket memory traffic and packet drops. Confirm
+  `numactl --hardware` (or `lscpu`) reports one NUMA node per socket.
+- **Disable Hyper-Threading / SMT (recommended).** See the CPU section above.
+  If you cannot reboot to disable SMT/HT immediately, do not set
+  `[queues] workers` higher than `NIC-node physical cores − 2`: v3 places
+  polling workers on distinct physical cores on the NIC's NUMA node (avoiding
+  `main_lcore`'s core and HT sibling), leaving sibling threads idle.
+- **Keep both ports of a dataplane pair on the same NUMA node.** Install the
+  WAN and LAN ports (or all ports of a multi-wire deployment) on a dual-port
+  NIC or PCIe slots wired to the same CPU socket. Check with
+  `cat /sys/bus/pci/devices/<BDF>/numa_node`.
+- **AMD EPYC NUMA Per Socket (NPS):**
+  - Use **`NPS1`** on single-socket EPYC servers with ≤ 32 cores (or a single
+    dataplane NIC pair that needs all local cores on one node).
+  - Use **`NPS2`** on high-core-count EPYC servers (> 32 cores) or when
+    splitting memory channels between two PCIe risers.
+  - Avoid **`NPS4`** (and Intel **Sub-NUMA Clustering**) when a single
+    dataplane NIC needs more workers than one sub-node's physical core count
+    can supply.
+- **CPU power profile:** disable deep C-states and run the performance governor
+  (see [CPU power profile](power.md)) so polling cores never stall waking from
+  idle.
 
 ## Memory
 

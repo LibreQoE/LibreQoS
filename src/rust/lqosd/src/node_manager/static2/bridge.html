@@ -95,6 +95,38 @@
         </div>
     </section>
 
+    <section class="lqos-panel lqos-panel-flush">
+        <div class="lqos-panel-header">
+            <h2 class="lqos-panel-title" data-i18n="bridge.page.block_list">Block list</h2>
+            <span class="text-body-secondary small" id="bridgePageBlockNote" data-i18n="bridge.page.block_mode_unknown">
+                The running bridge does not report block-list counters.
+            </span>
+        </div>
+        <div class="table-responsive">
+            <table class="lqos-table lqos-table-dense lqos-table-auto align-middle mb-0">
+                <thead>
+                    <tr>
+                        <th data-i18n="bridge.page.block_direction">Direction</th>
+                        <th data-i18n="graph.axis.packets">Packets</th>
+                        <th data-i18n="graph.axis.bytes">Bytes</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td data-i18n="common.table.download">Download</td>
+                        <td id="bridgePageBlockDownloadPackets">0</td>
+                        <td id="bridgePageBlockDownloadBytes">0</td>
+                    </tr>
+                    <tr>
+                        <td data-i18n="common.table.upload">Upload</td>
+                        <td id="bridgePageBlockUploadPackets">0</td>
+                        <td id="bridgePageBlockUploadBytes">0</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
     <section class="lqos-panel">
         <div class="lqos-panel-header">
             <h2 class="lqos-panel-title" data-i18n="bridge.page.actions">Actions</h2>

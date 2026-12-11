@@ -32,9 +32,11 @@ function errorText(reason, serverMessage) {
     }
 }
 
-$("#btnCreateUser").on('click', () => {
+$("#firstRunForm").on('submit', (event) => {
+    event.preventDefault();
     let username = ($("#username").val() || "").trim();
     let password = $("#password").val();
+    let passwordConfirm = $("#passwordConfirm").val();
     let setupCode = ($("#setupCode").val() || "").trim();
     if (username === "") {
         alert(t("common.auth.username_required"));
@@ -42,6 +44,11 @@ $("#btnCreateUser").on('click', () => {
     }
     if (password === "") {
         alert(t("common.auth.password_required"));
+        return;
+    }
+    if (password !== passwordConfirm) {
+        $("#firstRunErrorText").text(t("first_run.error_password_mismatch"));
+        $("#firstRunError").removeClass("d-none").addClass("show");
         return;
     }
     if (setupCode === "") {

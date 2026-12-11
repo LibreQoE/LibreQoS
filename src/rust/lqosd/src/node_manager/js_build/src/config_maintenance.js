@@ -68,6 +68,10 @@ function renderOpenState(windowConfig) {
         setText("mwOpenState", t("config.maintenance.status.invalid"));
         return;
     }
+    if (start === end) {
+        setText("mwOpenState", t("config.maintenance.schedule.zero_length"));
+        return;
+    }
     const range = {start: windowConfig.start_local, end: windowConfig.end_local};
     if (!zone) {
         setText("mwOpenState", t("config.maintenance.status.server_time", range));
@@ -75,7 +79,7 @@ function renderOpenState(windowConfig) {
     }
     const now = minutesInZone(new Date(), zone);
     if (now === null) {
-        setText("mwOpenState", t("config.maintenance.status.server_time", range));
+        setText("mwOpenState", t("config.maintenance.status.unknown_zone", {...range, zone}));
         return;
     }
     setText("mwOpenState", windowOpenAt(start, end, now)

@@ -251,3 +251,146 @@ fn debug_flat_bucket_e2_reads() {
     eprintln!("current_flat_bucket_names: {:?}", current_flat_bucket_names(&config));
     eprintln!("history: {:?}", previous_flat_bucket_assignments(&config, &["Generated_PN_1".to_string(), "Generated_PN_2".to_string()]));
 }
+
+/// U2 (`limpo_r3_capacity_flat_lpm_card_20261211.md`): with `use_binpacking = false`,
+/// adding or removing circuits at the front of sorted `circuit_id` order MUST
+/// move ZERO surviving circuits — both when previous state is persisted and on
+/// a stateless cold compile.
+#[test]
+fn flat_non_binpacking_cold_and_churn_moves_zero_existing_circuits() {
+    let mut config = flat_test_config("lqos-topology-flat-nonbp-churn", 8);
+    config.queues.use_binpacking = false;
+
+    let initial: Vec<(String, f32)> = (10010..10030)
+        .map(|id| (id.to_string(), 100.0))
+        .collect();
+    let initial_refs: Vec<(&str, f32)> = initial.iter().map(|(s, r)| (s.as_str(), *r)).collect();
+    write_flat_test_devices(&config, &initial_refs);
+    let artifacts = flat_test_artifacts(&config);
+    publish_effective_topology_artifacts(&config, &artifacts).expect("publish initial");
+    let before = flat_assignment(
+        &build_shaping_inputs(&config, &artifacts)
+            .expect("initial inputs")
+            .expect("initial inputs present"),
+    );
+    assert_eq!(before.len(), 20);
+    assert!(
+        before.values().all(|b| b.starts_with("Generated_PN_")),
+        "every circuit maps to a generated bucket"
+    );
+
+    // Remove the very first sorted circuit ("10010") and insert a new circuit
+    // before all remaining ones ("10001") — stateless RoundRobin shifted 100%
+    // of surviving circuits on this exact edit.
+    let mut churned: Vec<(String, f32)> = vec![("10001".to_string(), 100.0)];
+    churned.extend((10011..10030).map(|id| (id.to_string(), 100.0)));
+    let churned_refs: Vec<(&str, f32)> = churned.iter().map(|(s, r)| (s.as_str(), *r)).collect();
+    write_flat_test_devices(&config, &churned_refs);
+    lqos_topology_compile::materialize_manual_topology(&config)
+        .expect("rematerialize churned ShapedDevices.csv");
+    let after = flat_assignment(
+        &build_shaping_inputs(&config, &artifacts)
+            .expect("churned inputs")
+            .expect("churned inputs present"),
+    );
+    assert!(after.contains_key("10001"), "newly added front circuit must appear");
+    assert!(!after.contains_key("10010"), "removed front circuit must disappear");
+    assert_eq!(
+        changed_existing_assignments(&before, &after),
+        0,
+        "persisted non-binpacking flat compile must move 0 surviving circuits"
+    );
+
+    // Also verify a completely stateless (cold) compile of the churned set
+    // produces identical bucket assignments for all 19 surviving circuits.
+    let mut cold_cfg = flat_test_config("lqos-topology-flat-nonbp-cold-churn", 8);
+    cold_cfg.queues.use_binpacking = false;
+    write_flat_test_devices(&cold_cfg, &churned_refs);
+    let cold_artifacts = flat_test_artifacts(&cold_cfg);
+    let cold_after = flat_assignment(
+        &build_shaping_inputs(&cold_cfg, &cold_artifacts)
+            .expect("cold churned inputs")
+            .expect("cold churned inputs present"),
+    );
+    assert_eq!(
+        changed_existing_assignments(&before, &cold_after),
+        0,
+        "stateless cold non-binpacking flat compile must move 0 surviving circuits"
+    );
+}
+
+/// U2 upgrade-stickiness + bucket-count-change oracle: existing persisted
+/// assignments (e.g. from legacy RoundRobin) are preserved verbatim with 0
+/// moves under `use_binpacking = false`, while a queue-count change cleanly
+/// re-hashes to the new bucket set.
+#[test]
+fn flat_non_binpacking_preserves_prior_assignments_and_rehashes_on_bucket_change() {
+    let mut config = flat_test_config("lqos-topology-flat-nonbp-sticky", 2);
+    config.queues.use_binpacking = false;
+    let circuits = [
+        ("circuit-a", 100.0),
+        ("circuit-b", 80.0),
+        ("circuit-c", 60.0),
+        ("circuit-d", 40.0),
+    ];
+    write_flat_test_devices(&config, &circuits);
+    let artifacts = flat_test_artifacts(&config);
+    publish_effective_topology_artifacts(&config, &artifacts).expect("publish baseline");
+
+    // Flip every circuit's persisted bucket (simulating legacy RoundRobin
+    // assignments prior to upgrade) and verify they stay pinned when a new
+    // circuit is added.
+    let mut persisted = TopologyShapingInputsFile::load(&config).expect("load shaping_inputs");
+    for circuit in &mut persisted.circuits {
+        let (name, id) = if circuit.effective_parent_node_name == "Generated_PN_1" {
+            ("Generated_PN_2", "libreqos:generated:flat:bucket:1")
+        } else {
+            ("Generated_PN_1", "libreqos:generated:flat:bucket:0")
+        };
+        circuit.effective_parent_node_name = name.to_string();
+        circuit.effective_parent_node_id = id.to_string();
+    }
+    persisted.save(&config).expect("save flipped shaping_inputs");
+    let expected_pinned = flat_assignment(&persisted);
+
+    let with_new = [
+        ("circuit-a", 100.0),
+        ("circuit-b", 80.0),
+        ("circuit-c", 60.0),
+        ("circuit-d", 40.0),
+        ("circuit-e", 50.0),
+    ];
+    write_flat_test_devices(&config, &with_new);
+    lqos_topology_compile::materialize_manual_topology(&config)
+        .expect("rematerialize ShapedDevices.csv with circuit-e");
+    let rebuilt = flat_assignment(
+        &build_shaping_inputs(&config, &artifacts)
+            .expect("rebuild with new circuit")
+            .expect("rebuilt inputs present"),
+    );
+    assert_eq!(
+        changed_existing_assignments(&expected_pinned, &rebuilt),
+        0,
+        "upgrade under use_binpacking=false must preserve all prior assignments"
+    );
+    assert!(rebuilt.contains_key("circuit-e"));
+
+    // Changing bucket count invalidates prior bucket set and matches a cold compile.
+    config.queues.override_available_queues = Some(3);
+    let three_artifacts = flat_test_artifacts(&config);
+    let after_resize = flat_assignment(
+        &build_shaping_inputs(&config, &three_artifacts)
+            .expect("resize inputs")
+            .expect("resize inputs present"),
+    );
+    let mut cold_three = flat_test_config("lqos-topology-flat-nonbp-cold-3", 3);
+    cold_three.queues.use_binpacking = false;
+    write_flat_test_devices(&cold_three, &with_new);
+    let cold_three_artifacts = flat_test_artifacts(&cold_three);
+    let cold_three_map = flat_assignment(
+        &build_shaping_inputs(&cold_three, &cold_three_artifacts)
+            .expect("cold 3 inputs")
+            .expect("cold 3 inputs present"),
+    );
+    assert_eq!(after_resize, cold_three_map);
+}

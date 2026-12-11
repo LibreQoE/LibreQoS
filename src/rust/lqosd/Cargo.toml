@@ -15,6 +15,7 @@ chrono-tz = "0.10"
 analytics_ipc = { workspace = true }
 anyhow = { workspace = true }
 lqos_config = { path = "../lqos_config" }
+libreqos_hardware = { path = "../libreqos_hardware" }
 lqos_dataplane_types = { path = "../lqos_dataplane_types" }
 lqos_network_devices = { path = "../lqos_network_devices" }
 lqos_sys = { path = "../lqos_sys" }
@@ -34,6 +35,16 @@ tokio = { version = "1", features = [ "full" ] }
 once_cell = { workspace = true}
 lqos_bus = { path = "../lqos_bus" }
 lqos_api = { path = "../lqos_api" }
+lqos_mcp = { path = "../lqos_mcp" }
+# The MCP authorization server is an embedded library: default features off so
+# only the parts this daemon serves (the RFC 6749 core with the rustcrypto
+# primitives, plus RFC 9728 resource metadata) reach the graph. The crate's
+# `axum`/`http` service is deliberately NOT enabled: lqosd owns the listener and
+# serves exactly /oauth/mcp/*, never the crate's device or registration routes.
+oauth-as = { version = "=1.1.0", default-features = false, features = [
+    "rustcrypto",
+    "resource-metadata",
+] }
 signal-hook = "0.3"
 serde_json = { workspace = true }
 serde = { workspace = true }
@@ -94,3 +105,8 @@ futures-util = "0.3.31"
 [dev-dependencies]
 tokio = { version = "1", features = [ "full", "test-util" ] }
 toml = { workspace = true }
+# Test-only: counts `WebUsers::load_or_create` at the file-read seam, so the
+# tests can witness that the per-request account question never re-reads the
+# users file. The shipped dependency above is the same crate without the
+# feature, so a release build compiles neither the counter nor its accessor.
+lqos_config = { path = "../lqos_config", features = ["test-counters"] }

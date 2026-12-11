@@ -477,3 +477,51 @@ fn a_device_prefix_whose_address_is_ignored_keeps_its_broader_coverage() {
         "10.1.0.0/9 covers 10.0.0.0/9, so only the ignored /16 is removed"
     );
 }
+
+/// Phase-1a foundation: a lapsed machine-authored CircuitAdjustSpeed must not
+/// change the folded device rates even before the periodic sweep removes it.
+#[test]
+fn expired_machine_circuit_speed_is_not_applied() {
+    use lqos_config::ShapedDevice;
+    use lqos_overrides::{CircuitAdjustment, OverrideFile};
+
+    let device = ShapedDevice {
+        circuit_id: "c1".to_string(),
+        device_id: "d1".to_string(),
+        download_min_mbps: 100.0,
+        download_max_mbps: 200.0,
+        upload_min_mbps: 100.0,
+        upload_max_mbps: 200.0,
+        ..Default::default()
+    };
+    let speed = |expires_at_unix| CircuitAdjustment::CircuitAdjustSpeed {
+        circuit_id: "c1".to_string(),
+        min_download_bandwidth: Some(10.0),
+        max_download_bandwidth: Some(20.0),
+        min_upload_bandwidth: None,
+        max_upload_bandwidth: None,
+        expires_at_unix,
+    };
+
+    let no_operator_devices = std::collections::HashMap::new();
+    let mut expired = OverrideFile::default();
+    expired.add_circuit_adjustment(speed(Some(0)));
+    let (devices, _) = super::apply_runtime_shaped_device_overrides(
+        vec![device.clone()],
+        &expired,
+        &no_operator_devices,
+    );
+    assert_eq!(
+        devices[0].download_max_mbps, 200.0,
+        "an expired machine cap is filtered at compile time"
+    );
+
+    let mut live = OverrideFile::default();
+    live.add_circuit_adjustment(speed(Some(u64::MAX)));
+    let (devices, _) =
+        super::apply_runtime_shaped_device_overrides(vec![device], &live, &no_operator_devices);
+    assert_eq!(
+        devices[0].download_max_mbps, 20.0,
+        "an unexpired machine cap still applies"
+    );
+}

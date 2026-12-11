@@ -50,6 +50,12 @@ pub enum PublishedChannels {
     AsnTopDownload,
     AsnTopUpload,
     ExecutiveDashboardSummary,
+    /// Network-wide DNS resolution latency + top answering resolvers (1 Hz).
+    DnsSummary,
+    /// ACM v2 active virtual lanes & shared AP/OLT congestion signals (1 Hz).
+    AcmV2Summary,
+    /// Shaping Impact fleet summary (1 Hz).
+    ImpactSummary,
     /// Sentinel for a channel the server does not publish — e.g. a retired
     /// channel a stale client still subscribes to (the K3-retired
     /// `BakeryStatus`/`BakeryActivity` class).  Never sent by the server;

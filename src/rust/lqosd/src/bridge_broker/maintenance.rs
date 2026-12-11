@@ -26,13 +26,11 @@
 
 use lqos_dataplane_types::{
     ApplyMode, DataplaneInnerOp, DataplaneLeafAqm, DataplaneLeafOp, DataplaneTransaction, LeafRow,
-    churn_is_full_world_for, compute_owner_sets, policy3_owner_set_violation,
+    ReparentPlan, churn_is_full_world_for, classify_reparent_plan, compute_owner_sets,
+    is_pure_reparent_and_rates, policy3_owner_set_violation,
 };
+pub use lqos_dataplane_types::SHARD_CEILING_KBPS;
 use std::collections::{BTreeMap, HashMap};
-
-/// The engine's shard-tin ceil gate (`shard_tin::shard_eligible`): a circuit at
-/// or above this rate is SHARDED. In kbps (the leaf op's rate unit).
-pub const SHARD_CEILING_KBPS: u32 = 4_000_000;
 
 /// The conservative full-world install+drain pause upper bound (the R3 path sets
 /// both deadlines; `bridge_rs/config.rs` hard caps: 120 s install + 60 s drain).
@@ -195,6 +193,95 @@ pub fn reparent_spans_owners(
     policy3_owner_set_violation(&owner_sets, &successor_sets).is_some()
 }
 
+/// Shared pure-reparent classification for the broker, calling the exact same
+/// `classify_reparent_plan` used by the engine's `publish_driver.rs`.
+pub fn classify_broker_reparent_plan(
+    applied: &DataplaneTransaction,
+    owners: &BTreeMap<String, u16>,
+    delta: &DataplaneTransaction,
+) -> ReparentPlan {
+    let applied_inner_parents: HashMap<String, String> = applied
+        .inner_ops
+        .iter()
+        .filter_map(|op| match op {
+            DataplaneInnerOp::Upsert {
+                node_id,
+                parent_node_id,
+                ..
+            } => Some((node_id.clone(), parent_node_id.clone())),
+            _ => None,
+        })
+        .collect();
+    let applied_leaf_parent: HashMap<&str, &str> = applied
+        .leaf_ops
+        .iter()
+        .filter_map(|op| match op {
+            DataplaneLeafOp::Upsert {
+                circuit_id,
+                parent_node_id,
+                ..
+            } => Some((circuit_id.as_str(), parent_node_id.as_str())),
+            _ => None,
+        })
+        .collect();
+    let reparented_leaves: HashMap<String, String> = delta
+        .leaf_ops
+        .iter()
+        .filter_map(|op| match op {
+            DataplaneLeafOp::Upsert {
+                circuit_id,
+                parent_node_id,
+                ..
+            } if applied_leaf_parent
+                .get(circuit_id.as_str())
+                .is_some_and(|p| p != parent_node_id) =>
+            {
+                Some((circuit_id.clone(), parent_node_id.clone()))
+            }
+            DataplaneLeafOp::Move {
+                circuit_id,
+                new_parent_node_id,
+            } => Some((circuit_id.clone(), new_parent_node_id.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut successor_inner = applied_inner_parents.clone();
+    for op in &delta.inner_ops {
+        match op {
+            DataplaneInnerOp::Upsert {
+                node_id,
+                parent_node_id,
+                ..
+            } => {
+                successor_inner.insert(node_id.clone(), parent_node_id.clone());
+            }
+            DataplaneInnerOp::Move {
+                node_id,
+                new_parent_node_id,
+            } => {
+                successor_inner.insert(node_id.clone(), new_parent_node_id.clone());
+            }
+            _ => {}
+        }
+    }
+    let rows: Vec<LeafRow> = applied
+        .leaf_ops
+        .iter()
+        .filter_map(|op| match op {
+            DataplaneLeafOp::Upsert {
+                circuit_id,
+                parent_node_id,
+                ..
+            } => {
+                let worker = owners.get(circuit_id).copied().unwrap_or(u16::MAX);
+                Some((circuit_id.clone(), parent_node_id.clone(), worker))
+            }
+            _ => None,
+        })
+        .collect();
+    classify_reparent_plan(&rows, &applied_inner_parents, &reparented_leaves, &successor_inner)
+}
+
 fn applied_leaf<'a>(
     applied: Option<&'a DataplaneTransaction>,
     circuit_id: &str,
@@ -282,10 +369,12 @@ fn rate_only_delta(delta: &DataplaneTransaction, applied: &DataplaneTransaction)
     true
 }
 
-fn leaf_ceil_kbps(op: &DataplaneLeafOp) -> u32 {
+fn leaf_is_sharded(op: &DataplaneLeafOp) -> bool {
     match op {
-        DataplaneLeafOp::Upsert { download, .. } => download.ceil_kbps,
-        DataplaneLeafOp::Remove { .. } | DataplaneLeafOp::Move { .. } => 0,
+        DataplaneLeafOp::Upsert {
+            download, upload, ..
+        } => download.ceil_kbps > SHARD_CEILING_KBPS || upload.ceil_kbps > SHARD_CEILING_KBPS,
+        DataplaneLeafOp::Remove { .. } | DataplaneLeafOp::Move { .. } => false,
     }
 }
 
@@ -309,6 +398,8 @@ pub fn pause_class(
     world: usize,
     override_ops: Option<usize>,
     owners: &BTreeMap<String, u16>,
+    applied_provenance_is_report: bool,
+    applied_blocked_prefixes: &[(u8, [u8; 16])],
 ) -> Option<PauseClass> {
     // Baseline (the complete-world install) is unambiguous.
     if matches!(delta.apply_mode, ApplyMode::Baseline) {
@@ -322,14 +413,10 @@ pub fn pause_class(
     {
         return Some(PauseClass::CapacityRegrow);
     }
-    // Kind flip + shard-set change: per-leaf against the applied base.
+    // Kind flip + shard-set change: per-leaf against the applied base (both
+    // download and upload ceilings vs SHARD_CEILING_KBPS).
     for op in &delta.leaf_ops {
-        let DataplaneLeafOp::Upsert {
-            circuit_id,
-            download,
-            ..
-        } = op
-        else {
+        let DataplaneLeafOp::Upsert { circuit_id, .. } = op else {
             continue;
         };
         match applied_leaf(applied, circuit_id) {
@@ -337,21 +424,41 @@ pub fn pause_class(
                 if leaf_aqm_kind(op) != leaf_aqm_kind(base) {
                     return Some(PauseClass::KindFlip);
                 }
-                let base_ceil = leaf_ceil_kbps(base);
-                // A re-rate crossing the shard boundary (either direction).
-                if (base_ceil > SHARD_CEILING_KBPS) != (download.ceil_kbps > SHARD_CEILING_KBPS) {
+                // A re-rate crossing the shard boundary (either direction, DL or UL).
+                if leaf_is_sharded(base) != leaf_is_sharded(op) {
                     return Some(PauseClass::ShardSetChange);
                 }
             }
             // A new `>4G` circuit is a shard-set change (a fresh sharded member).
-            None if download.ceil_kbps > SHARD_CEILING_KBPS => {
+            None if leaf_is_sharded(op) => {
                 return Some(PauseClass::ShardSetChange);
             }
             None => {}
         }
     }
-    // Span-changing reparent (the shared owner-set predicate). A same-owner
-    // reparent leaves the owner set unchanged ⇒ PAUSE-FREE (pin 1).
+    // Pure reparent + rates: classify via the exact same shared engine classifier.
+    // `SameOrShrinkNoMove` and single-`(from, to)` `RehomeMovePlan` execute pause-free
+    // (bypassing `churn_is_full_world_for`), while `RequiresR3` or non-Report provenance
+    // holds as `PauseClass::Reparent`.
+    if let Some(applied) = applied
+        && is_pure_reparent_and_rates(
+            delta,
+            applied,
+            applied_blocked_prefixes,
+            delta.circuit_capacity,
+            applied.circuit_capacity,
+        )
+    {
+        if owners.is_empty() || !applied_provenance_is_report {
+            return Some(PauseClass::Reparent);
+        }
+        return match classify_broker_reparent_plan(applied, owners, delta) {
+            ReparentPlan::SameOrShrinkNoMove | ReparentPlan::RehomeMovePlan { .. } => None,
+            ReparentPlan::RequiresR3(_) => Some(PauseClass::Reparent),
+        };
+    }
+    // Non-pure reparent (mixed with adds/removes/mappings/block-list): keep the
+    // strict owner-set guard.
     if let Some(applied) = applied
         && reparent_spans_owners(applied, owners, delta)
     {
@@ -451,6 +558,7 @@ mod tests {
             schema_version: None,
             apply_mode,
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -482,10 +590,20 @@ mod tests {
         }
     }
 
+    fn pc(
+        delta: &DataplaneTransaction,
+        applied: Option<&DataplaneTransaction>,
+        world: usize,
+        override_ops: Option<usize>,
+        owners: &BTreeMap<String, u16>,
+    ) -> Option<PauseClass> {
+        pause_class(delta, applied, world, override_ops, owners, true, &[])
+    }
+
     #[test]
     fn baseline_is_pause_class() {
         assert_eq!(
-            pause_class(&tx(ApplyMode::Baseline), None, 100, None, &BTreeMap::new()),
+            pc(&tx(ApplyMode::Baseline), None, 100, None, &BTreeMap::new()),
             Some(PauseClass::Baseline)
         );
     }
@@ -494,7 +612,7 @@ mod tests {
     fn small_leaf_churn_is_pause_free() {
         let mut d = tx(ApplyMode::Incremental);
         d.leaf_ops.push(leaf("c-1", 100_000, "cake"));
-        assert_eq!(pause_class(&d, None, 50_000, None, &BTreeMap::new()), None);
+        assert_eq!(pc(&d, None, 50_000, None, &BTreeMap::new()), None);
     }
 
     #[test]
@@ -502,7 +620,23 @@ mod tests {
         let mut d = tx(ApplyMode::Incremental);
         d.leaf_ops.push(leaf("c-1", 5_000_000, "cake"));
         assert_eq!(
-            pause_class(&d, None, 50_000, None, &BTreeMap::new()),
+            pc(&d, None, 50_000, None, &BTreeMap::new()),
+            Some(PauseClass::ShardSetChange)
+        );
+    }
+
+    #[test]
+    fn an_upload_gt_4g_rerate_is_a_shard_set_change() {
+        let mut base = tx(ApplyMode::Incremental);
+        base.leaf_ops.push(leaf("c-1", 100_000, "cake"));
+        let mut d = tx(ApplyMode::Incremental);
+        let mut op = leaf("c-1", 100_000, "cake");
+        if let DataplaneLeafOp::Upsert { upload, .. } = &mut op {
+            upload.ceil_kbps = 5_000_000;
+        }
+        d.leaf_ops.push(op);
+        assert_eq!(
+            pc(&d, Some(&base), 50_000, None, &BTreeMap::new()),
             Some(PauseClass::ShardSetChange)
         );
     }
@@ -514,13 +648,13 @@ mod tests {
         let mut d = tx(ApplyMode::Incremental);
         d.leaf_ops.push(leaf("c-1", 2_000_000, "cake"));
         assert_eq!(
-            pause_class(&d, Some(&base), 50_000, None, &BTreeMap::new()),
+            pc(&d, Some(&base), 50_000, None, &BTreeMap::new()),
             Some(PauseClass::ShardSetChange)
         );
         // a sub-4G re-rate (both sides below) is pause-free.
         let mut base2 = tx(ApplyMode::Incremental);
         base2.leaf_ops.push(leaf("c-1", 3_000_000, "cake"));
-        assert_eq!(pause_class(&d, Some(&base2), 50_000, None, &BTreeMap::new()), None);
+        assert_eq!(pc(&d, Some(&base2), 50_000, None, &BTreeMap::new()), None);
     }
 
     #[test]
@@ -530,7 +664,7 @@ mod tests {
         let mut d = tx(ApplyMode::Incremental);
         d.leaf_ops.push(leaf("c-1", 100_000, "fq_codel"));
         assert_eq!(
-            pause_class(&d, Some(&base), 50_000, None, &BTreeMap::new()),
+            pc(&d, Some(&base), 50_000, None, &BTreeMap::new()),
             Some(PauseClass::KindFlip)
         );
     }
@@ -545,7 +679,7 @@ mod tests {
                 circuit_id: "c-1".to_string(),
                 device_id: "d-1".to_string(),
             });
-        assert_eq!(pause_class(&d, None, 50_000, None, &BTreeMap::new()), None);
+        assert_eq!(pc(&d, None, 50_000, None, &BTreeMap::new()), None);
     }
 
     #[test]
@@ -554,10 +688,10 @@ mod tests {
         for i in 0..500 {
             d.leaf_ops.push(leaf(&format!("c-{i}"), 100_000, "cake"));
         }
-        assert_eq!(pause_class(&d, None, 500, None, &BTreeMap::new()), Some(PauseClass::FullWorld));
+        assert_eq!(pc(&d, None, 500, None, &BTreeMap::new()), Some(PauseClass::FullWorld));
         // the SAME op count on a huge world (below the ×threshold) is pause-free
         // (the shared predicate's world scaling).
-        assert_eq!(pause_class(&d, None, 50_000_000, None, &BTreeMap::new()), None);
+        assert_eq!(pc(&d, None, 50_000_000, None, &BTreeMap::new()), None);
     }
 
     fn leaf_parent(cid: &str, parent: &str, ceil_kbps: u32, kind: &str) -> DataplaneLeafOp {
@@ -593,38 +727,87 @@ mod tests {
     }
 
     #[test]
-    fn span_changing_reparent_defers_same_owner_does_not() {
+    fn span_changing_reparent_defers_only_when_unrehomable_or_non_report() {
         let mut applied = tx(ApplyMode::Incremental);
         applied.inner_ops.push(inner("site-a", "root"));
         applied.inner_ops.push(inner("site-b", "root"));
+        applied.inner_ops.push(inner("site-c", "root"));
         applied.leaf_ops.push(leaf_parent("c-1", "site-a", 100_000, "cake"));
         applied.leaf_ops.push(leaf_parent("c-2", "site-b", 100_000, "cake"));
-        // c-3 keeps site-a non-empty so a same-owner move does NOT empty a node.
         applied.leaf_ops.push(leaf_parent("c-3", "site-a", 100_000, "cake"));
+        applied.leaf_ops.push(leaf_parent("c-4", "site-c", 100_000, "cake"));
         let mut d = tx(ApplyMode::Incremental);
         d.leaf_ops.push(leaf_parent("c-1", "site-b", 100_000, "cake"));
-        // c-1(w0) -> site-b which already holds c-2(w1): site-b gains w0 => a SPAN change.
+        // c-1(w0) -> site-b ({w1}): single-(from=0, to=1) RehomeMovePlan => PAUSE-FREE!
         let cross = BTreeMap::from([
             ("c-1".to_string(), 0u16),
             ("c-2".to_string(), 1u16),
             ("c-3".to_string(), 0u16),
+            ("c-4".to_string(), 2u16),
         ]);
+        assert_eq!(pc(&d, Some(&applied), 50_000, None, &cross), None);
+        // Same delta under AckFold (non-Report) provenance holds until Report arrives.
         assert_eq!(
-            pause_class(&d, Some(&applied), 50_000, None, &cross),
+            pause_class(&d, Some(&applied), 50_000, None, &cross, false, &[]),
             Some(PauseClass::Reparent)
         );
-        // all on w0 => every owner set is unchanged ({w0}) => PAUSE-FREE (pin 1).
+        // Two distinct source workers (w0 + w2) entering site-b ({w1}) cannot use a single
+        // MovePlan => RequiresR3 => holds as PauseClass::Reparent!
+        let mut d_multi = d.clone();
+        d_multi.leaf_ops.push(leaf_parent("c-4", "site-b", 100_000, "cake"));
+        assert_eq!(
+            pc(&d_multi, Some(&applied), 50_000, None, &cross),
+            Some(PauseClass::Reparent)
+        );
+        // All on w0 => SameOrShrinkNoMove => PAUSE-FREE.
         let same = BTreeMap::from([
             ("c-1".to_string(), 0u16),
             ("c-2".to_string(), 0u16),
             ("c-3".to_string(), 0u16),
+            ("c-4".to_string(), 0u16),
         ]);
-        assert_eq!(pause_class(&d, Some(&applied), 50_000, None, &same), None);
-        // no owner data (a pre-owner bridge) => inert.
+        assert_eq!(pc(&d, Some(&applied), 50_000, None, &same), None);
+        // Empty owners fails closed on a pure reparent until authoritative report arrives.
         assert_eq!(
-            pause_class(&d, Some(&applied), 50_000, None, &BTreeMap::new()),
-            None
+            pc(&d, Some(&applied), 50_000, None, &BTreeMap::new()),
+            Some(PauseClass::Reparent)
         );
+    }
+
+    #[test]
+    fn jackrabbit_inner_site_move_to_empty_orphans_is_pause_free() {
+        // Exact Dec 9 Jackrabbit incident: Medano Heights Apt 2 (2 inners, 5 leaves)
+        // moving from Apt 3 to empty Orphans, even over a small world where op count
+        // would otherwise trigger full-world bulk threshold.
+        let mut applied = tx(ApplyMode::Incremental);
+        applied.inner_ops.push(inner("apt3", "root"));
+        applied.inner_ops.push(inner("apt2", "apt3"));
+        applied.inner_ops.push(inner("apt2_ap", "apt2"));
+        applied.inner_ops.push(inner("orphans", "root"));
+        for i in 1..=5 {
+            applied
+                .leaf_ops
+                .push(leaf_parent(&format!("c-{i}"), "apt2_ap", 100_000, "cake"));
+        }
+        applied.leaf_ops.push(leaf_parent("c-keep", "apt3", 100_000, "cake"));
+        let mut d = tx(ApplyMode::Incremental);
+        d.inner_ops.push(inner("apt2", "orphans"));
+
+        // Case A: all 5 leaves on w0 -> SameOrShrinkNoMove -> PAUSE-FREE.
+        let single_owner = BTreeMap::from([
+            ("c-1".to_string(), 0u16),
+            ("c-2".to_string(), 0u16),
+            ("c-3".to_string(), 0u16),
+            ("c-4".to_string(), 0u16),
+            ("c-5".to_string(), 0u16),
+            ("c-keep".to_string(), 1u16),
+        ]);
+        assert_eq!(pc(&d, Some(&applied), 6, None, &single_owner), None);
+
+        // Case B: 4 leaves on w0 + 1 leaf on w1 -> RehomeMovePlan(1->0) -> PAUSE-FREE.
+        let mut two_owners = single_owner.clone();
+        two_owners.insert("c-5".to_string(), 1u16);
+        assert_eq!(pc(&d, Some(&applied), 6, None, &two_owners), None);
     }
 
     #[test]
@@ -648,8 +831,7 @@ mod tests {
         d.inner_ops.push(DataplaneInnerOp::Remove {
             node_id: "site-1".to_string(),
         });
-        // (an inner Move — a reparent — is the documented Q10 hole; not deferred)
-        assert_eq!(pause_class(&d, None, 50_000, None, &BTreeMap::new()), None);
+        assert_eq!(pc(&d, None, 50_000, None, &BTreeMap::new()), None);
     }
 
     fn inner_rate(node: &str, parent: &str, ceil_kbps: u32) -> DataplaneInnerOp {
@@ -683,7 +865,7 @@ mod tests {
     fn a_full_world_rate_only_delta_is_pause_free() {
         let (base, delta) = rate_only_world(500);
         assert_eq!(
-            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            pc(&delta, Some(&base), 500, None, &BTreeMap::new()),
             None
         );
     }
@@ -700,7 +882,7 @@ mod tests {
                 .push(inner_rate(&format!("n-{i}"), "root", 2));
         }
         assert_eq!(
-            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            pc(&delta, Some(&base), 500, None, &BTreeMap::new()),
             None
         );
     }
@@ -710,7 +892,7 @@ mod tests {
         let (base, mut delta) = rate_only_world(500);
         delta.circuit_capacity = Some(2048);
         assert_eq!(
-            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            pc(&delta, Some(&base), 500, None, &BTreeMap::new()),
             None
         );
     }
@@ -722,7 +904,7 @@ mod tests {
             *admin_up = false;
         }
         assert_eq!(
-            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            pc(&delta, Some(&base), 500, None, &BTreeMap::new()),
             Some(PauseClass::FullWorld)
         );
     }
@@ -741,7 +923,7 @@ mod tests {
         }
         delta.leaf_ops.push(op);
         assert_eq!(
-            pause_class(&delta, Some(&base), 50_000, None, &BTreeMap::new()),
+            pc(&delta, Some(&base), 50_000, None, &BTreeMap::new()),
             None
         );
     }
@@ -751,7 +933,7 @@ mod tests {
         let (base, mut delta) = rate_only_world(500);
         delta.schema_version = Some(7);
         assert_eq!(
-            pause_class(&delta, Some(&base), 500, None, &BTreeMap::new()),
+            pc(&delta, Some(&base), 500, None, &BTreeMap::new()),
             Some(PauseClass::FullWorld)
         );
     }

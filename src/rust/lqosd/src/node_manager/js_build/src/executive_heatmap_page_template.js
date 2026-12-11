@@ -9,6 +9,8 @@ import {
     retransmitHeatRow,
     utilizationHeatRow,
     formatLatest,
+    formatUtilization,
+    formatUtilizationRaw,
     colorByCapacity,
     replaceHeatmapHtml,
 } from "./dashlets/executive_heatmap_shared";
@@ -56,7 +58,8 @@ const metricConfigs = {
         title: () => t("executive.heatmap.title.download"),
         metric: "Download",
         colorFn: colorByCapacity,
-        formatFn: (v) => formatLatest(v, "%"),
+        formatFn: formatUtilization,
+        rawFormatFn: formatUtilizationRaw,
         icon: "fa-arrow-down",
         description: () => t("executive.heatmap.description.ranked", {
             metric: t("executive.heatmap.metric.download_utilization"),
@@ -72,7 +75,8 @@ const metricConfigs = {
         title: () => t("executive.heatmap.title.upload"),
         metric: "Upload",
         colorFn: colorByCapacity,
-        formatFn: (v) => formatLatest(v, "%"),
+        formatFn: formatUtilization,
+        rawFormatFn: formatUtilizationRaw,
         icon: "fa-arrow-up",
         description: () => t("executive.heatmap.description.ranked", {
             metric: t("executive.heatmap.metric.upload_utilization"),
@@ -157,6 +161,7 @@ function renderMetricRow(cfg, metricKey, row) {
         cfg.colorFn,
         cfg.formatFn,
         link,
+        cfg.rawFormatFn,
     );
 }
 

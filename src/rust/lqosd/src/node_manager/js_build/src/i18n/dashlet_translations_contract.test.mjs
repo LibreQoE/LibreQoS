@@ -10,15 +10,22 @@
 // compare on the English label, which stops working the moment the label is
 // translated. The ranking now compares a stable `code`, and the source checks
 // below fail if a label comparison comes back.
+//
+// The Ethernet Protocols table carries a third: its byte and packet cells are
+// flow totals shown in DL/UL columns that carry bits per second elsewhere, so a
+// bare number read as a rate. The tests below render the shipped table and pin
+// the unit every cell states, plus the flow window its tooltip names.
 
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
+import * as nodeModule from "node:module";
 import {dirname, resolve} from "node:path";
 import test from "node:test";
-import {fileURLToPath} from "node:url";
+import {fileURLToPath, pathToFileURL} from "node:url";
 
 import {formatNumber} from "./format.js";
 import {t, tn} from "./index.js";
+import {installFakeDocument} from "../../test_support/fake_dom.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const NODE_MANAGER = resolve(HERE, "../../..");
@@ -27,6 +34,7 @@ const SOURCE_DIR = resolve(NODE_MANAGER, "js_build/src");
 
 const EN = JSON.parse(readFileSync(resolve(CATALOG_DIR, "en.json"), "utf8"));
 const ES = JSON.parse(readFileSync(resolve(CATALOG_DIR, "es.json"), "utf8"));
+const PT = JSON.parse(readFileSync(resolve(CATALOG_DIR, "pt-BR.json"), "utf8"));
 
 /** The non-breaking space GLOSSARY §4 puts between a value and its unit. */
 const NBSP = "\u00a0";
@@ -48,9 +56,43 @@ function source(relative) {
     return readFileSync(resolve(SOURCE_DIR, relative), "utf8");
 }
 
+// The shipped dashlet imports `../helpers/builders` without an extension, as a bundled
+// module does; the hook resolves it, and the render tests skip below Node 22.15.
+const HAS_REGISTER_HOOKS = typeof nodeModule.registerHooks === "function";
+
+const SHIPPED_DASHLET = {
+    skip: HAS_REGISTER_HOOKS ? false : "requires Node 22.15+ for module.registerHooks",
+};
+
+if (HAS_REGISTER_HOOKS) {
+    nodeModule.registerHooks({
+        resolve(specifier, context, nextResolve) {
+            try {
+                return nextResolve(specifier, context);
+            } catch (error) {
+                if (!specifier.startsWith(".") || /\.[cm]?js$/.test(specifier)) throw error;
+                for (const extension of [".js", ".mjs"]) {
+                    try {
+                        return nextResolve(specifier + extension, context);
+                    } catch {
+                        // The other extension may still name the module.
+                    }
+                }
+                throw error;
+            }
+        },
+    });
+}
+
+/** The shipped dashlet the dashboard instantiates, when the runtime can load it. */
+const {EtherProtocols} = HAS_REGISTER_HOOKS
+    ? await import(pathToFileURL(resolve(SOURCE_DIR, "dashlets/ether_protocols.js")).href)
+    : {};
+
 const STORMGUARD_SHARED = source("dashlets/stormguard_shared.js");
 const THROUGHPUT_BPS = source("dashlets/throughput_bps_dash.js");
 const THROUGHPUT_RING = source("dashlets/throughput_ring_dash.js");
+const ETHER_PROTOCOLS = source("dashlets/ether_protocols.js");
 const RTT_WIZARD = source("lq_js_common/helpers/flow_rtt_exclude_wizard.js");
 
 test("the StormGuard badges render the ruled Spanish state terms", () => {
@@ -210,6 +252,134 @@ test("the bits-per-second widget keeps the raw rate formatter and translates onl
         [t("dashlet.throughput.bps.history"), t("dashlet.throughput.bps.requires"), t("dashlet.throughput.bps.entitlement")].join(" "),
         "Historial requiere derechos de uso",
     );
+});
+
+/** Build the shipped Ethernet Protocols dashlet against a fake document. */
+function buildEtherProtocols(catalog, lang) {
+    installBrowser(catalog, lang);
+    const fakeDocument = installFakeDocument();
+    fakeDocument.documentElement = {lang};
+    const dashlet = new EtherProtocols(4);
+    const container = dashlet.buildContainer();
+    fakeDocument.getElementById = (id) => (id === dashlet.id ? container : null);
+    return {dashlet, container};
+}
+
+/** Render one Ethernet Protocols tick and return the cell text, one row per IP version. */
+function renderEtherProtocols(catalog, lang, data) {
+    const {dashlet, container} = buildEtherProtocols(catalog, lang);
+
+    dashlet.onMessage({event: "Throughput", data});
+    assert.equal(container.children.length, 1, "another dashlet's event renders no table");
+
+    dashlet.onMessage({event: "EtherProtocols", data});
+    const table = container.children[container.children.length - 1];
+    assert.equal(table.tagName, "TABLE", "the tick appends a table inside the dashlet");
+    return table.children
+        .filter((child) => child.tagName === "TR")
+        .map((row) => row.children.map((cell) => cell.innerText));
+}
+
+// Every cell carries a different value, so a cell that reads its neighbour's
+// field renders a figure the grids below do not expect. The IPv6 row holds the
+// raw counts: below 1000 `scaleNumber` returns a number, so the unit and the
+// `String()` at the call site are all that keep a byte total from reading as a
+// bare figure.
+const ETHER_TICK = {
+    v4_bytes: {down: 1_670_000_000, up: 2_340_000},
+    v4_packets: {down: 1_330_000, up: 5_400},
+    v4_rtt: {down: 1_500_000, up: 2_000},
+    v6_bytes: {down: 12_345, up: 999},
+    v6_packets: {down: 277, up: 0},
+    v6_rtt: {down: 0, up: 1_200_000_000},
+};
+
+/** The tooltip sentence that makes the totals-not-rates claim, so the claim can be checked. */
+function totalsSentence(text) {
+    const sentence = text.split(/(?<=\.)\s+/).find((part) => /not rates|no tasas|não taxas/.test(part));
+    assert.ok(sentence, "the tooltip must call the byte and packet cells totals, not rates");
+    return sentence;
+}
+
+const ETHER_EN_ROWS = [
+    ["IPv4", `1.67G${NBSP}B`, `2.34M${NBSP}B`, `1.33M${NBSP}pkts`, `5.4K${NBSP}pkts`, "1.5ms", "2µs"],
+    ["IPv6", `12.35K${NBSP}B`, `999${NBSP}B`, `277${NBSP}pkts`, `0${NBSP}pkts`, "-", "1.2s"],
+];
+
+// `scaleNumber` returns a dot decimal whatever the locale and the RTT cells keep
+// `scaleNanos`, so a translated render differs from the English one only in the
+// byte and packet unit words.
+const ETHER_ES_ROWS = [
+    ["IPv4", `1.67G${NBSP}bytes`, `2.34M${NBSP}bytes`, `1.33M${NBSP}paquetes`, `5.4K${NBSP}paquetes`, "1.5ms", "2µs"],
+    ["IPv6", `12.35K${NBSP}bytes`, `999${NBSP}bytes`, `277${NBSP}paquetes`, `0${NBSP}paquetes`, "-", "1.2s"],
+];
+
+const ETHER_PT_IPV6_ROW = [
+    "IPv6", `12.35K${NBSP}bytes`, `999${NBSP}bytes`, `277${NBSP}pacotes`, `0${NBSP}pacotes`, "-", "1.2s",
+];
+
+// What each shipped catalog must say about the table, in one place so the
+// catalog-level check and the rendered check cannot drift apart. `totalsScope`
+// is the phrase that confines the totals-not-rates claim to the byte and packet
+// columns; `rtt` is the separate claim the RTT columns are medians.
+const ETHER_LOCALES = [
+    ["en", EN, {bytes: "B", packets: "pkts", window: /up to 10,000/, totalsScope: /byte and packet totals/, rtt: /median round-trip time/}],
+    ["es", ES, {bytes: "bytes", packets: "paquetes", window: /hasta 10\.000/, totalsScope: /totales de bytes y paquetes/, rtt: /RTT mediano en cada dirección/}],
+    ["pt-BR", PT, {bytes: "bytes", packets: "pacotes", window: /até 10\.000/, totalsScope: /totais de bytes e pacotes/, rtt: /tempo de ida e volta mediano de cada direção/}],
+];
+
+test("the Ethernet Protocols dashlet states a unit on every byte and packet cell", SHIPPED_DASHLET, () => {
+    assert.deepEqual(renderEtherProtocols(EN, "en", ETHER_TICK), ETHER_EN_ROWS);
+
+    assert.deepEqual(renderEtherProtocols(ES, "es", ETHER_TICK), ETHER_ES_ROWS);
+
+    assert.deepEqual(renderEtherProtocols(PT, "pt-BR", ETHER_TICK)[1], ETHER_PT_IPV6_ROW);
+
+    // `t()` formats a number with the locale, so the call site stringifies the
+    // scaled value; an integer byte count formats the same either way, which is
+    // why the render above cannot separate the two and this check exists.
+    assert.doesNotMatch(ETHER_PROTOCOLS, /value:\s*scaleNumber\(/, "a byte or packet cell must stringify its value");
+    // A bits-to-bytes conversion is what an "8x wrong" reading would come from:
+    // the cells scale a value and state a unit, nothing more.
+    assert.doesNotMatch(ETHER_PROTOCOLS, /[*/]\s*8\b/, "no cell may convert between bits and bytes");
+    // The rate headings are shared with the dashlets that do measure rates.
+    assert.doesNotMatch(ETHER_PROTOCOLS, /simpleRow\(t\("common\.table\./, "a cell may not borrow the shared rate heading keys");
+});
+
+test("the Ethernet Protocols units and flow window render in each shipped locale", () => {
+    for (const [lang, catalog, expected] of ETHER_LOCALES) {
+        installBrowser(catalog, lang);
+        assert.equal(
+            t("dashlet.ether_protocols.bytes", {value: "1.67G"}),
+            `1.67G${NBSP}${expected.bytes}`,
+            `${lang}.json must put the byte unit after the value`,
+        );
+        assert.equal(
+            t("dashlet.ether_protocols.packets", {value: "1.33M"}),
+            `1.33M${NBSP}${expected.packets}`,
+            `${lang}.json must put the packet unit after the value`,
+        );
+        const tooltip = t("dashlet.ether_protocols.tooltip");
+        assert.match(tooltip, expected.window, `${lang}.json must name the flow window`);
+        assert.match(tooltip, expected.rtt, `${lang}.json must call the RTT a median in each direction`);
+        assert.match(
+            totalsSentence(tooltip),
+            expected.totalsScope,
+            `${lang}.json must scope the totals claim to the byte and packet columns`,
+        );
+    }
+});
+
+test("the rendered Ethernet Protocols tooltip keeps the totals claim off the RTT medians", SHIPPED_DASHLET, () => {
+    for (const [lang, catalog, expected] of ETHER_LOCALES) {
+        const {dashlet} = buildEtherProtocols(catalog, lang);
+        const tooltip = dashlet.tooltip();
+        assert.match(tooltip, expected.window, `${lang} tooltip must name the completed-flow window`);
+        assert.match(tooltip, expected.rtt, `${lang} tooltip must call the RTT a median in each direction`);
+        const totals = totalsSentence(tooltip);
+        assert.match(totals, expected.totalsScope, `${lang} tooltip must scope the totals claim to bytes and packets`);
+        assert.doesNotMatch(totals, /RTT|round-trip|ida e volta/, "the totals sentence may not cover the RTT medians");
+    }
 });
 
 test("the RTT-exclusion wizard names its consequence and takes every label from the catalog", () => {

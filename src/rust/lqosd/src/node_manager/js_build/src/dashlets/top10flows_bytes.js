@@ -1,6 +1,6 @@
 import {clearDashDiv, simpleRow, simpleRowTrustedHtml, theading} from "../helpers/builders";
 import {scaleNumber, toNumber} from "../lq_js_common/helpers/scaling";
-import {formatRtt} from "../helpers/scaling";
+import {formatRetransmit, formatRtt} from "../helpers/scaling";
 import {TrimToFit} from "../lq_js_common/helpers/text_utils";
 import {periodNameToSeconds} from "../helpers/time_periods";
 import {DashletBaseInsight} from "./insight_dashlet_base";

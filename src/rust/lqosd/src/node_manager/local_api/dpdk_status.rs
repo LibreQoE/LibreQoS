@@ -82,6 +82,26 @@ pub struct DpdkStatusSources {
     /// (`analytics_ipc::StateReport::applied_circuit_capacity`), noted by the
     /// broker on adopt. `None` = no report adopted yet.
     pub applied_circuit_capacity: Option<u64>,
+    /// The operator's CURRENT `lqos.conf [queues] workers` value. Compared with
+    /// the running bridge so the panel can say whether a restart is pending.
+    pub configured_workers: Option<u32>,
+    /// The worker count in the RUNNING bridge's argv (`--workers`). This is the
+    /// effective value for the current process; the boot env can differ after a
+    /// manual re-render while the bridge is still running.
+    pub running_workers: Option<u32>,
+    /// The operator's CURRENT `lqos.conf [queues] queue_mode` (`"shape"` or
+    /// `"observe"`). The mode is boot-resolved: this is the CONFIGURED value,
+    /// not the running one.
+    pub configured_queue_mode: Option<String>,
+    /// The queue mode the RUNNING bridge resolved (`HealthReport.queue_mode`).
+    /// `None` = no bridge health report / an older bridge.
+    pub running_queue_mode: Option<String>,
+    /// The operator's CURRENT `lqos.conf [bridge] mtu` (default 1500 when
+    /// unset). Boot-resolved like the queue mode.
+    pub configured_mtu: Option<u16>,
+    /// The IP MTU the RUNNING bridge resolved (`HealthReport.mtu`; 0 = an older
+    /// bridge that does not report it). Never inferred from `lqos.conf`.
+    pub running_mtu: Option<u16>,
 }
 
 /// Assemble the read-only DPDK status from a source snapshot.
@@ -96,7 +116,13 @@ pub fn assemble(sources: &DpdkStatusSources) -> DpdkStatus {
     fields.push(descriptors_field());
     fields.push(cake_arena_field());
     fields.push(circuit_capacity_field(sources));
-    fields.push(worker_field(&sources.bridge_env));
+    fields.push(worker_field(
+        &sources.bridge_env,
+        sources.configured_workers,
+        sources.running_workers,
+    ));
+    fields.push(queue_mode_field(sources));
+    fields.push(mtu_field(sources));
     fields.extend(dynamic_cake_fields(&sources.bridge_env));
     fields.extend(completion_feed_fields());
 
@@ -175,6 +201,8 @@ const ENV_KEYS_WITH_FALLBACK: &[&str] = &[
     "LIBREQOS_DPDK_RX_QUEUES",
     "LIBREQOS_DPDK_TX_QUEUES",
     "LIBREQOS_DPDK_EAL_ARGS",
+    "LIBREQOS_DPDK_QUEUE_MODE",
+    "LIBREQOS_DPDK_MTU",
     "LIBREQOS_DPDK_DYNAMIC_CAKE",
     "LIBREQOS_DPDK_DYNAMIC_CAKE_TICK_MS",
     "LIBREQOS_DPDK_DYNAMIC_CAKE_DISARM_QUIET_MS",
@@ -184,12 +212,35 @@ const ENV_KEYS_WITH_FALLBACK: &[&str] = &[
 fn read_sources() -> DpdkStatusSources {
     let meminfo = std::fs::read_to_string("/proc/meminfo").ok();
     let bridge_env = read_bridge_env();
+    let config = lqos_config::load_config().ok();
+    // The running values come from the bridge's OWN health report (never
+    // inferred from lqos.conf): queue mode and IP MTU are boot-resolved.
+    let health = crate::bridge_supervisor::bridge_health_status();
+    let report = health.as_ref().as_ref().and_then(|status| status.report.as_ref());
 
     DpdkStatusSources {
         meminfo,
         bridge_env,
         desired_circuit_capacity: desired_circuit_capacity_from_tx(),
         applied_circuit_capacity: lqos_topology::applied_circuit_capacity().map(u64::from),
+        configured_workers: config
+            .as_ref()
+            .and_then(|config| config.queues.workers)
+            .filter(|workers| *workers > 0),
+        running_workers: running_bridge_workers(),
+        configured_queue_mode: config.as_ref().map(|config| {
+            if config.queues.queue_mode.is_observe() {
+                "observe".to_string()
+            } else {
+                "shape".to_string()
+            }
+        }),
+        running_queue_mode: report
+            .map(|report| report.queue_mode.trim())
+            .filter(|mode| !mode.is_empty())
+            .map(str::to_string),
+        configured_mtu: config.as_deref().map(configured_mtu),
+        running_mtu: report.map(|report| report.mtu).filter(|mtu| *mtu > 0),
     }
 }
 
@@ -510,30 +561,276 @@ fn circuit_capacity_field(sources: &DpdkStatusSources) -> DpdkStatusField {
     }
 }
 
-fn worker_field(env: &BTreeMap<String, String>) -> DpdkStatusField {
-    let value = env
+fn worker_field(
+    env: &BTreeMap<String, String>,
+    configured: Option<u32>,
+    running: Option<u32>,
+) -> DpdkStatusField {
+    let boot = env
         .get("LIBREQOS_DPDK_WORKERS")
         .filter(|v| !v.is_empty())
         .cloned();
-    // The editable `[queues] workers` is rendered into this environment by
-    // `lqos_setup` (the installer / a port re-bind), NOT at runtime, so the
-    // boot value here and a fresh UI edit can legitimately differ until then.
-    let note = match &value {
-        Some(_) => {
-            "Boot value from the bridge environment. The editable `[queues] workers` is rendered into it by `lqos_setup` (a port re-bind), not at runtime."
-        }
-        None => {
-            "Unset in the bridge environment; `lqos_setup` derives it. The editable `[queues] workers` is rendered here by the installer, not at runtime."
-        }
+    let effective = running
+        .map(|value| value.to_string())
+        .or_else(|| boot.clone());
+    let (value, note) = match (configured, effective.as_deref(), running) {
+        (Some(configured), Some(effective), Some(running))
+            if running == configured =>
+        (
+            Some(format!("{configured} (configured; running {effective})")),
+            "Configured and running agree. The next bridge start re-renders \
+             50-ports.conf from [queues] workers.",
+        ),
+        (Some(configured), Some(effective), Some(_running)) => (
+            Some(format!(
+                "{configured} (configured; running {effective} — restart required)"
+            )),
+            "The running bridge still uses the old worker count. The next bridge \
+             start re-renders 50-ports.conf from [queues] workers; restart \
+             libreqos-bridge to apply the configured count.",
+        ),
+        (None, Some(effective), Some(_)) => (
+            Some(effective.to_string()),
+            "No [queues] workers override; the running/boot value is installer-derived. \
+             The next bridge start re-renders the derived plan.",
+        ),
+        (Some(configured), Some(boot), None)
+            if boot.parse::<u32>().ok() == Some(configured) =>
+        (
+            Some(format!("{configured} (configured; boot {boot}; running unreadable)")),
+            "Configured and boot agree; the running bridge argv was not readable. \
+             The next bridge start re-renders 50-ports.conf from [queues] workers.",
+        ),
+        (Some(configured), Some(boot), None) => (
+            Some(format!("{configured} (configured; boot {boot} — restart required)")),
+            "The running bridge argv was not readable; the boot environment is the \
+             fallback. The next bridge start re-renders 50-ports.conf from \
+             [queues] workers; restart libreqos-bridge to apply it.",
+        ),
+        (Some(configured), None, _) => (
+            Some(format!(
+                "{configured} (configured; boot/running unset — restart required)"
+            )),
+            "No running or boot worker count is readable. The next bridge start \
+             renders [queues] workers into 50-ports.conf; restart \
+             libreqos-bridge to apply it.",
+        ),
+        (None, Some(_), None) => (
+            boot.clone(),
+            "No [queues] workers override; the boot value is installer-derived. \
+             The next bridge start re-renders the derived plan.",
+        ),
+        (None, None, _) => (
+            None,
+            "No configured or running/boot worker count. The next bridge start must \
+             render the derived plan; the wrapper will not silently run one worker.",
+        ),
     };
     field(
         "workers",
-        "Worker count (boot env — LIBREQOS_DPDK_WORKERS)",
+        "Worker count (configured vs running)",
         value,
         DpdkStatusKind::Configured,
-        "bridge.env.d via bridge_wrapper (LIBREQOS_DPDK_WORKERS)",
+        "lqos.conf [queues] workers; running bridge argv --workers; bridge env",
         Some(note),
     )
+}
+
+/// The managed-block boot value for an env key, when the merged bridge env has
+/// one (50-ports.conf, or a later 60-*.conf override).
+fn boot_env_value<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    env.get(key)
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+}
+
+/// `queue_mode` configured vs running (bridge-settings ownership card, Unit 4).
+/// The mode is resolved at boot, so a difference means "restart required"; the
+/// running value comes from the bridge's own `HealthReport.queue_mode`, never
+/// inferred from `lqos.conf`.
+fn queue_mode_field(sources: &DpdkStatusSources) -> DpdkStatusField {
+    let configured = sources
+        .configured_queue_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let running = sources
+        .running_queue_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let boot = boot_env_value(&sources.bridge_env, "LIBREQOS_DPDK_QUEUE_MODE");
+    let (value, note) = match (configured, running) {
+        (Some(configured), Some(running)) if running.eq_ignore_ascii_case(configured) => (
+            Some(format!("{configured} (configured; running {running})")),
+            "Configured and running agree. The mode is resolved at boot; any \
+             further change applies on the next libreqos-bridge start.",
+        ),
+        (Some(configured), Some(running)) => (
+            Some(format!(
+                "{configured} (configured; running {running} — restart required)"
+            )),
+            "The running bridge still uses the previous queue mode; the mode is \
+             resolved at boot. Restart libreqos-bridge to apply the configured mode.",
+        ),
+        (Some(configured), None) => (
+            Some(format!(
+                "{configured} (configured; running unknown — restart required)"
+            )),
+            "No bridge health report is available, so the running mode is unknown. \
+             The mode is resolved at boot; restart libreqos-bridge to apply the \
+             configured mode.",
+        ),
+        (None, Some(running)) => (
+            Some(running.to_string()),
+            "No [queues] queue_mode is readable; the running bridge reports this mode.",
+        ),
+        (None, None) => (
+            None,
+            "No [queues] queue_mode and no bridge health report; the bridge \
+             defaults to shape at boot.",
+        ),
+    };
+    let mut row = field(
+        "queue_mode",
+        "Queue mode (configured vs running)",
+        value,
+        if running.is_some() {
+            DpdkStatusKind::Running
+        } else {
+            DpdkStatusKind::Configured
+        },
+        "lqos.conf [queues] queue_mode; bridge HealthReport.queue_mode (running)",
+        Some(note),
+    );
+    if let Some(boot) = boot
+        && Some(boot) != configured
+    {
+        row.note = Some(format!(
+            "{} The boot environment (50/60 drop-in) carries '{boot}'; a later \
+             60-*.conf override wins.",
+            row.note.unwrap_or_default()
+        ));
+    }
+    row
+}
+
+/// The configured `lqos.conf` IP MTU: `[bridge] mtu`, then the
+/// `[single_interface]` equivalent, else the 1500 default.
+fn configured_mtu(config: &lqos_config::Config) -> u16 {
+    config
+        .bridge
+        .as_ref()
+        .and_then(|bridge| bridge.mtu)
+        .or_else(|| config.single_interface.as_ref().and_then(|single| single.mtu))
+        .and_then(|value| u16::try_from(value).ok())
+        .unwrap_or(1500)
+}
+
+/// `mtu` configured vs running. The running value is the bridge's OWN resolved
+/// `LIBREQOS_DPDK_MTU` (HealthReport.mtu), never inferred from `lqos.conf`.
+fn mtu_field(sources: &DpdkStatusSources) -> DpdkStatusField {
+    let configured = sources.configured_mtu;
+    let running = sources.running_mtu.filter(|mtu| *mtu > 0);
+    let boot = boot_env_value(&sources.bridge_env, "LIBREQOS_DPDK_MTU")
+        .and_then(|value| value.parse::<u16>().ok());
+    let (value, note) = match (configured, running) {
+        (Some(configured), Some(running)) if running == configured => (
+            Some(format!("{configured} (configured; running {running})")),
+            "Configured and running agree. The MTU is resolved at boot; a change \
+             applies on the next libreqos-bridge start.",
+        ),
+        (Some(configured), Some(running)) => (
+            Some(format!(
+                "{configured} (configured; running {running} — restart required)"
+            )),
+            "The running bridge still uses the previous IP MTU; the MTU is resolved \
+             at boot. Restart libreqos-bridge to apply the configured MTU.",
+        ),
+        (Some(configured), None) => (
+            Some(format!(
+                "{configured} (configured; running unknown — restart required)"
+            )),
+            "No bridge health report is available, so the running MTU is unknown. \
+             The MTU is resolved at boot; restart libreqos-bridge to apply the \
+             configured MTU.",
+        ),
+        (None, Some(running)) => (
+            Some(running.to_string()),
+            "No [bridge] mtu is readable; the running bridge reports this MTU.",
+        ),
+        (None, None) => (
+            None,
+            "No [bridge] mtu and no bridge health report; the bridge defaults to \
+             1500 at boot.",
+        ),
+    };
+    let mut row = field(
+        "mtu",
+        "IP MTU (configured vs running)",
+        value,
+        if running.is_some() {
+            DpdkStatusKind::Running
+        } else {
+            DpdkStatusKind::Configured
+        },
+        "lqos.conf [bridge] mtu; bridge HealthReport.mtu (running)",
+        Some(note),
+    );
+    if let Some(boot) = boot
+        && Some(boot) != configured
+    {
+        row.note = Some(format!(
+            "{} The boot environment (50/60 drop-in) carries {boot}; a later \
+             60-*.conf override wins.",
+            row.note.unwrap_or_default()
+        ));
+    }
+    row
+}
+
+/// Parse `--workers` (or the legacy `--queues` alias) from a bridge argv.
+fn workers_from_cmdline(args: &[String]) -> Option<u32> {
+    for (idx, arg) in args.iter().enumerate() {
+        if arg == "--workers" || arg == "--queues" {
+            return args
+                .get(idx + 1)
+                .and_then(|value| value.trim().parse::<u32>().ok())
+                .filter(|value| *value > 0);
+        }
+    }
+    None
+}
+
+/// Read the effective worker count from the RUNNING bridge argv. This is
+/// intentionally process truth, not the env file: a manual render can update
+/// 50-ports.conf while the bridge still runs the old argv.
+fn running_bridge_workers() -> Option<u32> {
+    let entries = std::fs::read_dir("/proc").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let pid = name.to_string_lossy();
+        if !pid.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(raw) = std::fs::read(entry.path().join("cmdline")) else {
+            continue;
+        };
+        let args: Vec<String> = raw
+            .split(|byte| *byte == 0)
+            .filter(|part| !part.is_empty())
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        let is_bridge = args.first().is_some_and(|arg| {
+            arg.rsplit('/')
+                .next()
+                .is_some_and(|name| name.starts_with("bridge_rs"))
+        });
+        if is_bridge {
+            return workers_from_cmdline(&args);
+        }
+    }
+    None
 }
 
 fn dynamic_cake_fields(env: &BTreeMap<String, String>) -> Vec<DpdkStatusField> {
@@ -679,6 +976,9 @@ mod tests {
             // derived desired + the reported applied capacity.
             desired_circuit_capacity: Some(4096),
             applied_circuit_capacity: None,
+            configured_workers: None,
+            running_workers: None,
+            ..Default::default()
         };
         let status = assemble(&sources);
 
@@ -758,6 +1058,182 @@ mod tests {
         let field = find(&desired, "circuit_capacity");
         assert_eq!(field.value.as_deref(), Some("1024"));
         assert_eq!(field.kind, DpdkStatusKind::Configured);
+    }
+
+    #[test]
+    fn worker_field_shows_configured_vs_boot_and_restart_state() {
+        let mismatch = assemble(&DpdkStatusSources {
+            bridge_env: env(&[("LIBREQOS_DPDK_WORKERS", "1")]),
+            configured_workers: Some(5),
+            ..Default::default()
+        });
+        let field = find(&mismatch, "workers");
+        assert_eq!(
+            field.value.as_deref(),
+            Some("5 (configured; boot 1 — restart required)")
+        );
+        assert!(field.note.as_deref().is_some_and(|n| n.contains("restart")));
+
+        let missing_boot = assemble(&DpdkStatusSources {
+            configured_workers: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&missing_boot, "workers").value.as_deref(),
+            Some("5 (configured; boot/running unset — restart required)")
+        );
+
+        let equal = assemble(&DpdkStatusSources {
+            bridge_env: env(&[("LIBREQOS_DPDK_WORKERS", "5")]),
+            configured_workers: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&equal, "workers").value.as_deref(),
+            Some("5 (configured; boot 5; running unreadable)")
+        );
+
+        let running_equal = assemble(&DpdkStatusSources {
+            bridge_env: env(&[("LIBREQOS_DPDK_WORKERS", "5")]),
+            configured_workers: Some(5),
+            running_workers: Some(5),
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&running_equal, "workers").value.as_deref(),
+            Some("5 (configured; running 5)")
+        );
+
+        let running_mismatch = assemble(&DpdkStatusSources {
+            bridge_env: env(&[("LIBREQOS_DPDK_WORKERS", "5")]),
+            configured_workers: Some(5),
+            running_workers: Some(1),
+            ..Default::default()
+        });
+        let field = find(&running_mismatch, "workers");
+        assert_eq!(
+            field.value.as_deref(),
+            Some("5 (configured; running 1 — restart required)")
+        );
+        assert!(field.note.as_deref().is_some_and(|n| n.contains("restart")));
+    }
+
+    /// Unit 4: queue mode is boot-resolved, so configured vs running must be
+    /// shown with the restart requirement; running comes from the bridge's own
+    /// health report, never inferred from lqos.conf.
+    #[test]
+    fn queue_mode_field_shows_configured_vs_running_and_restart_state() {
+        let agree = assemble(&DpdkStatusSources {
+            configured_queue_mode: Some("shape".to_string()),
+            running_queue_mode: Some("shape".to_string()),
+            ..Default::default()
+        });
+        let field = find(&agree, "queue_mode");
+        assert_eq!(field.value.as_deref(), Some("shape (configured; running shape)"));
+        assert_eq!(field.kind, DpdkStatusKind::Running);
+        assert!(!field.note.as_deref().unwrap_or_default().contains("restart"));
+
+        let mismatch = assemble(&DpdkStatusSources {
+            configured_queue_mode: Some("observe".to_string()),
+            running_queue_mode: Some("shape".to_string()),
+            ..Default::default()
+        });
+        let field = find(&mismatch, "queue_mode");
+        assert_eq!(
+            field.value.as_deref(),
+            Some("observe (configured; running shape — restart required)")
+        );
+        assert!(field.note.as_deref().is_some_and(|note| note.contains("Restart")));
+
+        let unknown = assemble(&DpdkStatusSources {
+            configured_queue_mode: Some("observe".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&unknown, "queue_mode").value.as_deref(),
+            Some("observe (configured; running unknown — restart required)")
+        );
+
+        // A later 60-*.conf drop-in is named when it differs from lqos.conf.
+        let overridden = assemble(&DpdkStatusSources {
+            bridge_env: env(&[("LIBREQOS_DPDK_QUEUE_MODE", "shape")]),
+            configured_queue_mode: Some("observe".to_string()),
+            running_queue_mode: Some("shape".to_string()),
+            ..Default::default()
+        });
+        assert!(
+            find(&overridden, "queue_mode")
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("60-*.conf"))
+        );
+    }
+
+    /// Unit 4: the MTU row reports the bridge's OWN resolved value; an absent
+    /// report is "unknown" + restart-required, never the lqos.conf inference.
+    #[test]
+    fn mtu_field_reports_running_truth_and_never_infers_it() {
+        let agree = assemble(&DpdkStatusSources {
+            configured_mtu: Some(1500),
+            running_mtu: Some(1500),
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&agree, "mtu").value.as_deref(),
+            Some("1500 (configured; running 1500)")
+        );
+        assert_eq!(find(&agree, "mtu").kind, DpdkStatusKind::Running);
+
+        let mismatch = assemble(&DpdkStatusSources {
+            configured_mtu: Some(9000),
+            running_mtu: Some(1500),
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&mismatch, "mtu").value.as_deref(),
+            Some("9000 (configured; running 1500 — restart required)")
+        );
+
+        let unknown = assemble(&DpdkStatusSources {
+            configured_mtu: Some(9000),
+            running_mtu: None,
+            ..Default::default()
+        });
+        assert_eq!(
+            find(&unknown, "mtu").value.as_deref(),
+            Some("9000 (configured; running unknown — restart required)")
+        );
+        assert_eq!(find(&unknown, "mtu").kind, DpdkStatusKind::Configured);
+
+        // A later 60-*.conf drop-in is named when it differs from lqos.conf.
+        let overridden = assemble(&DpdkStatusSources {
+            bridge_env: env(&[("LIBREQOS_DPDK_MTU", "1500")]),
+            configured_mtu: Some(9000),
+            running_mtu: Some(1500),
+            ..Default::default()
+        });
+        assert!(
+            find(&overridden, "mtu")
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("60-*.conf"))
+        );
+    }
+
+    #[test]
+    fn workers_from_bridge_cmdline_reads_the_last_flag_value() {
+        let args = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            workers_from_cmdline(&args(&["/usr/libexec/libreqos/bridge_rs", "--", "--workers", "5"])),
+            Some(5)
+        );
+        assert_eq!(
+            workers_from_cmdline(&args(&["bridge_rs", "--queues", "3"])),
+            Some(3)
+        );
+        assert_eq!(workers_from_cmdline(&args(&["bridge_rs", "--workers", "0"])), None);
+        assert_eq!(workers_from_cmdline(&args(&["bridge_rs", "--workers"])), None);
+        assert_eq!(workers_from_cmdline(&args(&["bridge_rs"])), None);
     }
 
     #[test]

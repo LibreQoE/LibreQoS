@@ -86,6 +86,8 @@ const PAGES = [
             "bridge.page.holding",
             "bridge.page.label.healthy",
             "bridge.page.outcome.rejected",
+            "bridge.page.block_list",
+            "bridge.page.block_mode_observe",
         ],
     },
     {
@@ -780,8 +782,8 @@ test("the dashlet menu carries catalog keys and keeps its key count", async () =
     const menu = source.slice(source.indexOf("export const DashletMenu"));
     const names = keysOf(menu, /name: \(\) => t\("(dashlet\.name\.[a-z0-9_]+)"\)/g);
     const categories = keysOf(menu, /category: \(\) => t\("(dashlet\.category\.[a-z0-9_]+)"\)/g);
-    assert.equal(names.size, 50, "the menu's widget-name key count is the ratchet");
-    assert.equal(categories.size, 13, "the menu's category key count is the ratchet");
+    assert.equal(names.size, 54, "the menu's widget-name key count is the ratchet");
+    assert.equal(categories.size, 14, "the menu's category key count is the ratchet");
     for (const key of [...names, ...categories]) {
         assert.ok(key in EN && key in ES, `dashlet menu key "${key}" is not in both catalogs`);
     }

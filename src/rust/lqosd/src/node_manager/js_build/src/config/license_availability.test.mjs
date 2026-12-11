@@ -10,7 +10,12 @@
 import assert from "node:assert/strict";
 import {readFile} from "node:fs/promises";
 import test from "node:test";
-import {formatMappedCircuitLimit, renderAvailabilityAlert} from "./license_availability.mjs";
+import {
+    copyHardwareId,
+    formatMappedCircuitLimit,
+    renderAvailabilityAlert,
+    renderHardwareId,
+} from "./license_availability.mjs";
 import {clearCatalogs, EN, installCatalogs} from "../../i18n/test_catalogs.mjs";
 
 // LtsStatus discriminants the server sends (lts2_sys/shared_types.rs):
@@ -44,6 +49,28 @@ function fakeAlert() {
             html = "";
         },
     };
+}
+
+/** A stand-in for `#hardwareIdRow`, hidden as the markup ships it. */
+function fakeHardwareRow() {
+    const classes = new Set(["d-none"]);
+    return {
+        classList: {
+            add: (name) => classes.add(name),
+            remove: (name) => classes.delete(name),
+            contains: (name) => classes.has(name),
+        },
+    };
+}
+
+/** A stand-in for the read-only `#hardwareIdValue` field. */
+function fakeHardwareInput() {
+    return {value: "", placeholder: "", type: "text", focus() {}, select() {}};
+}
+
+/** A stand-in for `#copyHardwareId`, with an authored idle label. */
+function fakeHardwareButton(label = "idle") {
+    return {disabled: false, innerHTML: label};
 }
 
 // The unlicensed shape `current_capabilities` reports: no entitlement, so the
@@ -163,4 +190,116 @@ test("the License & Services page wires the alert element to the helper", async 
         /const alert = document\.getElementById\("licenseAvailabilityAlert"\);[\s\S]*?renderAvailabilityAlert\(alert, capabilities\);/,
         "renderAvailability must fetch the #licenseAvailabilityAlert element and pass it to the helper",
     );
+});
+
+test("a present fingerprint fills the row and enables copying", () => {
+    const row = fakeHardwareRow();
+    const input = fakeHardwareInput();
+    const button = fakeHardwareButton();
+    renderHardwareId(row, input, button, {hardware_id: "0123456789abcdef0123456789abcdef"});
+
+    assert.equal(input.value, "0123456789abcdef0123456789abcdef");
+    assert.equal(input.placeholder, "", "a present ID needs no unavailable hint");
+    assert.equal(button.disabled, false);
+    assert.equal(row.classList.contains("d-none"), false, "the row must be visible");
+});
+
+test("an absent fingerprint keeps a translated unavailable row with copy disabled", () => {
+    for (const absent of [{}, {hardware_id: null}, {hardware_id: ""}]) {
+        const row = fakeHardwareRow();
+        const input = fakeHardwareInput();
+        const button = fakeHardwareButton();
+        renderHardwareId(row, input, button, absent);
+
+        assert.equal(input.value, "");
+        assert.equal(input.placeholder, EN.messages["config.lts.status.hardware_id_unavailable"]);
+        assert.equal(button.disabled, true, "copying must be disabled without an ID");
+        // The mutation this pins: dropping the unhide leaves the row invisible
+        // and the operator sees no explanation for the failed binding.
+        assert.equal(row.classList.contains("d-none"), false, "the row must stay visible");
+    }
+});
+
+test("copying a present fingerprint reports success and restores the label", async () => {
+    const button = fakeHardwareButton();
+    const status = {textContent: ""};
+    const input = {value: "0123456789abcdef0123456789abcdef"};
+    let copied = null;
+    let restore = null;
+    let delay = null;
+
+    const failure = await copyHardwareId({
+        input,
+        button,
+        status,
+        copy: async (value) => {
+            copied = value;
+        },
+        schedule: (callback, milliseconds) => {
+            restore = callback;
+            delay = milliseconds;
+        },
+    });
+
+    assert.equal(failure, "");
+    assert.equal(copied, input);
+    assert.equal(status.textContent, EN.messages["config.lts.status.hardware_id_copied_status"]);
+    assert.ok(button.innerHTML.includes(EN.messages["config.lts.status.hardware_id_copied"]));
+    assert.equal(delay, 1500);
+    restore();
+    assert.equal(button.innerHTML, "idle", "the authored label must return");
+});
+
+test("a failed hardware copy reports the hardware wording, not the API-key text", async () => {
+    const status = {textContent: "stale"};
+    const failure = await copyHardwareId({
+        input: {...fakeHardwareInput(), value: "abc"},
+        button: fakeHardwareButton(),
+        status,
+    });
+
+    assert.equal(failure, EN.messages["config.lts.status.hardware_id_copy_failed_manual"]);
+    assert.notEqual(failure, EN.messages["config.lts.api_keys.copy_failed_manual"]);
+    assert.equal(status.textContent, "", "a failure must clear stale success text");
+});
+
+test("an empty hardware value reports the hardware empty message", async () => {
+    const failure = await copyHardwareId({
+        input: {value: "   "},
+        button: fakeHardwareButton(),
+        status: {textContent: ""},
+    });
+
+    assert.equal(failure, EN.messages["config.lts.status.hardware_id_copy_empty"]);
+    assert.notEqual(failure, EN.messages["config.lts.api_keys.copy_no_key"]);
+});
+
+test("a non-Error copy failure falls back to the generic hardware message", async () => {
+    const failure = await copyHardwareId({
+        input: {value: "abc"},
+        button: fakeHardwareButton(),
+        status: {textContent: ""},
+        copy: async () => {
+            throw "denied";
+        },
+    });
+
+    assert.equal(failure, EN.messages["config.lts.status.hardware_id_copy_failed"]);
+});
+
+test("the License & Services page wires the hardware row to the helpers", async () => {
+    const page = await readFile(new URL("../config_lts.js", import.meta.url), "utf8");
+    assert.match(page, /renderHardwareId\(/, "renderAvailability must render the hardware row");
+    assert.match(page, /copyHardwareIdButton\.addEventListener\("click"/);
+    assert.match(page, /copyHardwareId\(\{/, "the click handler must call the helper");
+});
+
+test("the License & Services markup ships every hardware row id", async () => {
+    const html = await readFile(
+        new URL("../../../static2/config_lts.html", import.meta.url),
+        "utf8",
+    );
+    for (const id of ["hardwareIdRow", "hardwareIdValue", "copyHardwareId", "hardwareIdCopyStatus"]) {
+        assert.match(html, new RegExp(`id="${id}"`), `the page markup must keep #${id}`);
+    }
 });

@@ -1,5 +1,13 @@
-import { get_ws_client } from "../pubsub/ws";
-import {t, tAttr} from "../i18n/index.js";
+import { get_ws_client } from "../pubsub/ws.js";
+import {t} from "../i18n/index.js";
+import {
+    configMenuIntegrationPages,
+    configMenuStructure,
+} from "./config_menu_data.mjs";
+import {
+    configMenuSourceState,
+    mountConfigMenuRail,
+} from "./config_menu_search.mjs";
 import {
     TOPOLOGY_SOURCES,
     activeTopologySourceIntegrations,
@@ -11,7 +19,7 @@ import {
     topologySource,
     topologySourceDefinition,
     topologySourceLabel,
-} from "./topology_source";
+} from "./topology_source.js";
 
 
 const wsClient = get_ws_client();
@@ -688,122 +696,97 @@ export function validNodeList(network_json) {
 
 // The settings nav, grouped so an operator can tell where to start. Every
 // config page renders this menu, so its labels live in the shared
-// `config.common` namespace. Product names stay literal in both locales.
-const INTEGRATION_PAGES = [
-    { href: "config_uisp.html", text: "UISP", id: "uisp" },
-    { href: "config_splynx.html", text: "Splynx", id: "splynx" },
-    { href: "config_visp.html", text: "VISP", id: "visp" },
-    { href: "config_netzur.html", text: "Netzur", id: "netzur" },
-    { href: "config_powercode.html", text: "Powercode", id: "powercode" },
-    { href: "config_sonar.html", text: "Sonar", id: "sonar" },
-    { href: "config_wispgate.html", text: "WispGate", id: "wispgate" },
-];
+// `config.common` namespace. The page ids, hrefs and grouping come from
+// `config_menu_data.mjs` (the search index generator reads the same inventory);
+// the label keys stay literal here because the i18n menu contract pins them in
+// this file, and product names stay literal in both locales.
+export {configMenuIntegrationPages} from "./config_menu_data.mjs";
 
-// The three topology editors and which source makes each one editable.
-const TOPOLOGY_EDITOR_IDS = ["libreqos_network", "network", "devices"];
+const INTEGRATION_PAGES = configMenuIntegrationPages();
+const INTEGRATION_PAGE_IDS = INTEGRATION_PAGES.map((page) => page.id);
 
-export function configMenuIntegrationPages() {
-    return INTEGRATION_PAGES.map((page) => ({...page}));
-}
+const MENU_ITEM_LABELS = {
+    general: t("config.common.menu.general"),
+    users: t("config.common.menu.users"),
+    ssl: t("config.common.menu.ssl"),
+    maintenance: t("config.common.menu.maintenance"),
+    lts: t("config.common.menu.lts"),
+    interface: t("config.common.menu.interface"),
+    dataplane: t("config.common.menu.dataplane"),
+    iprange: t("config.common.menu.iprange"),
+    integration: t("config.common.menu.integration"),
+    libreqos_network: t("config.common.menu.libreqos_network"),
+    network: t("config.common.menu.network"),
+    devices: t("config.common.menu.devices"),
+    dynamic_circuits: t("config.common.menu.dynamic_circuits"),
+    radius_accounting: t("config.common.menu.radius_accounting"),
+    integrations: t("config.common.menu.integrations"),
+    queues: t("config.common.menu.queues"),
+    tuning: t("config.common.menu.tuning"),
+    rtt: t("config.common.menu.rtt"),
+    flows: t("config.common.menu.flows"),
+};
 
+const MENU_GROUP_LABELS = {
+    system: t("config.common.menu.group.system"),
+    network: t("config.common.menu.group.network"),
+    subscribers: t("config.common.menu.group.subscribers"),
+    integrations: t("config.common.menu.group.integrations"),
+    shaping: t("config.common.menu.group.shaping"),
+};
+
+/**
+ * The rail groups with their labels translated, and each item's active state
+ * resolved for this page (a vendor page activates its hub through activeIds).
+ * @param {string} currentPage
+ * @returns {{id: string, label: string, items: object[]}[]}
+ */
 export function configMenuGroups(currentPage) {
-    const inIntegrations = currentPage === "integrations"
-        || INTEGRATION_PAGES.some((page) => page.id === currentPage);
-    const integrationItems = [
-        { href: "config_integrations.html", icon: "fa-plug", text: t("config.common.menu.integrations"), id: "integrations", activeIds: INTEGRATION_PAGES.map((page) => page.id) },
-    ];
-    if (inIntegrations) {
-        for (const page of INTEGRATION_PAGES) {
-            integrationItems.push({ ...page, icon: "fa-link", sub: true });
-        }
-    }
-    return [
-        {
-            id: "system",
-            label: t("config.common.menu.group.system"),
-            items: [
-                { href: "config_general.html", icon: "fa-server", text: t("config.common.menu.general"), id: "general" },
-                { href: "config_users.html", icon: "fa-users", text: t("config.common.menu.users"), id: "users" },
-                { href: "config_ssl.html", icon: "fa-lock", text: t("config.common.menu.ssl"), id: "ssl" },
-                { href: "config_maintenance.html", icon: "fa-clock", text: t("config.common.menu.maintenance"), id: "maintenance" },
-                { href: "config_lts.html", icon: "fa-chart-line", text: t("config.common.menu.lts"), id: "lts" },
-            ],
-        },
-        {
-            id: "network",
-            label: t("config.common.menu.group.network"),
-            items: [
-                { href: "config_interface.html", icon: "fa-link", text: t("config.common.menu.interface"), id: "interface" },
-                { href: "config_dataplane.html", icon: "fa-gauge-high", text: t("config.common.menu.dataplane"), id: "dataplane" },
-                { href: "config_iprange.html", icon: "fa-address-card", text: t("config.common.menu.iprange"), id: "iprange" },
-            ],
-        },
-        {
-            id: "subscribers",
-            label: t("config.common.menu.group.subscribers"),
-            items: [
-                { href: "config_integration.html", icon: "fa-shuffle", text: t("config.common.menu.integration"), id: "integration" },
-                { href: "config_libreqos_network.html", icon: "fa-sitemap", text: t("config.common.menu.libreqos_network"), id: "libreqos_network" },
-                { href: "config_network.html", icon: "fa-map", text: t("config.common.menu.network"), id: "network" },
-                { href: "config_devices.html", icon: "fa-table", text: t("config.common.menu.devices"), id: "devices" },
-                { href: "config_dynamic_circuits.html", icon: "fa-layer-group", text: t("config.common.menu.dynamic_circuits"), id: "dynamic_circuits" },
-                { href: "config_radius_accounting.html", icon: "fa-satellite-dish", text: t("config.common.menu.radius_accounting"), id: "radius_accounting" },
-            ],
-        },
-        {
-            id: "integrations",
-            label: t("config.common.menu.group.integrations"),
-            items: integrationItems,
-        },
-        {
-            id: "shaping",
-            label: t("config.common.menu.group.shaping"),
-            items: [
-                { href: "config_queues.html", icon: "fa-bars-staggered", text: t("config.common.menu.queues"), id: "queues" },
-                { href: "config_tuning.html", icon: "fa-sliders", text: t("config.common.menu.tuning"), id: "tuning" },
-                { href: "config_stormguard.html", icon: "fa-bolt", text: "StormGuard", id: "stormguard" },
-                { href: "config_rtt.html", icon: "fa-stopwatch", text: t("config.common.menu.rtt"), id: "rtt" },
-                { href: "config_flows.html", icon: "fa-diagram-next", text: t("config.common.menu.flows"), id: "flows" },
-            ],
-        },
-    ];
+    return configMenuStructure(currentPage).map((group) => ({
+        id: group.id,
+        // A group id without a label key shows its id, as the items do: a
+        // renamed group must not render the string "undefined" as a heading.
+        label: MENU_GROUP_LABELS[group.id] ?? group.id,
+        items: group.items.map((item) => {
+            // The Integrations hub lights up for every vendor page too, so its
+            // ids are composed once and the flag is read from the same object.
+            const activeIds = item.id === "integrations" ? INTEGRATION_PAGE_IDS : item.activeIds;
+            const resolved = {...item, text: MENU_ITEM_LABELS[item.id] ?? item.text, activeIds};
+            return {...resolved, active: configMenuItemActive(resolved, currentPage)};
+        }),
+    }));
 }
 
 function configMenuItemActive(item, currentPage) {
     return item.id === currentPage || (item.activeIds || []).includes(currentPage);
 }
 
-export function renderConfigMenu(currentPage) {
+// The rail's live controller: rendering replaces its contents, so every render
+// re-mounts the interactions and re-applies the source state to the new DOM.
+let railController = null;
+
+/**
+ * Mounts the settings rail into a page and wires it to the config.
+ *
+ * Every browser object and the socket request are injected, so the wiring the
+ * 27 config pages run is the same code a Node test can execute:
+ * `renderConfigMenu` supplies the real dependencies.
+ * @param {{document: object, window: object, sendWsRequest: Function, currentPage: string}} deps
+ * @returns {object|null} The mounted rail controller, or null when none mounted.
+ */
+export function mountConfigMenu({document: doc, window: win, sendWsRequest: send, currentPage}) {
     const groups = configMenuGroups(currentPage);
-    const menuHtml = `
-        <nav class="config-menu-groups" aria-label="${tAttr("config.common.menu.aria")}">
-        ${groups.map(group => `
-            <div class="config-menu-group" data-group="${group.id}">
-                <div class="config-menu-group-label">${group.label}</div>
-                <ul class="config-menu">
-                ${group.items.map(item => `
-                    <li class="config-menu-item${item.sub ? ' config-menu-item-sub' : ''}">
-                        <a href="${item.href}" data-menu-id="${item.id}" class="config-menu-link text-decoration-none${configMenuItemActive(item, currentPage) ? ' active' : ''}">
-                            <i class="fa ${item.icon}"></i><span>${item.text}</span><span class="config-menu-badge"></span>
-                        </a>
-                    </li>
-                `).join('')}
-                </ul>
-            </div>
-        `).join('')}
-        </nav>
-    `;
 
     // Find the container element and inject the menu into the sticky left settings rail
-    const container = document.getElementById('configMenuContainer');
+    const container = doc.getElementById('configMenuContainer');
     if (container) {
         container.classList.add('lqos-settings-rail');
-        container.innerHTML = menuHtml;
+        railController = mountConfigMenuRail(container, {groups});
         const parent = container.parentElement;
         if (parent && !parent.classList.contains('lqos-settings-shell')) {
-            const shell = document.createElement('div');
+            const shell = doc.createElement('div');
             shell.className = 'lqos-settings-shell';
-            const main = document.createElement('div');
+            const main = doc.createElement('div');
             main.className = 'lqos-settings-main';
             parent.insertBefore(shell, container);
             shell.appendChild(container);
@@ -817,69 +800,42 @@ export function renderConfigMenu(currentPage) {
             }
         }
     } else {
-        // If no specific container, inject at the beginning of the body
-        document.body.insertAdjacentHTML('afterbegin', menuHtml);
+        // If no specific container, mount the rail at the beginning of the body
+        const fallback = doc.createElement('div');
+        fallback.className = 'lqos-settings-rail';
+        doc.body.insertBefore(fallback, doc.body.firstChild);
+        railController = mountConfigMenuRail(fallback, {groups});
     }
 
-    // Mark the view-only editors and the active integration. The menu asks for
-    // the config itself so every settings page shows the same state, including
-    // pages that never load the config.
-    sendWsRequest(
+    // A page that already loaded the config shows its state immediately; the
+    // request below repeats it for the pages that never load one.
+    if (win.configView) {
+        applyConfigMenuSourceState(win.config || {});
+    }
+
+    // The menu asks for the config itself so every settings page shows the same
+    // state, including pages that never load the config.
+    send(
         "GetConfig",
         { GetConfig: {} },
         (msg) => applyConfigMenuSourceState(msg?.data?.config || {}),
         () => {},
     );
+    return railController;
+}
+
+export function renderConfigMenu(currentPage) {
+    mountConfigMenu({document, window, sendWsRequest, currentPage});
 }
 
 /**
- * Which topology editors are view-only and which integration is the active
- * source, for the nav badges. Pure: the caller applies it to the DOM.
+ * Applies the source state to the rail badges and to the search rows already on
+ * screen. The search results reuse the same view-only set, so a locked page is
+ * locked from either entry point and no request is made to find out.
+ * @param {object} config
  */
-export function configMenuSourceState(config) {
-    const source = topologySource(config);
-    const legacyLocked = topologyEditorsLocked(config);
-    const viewOnly = new Set();
-    if (source !== "libreqos_network") viewOnly.add("libreqos_network");
-    if (legacyLocked) {
-        viewOnly.add("network");
-        viewOnly.add("devices");
-    }
-    const definition = topologySourceDefinition(source);
-    return {
-        viewOnly,
-        activeIntegration: definition?.integration ? source : null,
-    };
-}
-
-function configMenuLink(id) {
-    // translatable: false — "config-menu-link" is a CSS class, not a label
-    const links = document.getElementsByClassName("config-menu-link");
-    return Array.from(links).find((link) => link.dataset.menuId === id) || null;
-}
-
 export function applyConfigMenuSourceState(config) {
     if (typeof document === "undefined") return;
-    const state = configMenuSourceState(config);
-    for (const id of TOPOLOGY_EDITOR_IDS) {
-        const link = configMenuLink(id);
-        if (!link) continue;
-        const badge = link.querySelector(".config-menu-badge");
-        const locked = state.viewOnly.has(id);
-        link.classList.toggle("config-menu-link-viewonly", locked);
-        link.title = locked ? t("config.common.menu.view_only") : "";
-        if (badge) {
-            badge.innerHTML = locked ? '<i class="fa fa-lock ms-1" aria-hidden="true"></i>' : "";
-        }
-    }
-    for (const page of INTEGRATION_PAGES) {
-        const link = configMenuLink(page.id);
-        if (!link) continue;
-        const active = state.activeIntegration === page.id;
-        const badge = link.querySelector(".config-menu-badge");
-        link.title = active ? t("config.common.menu.active_source") : "";
-        if (badge) {
-            badge.innerHTML = active ? '<i class="fa fa-circle ms-1 text-success config-menu-dot" aria-hidden="true"></i>' : "";
-        }
-    }
+    if (!railController) return;
+    railController.applySourceState(configMenuSourceState(config));
 }

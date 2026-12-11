@@ -269,15 +269,17 @@ fn expected_nic_driver() -> String {
         .unwrap_or_else(|| "mlx5_core".to_string())
 }
 
-/// Known native-DPDK NIC drivers (the v3 support matrix: the ConnectX/mlx5
-/// class plus the Intel i40e/ice/igb/ixgbe classes), and the uio/vfio binds a
-/// DPDK-ready port may already carry.
+/// Known native-DPDK NIC drivers actually packaged by the dataplane (the
+/// ConnectX/mlx5 class plus Intel i40e/ice/ixgbe and the E810/X710 VF iavf),
+/// and the uio/vfio binds a DPDK-ready port may already carry. `igb` is not
+/// listed: `pmds_expected.txt` ships no `net_igb`/`net_e1000` PMD, so the
+/// Rust preflight must not accept a pair the bridge cannot drive.
 const NATIVE_DPDK_DRIVERS: &[&str] = &[
     "mlx5_core",
     "i40e",
     "ice",
-    "igb",
     "ixgbe",
+    "iavf",
     "uio_pci_generic",
     "vfio-pci",
 ];
@@ -503,5 +505,11 @@ mod tests {
     fn parses_mem_available() {
         let text = "MemTotal:       16333628 kB\nMemAvailable:    8388608 kB\n";
         assert_eq!(parse_meminfo_available_kb(text), 8_388_608);
+    }
+
+    #[test]
+    fn iavf_is_native_and_unpackaged_igb_is_not() {
+        assert!(NATIVE_DPDK_DRIVERS.contains(&"iavf"));
+        assert!(!NATIVE_DPDK_DRIVERS.contains(&"igb"));
     }
 }

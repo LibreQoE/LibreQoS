@@ -38,6 +38,108 @@ pub struct QueueStoreTransit {
     /// `.115`: no watch lease on the snapshot path (deferred v2 adapter).
     #[serde(default)]
     pub watch_expires_at_unix_ms: Option<u64>,
+    /// ACM Phase-0 detector view for this circuit. `None` = the detector is
+    /// off, the bridge did not attach a row, or the circuit has no telemetry.
+    /// Visibility only; never an action input on this surface.
+    #[serde(default)]
+    pub acm: Option<AcmCircuitSample>,
+}
+
+/// ACM Phase-0 classification, mirrored from the bridge. `Unclassified` is
+/// the honest low-coverage case (no/too few TCP RTT samples).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum AcmClass {
+    #[default]
+    Unclassified,
+    Local,
+    Shared,
+    Ambiguous,
+    AppLimited,
+    OwnQueue,
+}
+
+/// ACM Phase-0 per-direction detector values (µs RTT/sojourn, bps/bytes).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
+#[allow(missing_docs)]
+pub struct AcmDirectionSample {
+    /// Per-direction detector class. Additive: an old bridge omits it and the
+    /// default `Unclassified` is the fail-safe.
+    #[serde(default)]
+    pub class: AcmClass,
+    pub samples: u32,
+    pub flows: u32,
+    pub inflated_flows: u32,
+    pub base_rtt_us: u32,
+    pub p50_rtt_us: u32,
+    pub p90_rtt_us: u32,
+    pub fastest_flow_p50_us: u32,
+    pub slowest_flow_p50_us: u32,
+    pub fastest_flow_bps: u64,
+    pub slowest_flow_bps: u64,
+    pub local_sojourn_p99_us: u32,
+    pub delivered_bytes: u64,
+    pub offered_bytes: u64,
+    pub delivered_bps: u64,
+    pub offered_bps: u64,
+    pub retransmits: u64,
+    pub cake_active_flows: u64,
+    pub flow_buckets: u64,
+    pub way_directs: u64,
+    pub way_hits: u64,
+    pub way_misses: u64,
+    pub way_collisions: u64,
+    pub leaf_memory_bytes: u64,
+}
+
+/// ACM v2 virtual-lane rate-controller state, mirrored from the bridge.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum AcmVirtualLaneState {
+    #[default]
+    Entry,
+    Drain,
+    Hold,
+    Probe,
+    BlindHold,
+    Dissolving,
+}
+
+/// ACM v2 per-circuit live virtual-lane snapshot (`None` when idle or off).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
+#[allow(missing_docs)]
+pub struct AcmVirtualLaneSample {
+    pub lane_epoch: u64,
+    #[serde(default)]
+    pub state: AcmVirtualLaneState,
+    pub lane_rate_bps: u64,
+    pub plan_rate_bps: u64,
+    pub achieved_bps: u64,
+    pub base_rtt_us: u32,
+    pub delta_rtt_us: u32,
+    pub member_flows: u16,
+    pub member_ipv6_hosts: u16,
+    pub queued_pkts: u32,
+    pub aqm_marks: u64,
+    pub aqm_drops: u64,
+    pub overflow_drops: u64,
+    pub deq_bytes: u64,
+    pub drain_pulses: u32,
+    pub probe_steps: u32,
+}
+
+/// The circuit's ACM Phase-0 / v2 detector row (both directions).
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
+#[allow(missing_docs)]
+pub struct AcmCircuitSample {
+    pub class: AcmClass,
+    pub confidence: u8,
+    pub download: AcmDirectionSample,
+    pub upload: AcmDirectionSample,
+    #[serde(default)]
+    pub virtual_lane: Option<AcmVirtualLaneSample>,
 }
 
 /// `.115`: one bridge collector sample of a circuit's qdisc state.
@@ -267,5 +369,32 @@ mod tests {
             serde_cbor::from_slice(&bytes).expect("extended tin should deserialize");
 
         assert_eq!(decoded, tin);
+    }
+
+    /// ACM U3a-2: the per-direction class is additive on the bus wire. A new
+    /// producer round-trips it; a legacy frame omits it and decodes to the
+    /// fail-safe `Unclassified`.
+    #[test]
+    fn acm_direction_class_round_trips_and_legacy_frames_default() {
+        let direction = AcmDirectionSample {
+            class: AcmClass::Shared,
+            samples: 7,
+            ..Default::default()
+        };
+        let bytes = serde_cbor::to_vec(&direction).expect("acm direction should serialize");
+        let decoded: AcmDirectionSample =
+            serde_cbor::from_slice(&bytes).expect("acm direction should deserialize");
+        assert_eq!(decoded, direction);
+
+        let mut legacy =
+            serde_cbor::value::to_value(direction).expect("acm direction should convert");
+        if let serde_cbor::Value::Map(map) = &mut legacy {
+            map.remove(&serde_cbor::Value::Text("class".to_string()));
+        }
+        let bytes = serde_cbor::to_vec(&legacy).expect("legacy acm direction should serialize");
+        let decoded: AcmDirectionSample =
+            serde_cbor::from_slice(&bytes).expect("legacy acm direction should deserialize");
+        assert_eq!(decoded.class, AcmClass::Unclassified);
+        assert_eq!(decoded.samples, 7);
     }
 }

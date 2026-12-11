@@ -5,6 +5,7 @@ mod etclqos_migration;
 use self::migration::migrate_if_needed;
 pub use self::v15::Config;
 pub use self::v15::{DEFAULT_ANALYTICS_SOCKET, DataplaneBridgeConfig};
+pub use self::v15::{BlockedPrefix, parse_blocked_prefix};
 use arc_swap::ArcSwap;
 pub use etclqos_migration::*;
 use once_cell::sync::Lazy;

@@ -10,6 +10,7 @@ use std::path::Path;
 use lqos_utils::mapped_circuits::DEFAULT_MAPPED_CIRCUIT_LIMIT;
 
 use crate::bindplan::NicPlan;
+use crate::cpu::CpuTopology;
 use crate::hardware::HardwareVerdict;
 use crate::install::InstallIntegrityReport;
 use crate::netplan::NetplanReport;
@@ -49,6 +50,8 @@ pub struct Verdict {
     pub blocks: Vec<String>,
     /// The hardware verdict (the §1.1 checks).
     pub hardware: HardwareVerdict,
+    /// The CPU / NUMA / SMT topology summary, when attached.
+    pub cpu: Option<CpuTopology>,
     /// The OS-floor release (the §1.4 units/disk/OS arm), when attached.
     pub os: Option<OsRelease>,
     /// The netplan-bridge adoption scan (the upgrade card §2a), when attached.
@@ -71,6 +74,21 @@ impl Verdict {
     /// True when the verdict blocks the upgrade.
     pub fn is_blocked(&self) -> bool {
         matches!(self.severity, Severity::Block)
+    }
+
+    /// Attach the CPU / NUMA / SMT topology check. Strictly non-blocking:
+    /// BIOS Node/Memory Interleaving on a multi-socket host emits a `WARN`
+    /// (never a `BLOCK`); SMT/HT and high-NUMA-count hints stay informational
+    /// `note:` lines without changing `Severity::Pass`.
+    pub fn with_cpu(mut self, topology: CpuTopology) -> Self {
+        if let Some(warning) = topology.interleaving_warning() {
+            self.warnings.push(warning);
+            if matches!(self.severity, Severity::Pass) {
+                self.severity = Severity::Warn;
+            }
+        }
+        self.cpu = Some(topology);
+        self
     }
 
     /// Attach the OS-floor check (the §1.4 units/disk/OS arm). A host below
@@ -318,6 +336,7 @@ pub fn compose_with_fresh(
         warnings,
         blocks,
         hardware,
+        cpu: None,
         os: None,
         netplan: None,
         nic_plan: None,
@@ -643,5 +662,51 @@ mod tests {
             .with_nic_plan(plan);
         assert_eq!(verdict.severity, Severity::Block);
         assert!(verdict.blocks.iter().any(|b| b.contains("NUMA")));
+    }
+
+    #[test]
+    fn bios_node_interleaving_is_a_warn_never_a_block() {
+        let dir = Scratch::new();
+        dir.write("network.json", "{}");
+        dir.write("ShapedDevices.csv", &csv_with_rows(1));
+        let topo = CpuTopology {
+            logical_cpus: 32,
+            physical_cores: 32,
+            physical_packages: 2,
+            online_numa_nodes: 1,
+            min_physical_cores_per_node: Some(32),
+            virtualized: false,
+        };
+        let verdict = compose(&dir.0, HardwareVerdict::all_ok(), |_| UnitPresence::Absent)
+            .with_cpu(topo);
+        assert_eq!(verdict.severity, Severity::Warn);
+        assert!(verdict.blocks.is_empty());
+        assert!(
+            verdict
+                .warnings
+                .iter()
+                .any(|w| w.contains("Node/Memory Interleaving"))
+        );
+    }
+
+    #[test]
+    fn smt_enabled_on_healthy_numa_host_keeps_pass_verdict() {
+        let dir = Scratch::new();
+        dir.write("network.json", "{}");
+        dir.write("ShapedDevices.csv", &csv_with_rows(1));
+        let topo = CpuTopology {
+            logical_cpus: 72,
+            physical_cores: 36,
+            physical_packages: 2,
+            online_numa_nodes: 2,
+            min_physical_cores_per_node: Some(18),
+            virtualized: false,
+        };
+        let verdict = compose(&dir.0, HardwareVerdict::all_ok(), |_| UnitPresence::Absent)
+            .with_cpu(topo);
+        assert_eq!(verdict.severity, Severity::Pass);
+        assert!(verdict.warnings.is_empty());
+        assert!(verdict.blocks.is_empty());
+        assert!(verdict.cpu.as_ref().unwrap().smt_advisory().is_some());
     }
 }

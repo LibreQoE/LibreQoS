@@ -409,6 +409,7 @@ fn main() -> Result<()> {
                             max_download_bandwidth: args.max_download_bandwidth,
                             min_upload_bandwidth: args.min_upload_bandwidth,
                             max_upload_bandwidth: args.max_upload_bandwidth,
+                            expires_at_unix: None,
                         };
                         overrides.add_circuit_adjustment(adj);
                         overrides.save()?;

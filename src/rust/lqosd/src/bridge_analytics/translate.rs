@@ -24,21 +24,35 @@
 //! is a presentation choice on real data, not a fabricated value; flip
 //! to empty (None) if the deriver rules directional slots must carry
 //! directional data only.
+//!
+//! DNS resolution samples ride the same host rows. They are per-poll
+//! instantaneous values tagged with the answering resolver (like the RTT
+//! rings, so no differencing and no seed state), and they pool into a
+//! circuit-wide median, a 50 × 10 ms histogram, and a top-resolver list. A
+//! poll with no DNS sample yields `None`/empty fields, never a zeroed
+//! latency.
 
 use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use analytics_ipc::{
-    AnalyticsSnapshot, DirectionalCounters, DirectionalPackets, HostRow, LATENCY_BUCKETS,
-    RttHistogram, latency_bucket,
+    AnalyticsSnapshot, DirectionalCounters, DirectionalPackets, DnsSample, HostRow,
+    LATENCY_BUCKETS, RttHistogram, latency_bucket,
 };
 use fxhash::FxHashMap;
+use lqos_utils::rtt::histogram_p90_ms;
 use lqos_utils::units::{DownUpOrder, TcpRetransmitSample};
 
-/// Identity of one bridge host row (a circuit's numeric id plus the
-/// subscriber IP). The numeric circuit id is BRIDGE-INTERNAL (a monotonic
-/// first-sight assignment since bridge boot — not derivable from config);
-/// rows are joined to product circuit-id STRINGS by IP at the consumer.
+/// House cap on echoed resolver rows (the `TOP_ASN_LIMIT` precedent in
+/// `local_api::circuit_activity`): the per-tick websocket payloads stay small,
+/// and the publisher drops on a full buffer rather than blocking.
+pub(crate) const DNS_RESOLVER_LIMIT: usize = 10;
+
+/// Identity of one bridge host row (a circuit's slot-table index plus the
+/// subscriber IP). The slot index is BRIDGE-INTERNAL (the classifier storage
+/// slot — not derivable from config); rows are joined to product circuit-id
+/// STRINGS by IP first, then by the broker's reported slot->circuit table for
+/// tunnel-only circuits (`lqos-74t.219`).
 pub type HostKey = (u64, IpAddr);
 
 /// Interval deltas for one host row.
@@ -273,8 +287,65 @@ pub struct CircuitLiveRow {
     /// AGE since last seen in nanoseconds (the page convention);
     /// `u64::MAX` = never seen.
     pub last_seen_nanos: u64,
-    /// Bridge-internal numeric circuit id (diagnostics only).
+    /// Bridge-internal slot-table index (`HostId.circuit_id`; diagnostics and
+    /// the broker's placement/slot join identity — never a product circuit id).
     pub bridge_circuit_id: u64,
+    /// Pooled DNS resolution median across every answering resolver, in
+    /// nanos (the page convention). `None` when the circuit produced no DNS
+    /// sample this poll — never a fabricated zero.
+    pub dns_current_p50_nanos: Option<u64>,
+    /// The circuit's pooled DNS histogram: the same 50 × 10 ms
+    /// `latency_bucket` bins the RTT histogram uses. EMPTY (not zeroed) when
+    /// the circuit produced no DNS sample, so "no data" and "measured zero"
+    /// stay distinguishable; a populated histogram always holds
+    /// `LATENCY_BUCKETS` entries and its sum is the sample count.
+    pub dns_histogram: Vec<u64>,
+    /// Top answering resolvers by sample count (`DNS_RESOLVER_LIMIT` cap).
+    /// Empty when the circuit produced no DNS sample.
+    pub dns_resolvers: Vec<DnsResolverStat>,
+}
+
+/// One answering resolver's share of a circuit's (or the network's) pooled DNS
+/// samples. Sorted by `samples` descending, then resolver IP ascending so the
+/// per-tick payload order is deterministic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsResolverStat {
+    /// The first-hop resolver that answered the samples.
+    pub resolver_ip: IpAddr,
+    /// How many of the pooled samples this resolver answered.
+    pub samples: u64,
+    /// Upper-median resolution latency for THIS resolver's samples, in
+    /// microseconds.
+    pub median_us: u32,
+}
+
+/// The poll's network-wide DNS resolution summary: the current poll's shaped
+/// host rows pooled, folded once per poll and published inside
+/// [`crate::bridge_analytics::BridgeStatsSnapshot`].
+///
+/// This is a PROXY for the union of the per-circuit rows, not an identity:
+/// a row whose subscriber IP fails `resolve()` counts here but joins no
+/// circuit, and a carried last-good circuit row carries no DNS (see
+/// `carry_last_good_rows`), so the two views may diverge in either direction.
+///
+/// Honesty rule: an empty poll yields `p50_ms`/`p90_ms` of `None`, an empty
+/// histogram, and no resolver rows — never zeroed latency.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NetworkDnsSummary {
+    /// 50 × 10 ms bins (the wire's `latency_bucket` convention); empty when no
+    /// DNS sample arrived this poll.
+    pub histogram: Vec<u64>,
+    /// Total DNS samples pooled across all host rows.
+    pub samples: u64,
+    /// Exact upper-median of the pooled samples, in milliseconds; `None`
+    /// without samples.
+    pub p50_ms: Option<f64>,
+    /// p90 from the histogram's rank (the bucket LOWER bound in ms, the
+    /// `lqos_utils::rtt::histogram_p90_ms` convention); `None` without
+    /// samples.
+    pub p90_ms: Option<f64>,
+    /// Top resolvers by sample count (`DNS_RESOLVER_LIMIT` cap).
+    pub resolvers: Vec<DnsResolverStat>,
 }
 
 #[derive(Default)]
@@ -296,6 +367,10 @@ struct CircuitAccumulator {
     /// per-direction p50s are the two legs (the merged union made them equal).
     rtt_samples_down_us: Vec<u32>,
     rtt_samples_up_us: Vec<u32>,
+    /// DNS resolution samples pooled across the circuit's host rows, each
+    /// tagged with its answering resolver (per-poll instantaneous, like the
+    /// RTT rings — no differencing).
+    dns_samples: Vec<DnsSample>,
     bridge_circuit_id: u64,
     /// At least one row of this circuit has a measured interval. Circuits
     /// seen for the first time THIS poll stay absent ("no rate yet" —
@@ -306,15 +381,29 @@ struct CircuitAccumulator {
 
 /// Joins host rows to product circuit-id strings and aggregates them.
 ///
-/// The join is BY SUBSCRIBER IP through the caller's resolver (the
+/// The primary join is BY SUBSCRIBER IP through the caller's resolver (the
 /// network-devices catalog longest-prefix match — the same join the
-/// kernel rollup performs on tracker IPs). The bridge's internal numeric
-/// circuit ids are boot-history-dependent (monotonic first-sight
-/// assignment) and CANNOT be replayed safely on this side — an offline
-/// config edit plus bridge reboot reorders them, so a replayed map would
-/// silently mislabel circuits. IP-keyed joining needs no such map and is
-/// no weaker than the incumbent kernel surface (same catalog, same
-/// skew exposure).
+/// kernel rollup performs on tracker IPs).
+///
+/// `lqos-74t.219`: tunnel-only circuits have NO IPv4/IPv6 (and no MAC) in the
+/// shaped-devices catalog, so IP resolution returns `None` for every one of
+/// their host rows. The bridge's `HostId.circuit_id` is the classifier
+/// storage SLOT, and the authoritative slot->circuit-name table comes from the
+/// broker's consistency-gated applied report. `resolve_slot` maps that slot
+/// to the product id. IP resolution keeps PRECEDENCE (normal IP/MAC circuits
+/// are byte-for-byte unchanged); the slot is consulted only when IP fails.
+///
+/// The bridge's numeric ownership ids are boot-history-dependent (monotonic
+/// first-sight assignment) and CANNOT be replayed safely on this side — an
+/// offline config edit plus bridge reboot reorders them, and after a middle
+/// remove+add the numeric differs from the slot. The slot resolver therefore
+/// returns `None` for a hole, the reserved slot 0, or a missing/inconsistent
+/// report; the row is then dropped (fail closed) rather than mislabeled.
+///
+/// One bounded exception: if the bridge has published a slot reuse but this
+/// process has not yet adopted that report, the PREVIOUS occupant's name can
+/// label a row for one poll. The table is snapshotted once per poll and the
+/// next adoption corrects it; a wire slot+incarnation would close it fully.
 ///
 /// Rows that fail to resolve are skipped (undercount for that circuit),
 /// exactly like the kernel rollup skips unresolvable devices.
@@ -322,11 +411,15 @@ pub fn join_by_circuit<'a>(
     next: &AnalyticsSnapshot,
     deltas: &FxHashMap<HostKey, HostDelta>,
     resolve: impl Fn(&IpAddr) -> Option<&'a str>,
+    resolve_slot: impl Fn(u64) -> Option<String>,
 ) -> FxHashMap<String, CircuitLiveRow> {
     let mut by_circuit: FxHashMap<String, CircuitAccumulator> = FxHashMap::default();
     for row in &next.hosts {
         let ip = row.id.subscriber_ip;
-        let Some(circuit_id) = resolve(&ip).map(str::to_string) else {
+        let Some(circuit_id) = resolve(&ip)
+            .map(str::to_string)
+            .or_else(|| resolve_slot(row.id.circuit_id))
+        else {
             continue;
         };
         let entry = by_circuit.entry(circuit_id).or_default();
@@ -355,6 +448,7 @@ pub fn join_by_circuit<'a>(
         entry
             .rtt_samples_up_us
             .extend_from_slice(&row.rtt_samples_up_us);
+        entry.dns_samples.extend_from_slice(&row.dns_samples_us);
         let age = age_nanos(next.captured_at_millis, row);
         entry.last_seen_nanos = Some(match entry.last_seen_nanos {
             Some(current) => current.min(age),
@@ -370,6 +464,11 @@ pub fn join_by_circuit<'a>(
             // `up` = internet leg (were both the merged-union p50).
             let p50_down = percentile_nanos(&value.rtt_samples_down_us);
             let p50_up = percentile_nanos(&value.rtt_samples_up_us);
+            let dns_latencies_us: Vec<u32> = value
+                .dns_samples
+                .iter()
+                .map(|sample| sample.latency_us)
+                .collect();
             (
                 circuit_id,
                 CircuitLiveRow {
@@ -389,6 +488,9 @@ pub fn join_by_circuit<'a>(
                     },
                     last_seen_nanos: value.last_seen_nanos.unwrap_or(u64::MAX),
                     bridge_circuit_id: value.bridge_circuit_id,
+                    dns_current_p50_nanos: percentile_nanos(&dns_latencies_us),
+                    dns_histogram: dns_histogram_us(&dns_latencies_us),
+                    dns_resolvers: dns_resolver_stats(&value.dns_samples),
                 },
             )
         })
@@ -408,15 +510,40 @@ pub(crate) fn age_nanos(captured_at_millis: u64, row: &HostRow) -> u64 {
         .saturating_mul(1_000_000)
 }
 
-/// Bucket RTT samples into the bridge wire's `[u64; 50]` histogram shape
-/// using the SAME `latency_bucket` mapping the bridge uses (K2 slice 2 §7):
-/// a compute-identity with the wire histogram by construction.
-pub fn bucket_rtt_samples(samples_us: &[u32]) -> RttHistogram {
+/// Buckets latency samples into the wire's canonical 50 × 10 ms bins using the
+/// SAME `latency_bucket` mapping the bridge uses. PURE.
+fn bucket_latencies_us(samples_us: &[u32]) -> [u64; LATENCY_BUCKETS] {
     let mut bins = [0u64; LATENCY_BUCKETS];
     for &sample in samples_us {
         bins[latency_bucket(sample)] += 1;
     }
-    RttHistogram(bins)
+    bins
+}
+
+/// Bucket RTT samples into the bridge wire's `[u64; 50]` histogram shape
+/// using the SAME `latency_bucket` mapping the bridge uses (K2 slice 2 §7):
+/// a compute-identity with the wire histogram by construction.
+pub fn bucket_rtt_samples(samples_us: &[u32]) -> RttHistogram {
+    RttHistogram(bucket_latencies_us(samples_us))
+}
+
+/// DNS-shaped histogram: the same 50 × 10 ms bins, but EMPTY when there is no
+/// sample. The RTT wire shape has no "absent" representation; a DNS row must
+/// distinguish "no measurement" from "measured", so the emptiness rule lives
+/// here rather than at each caller.
+fn dns_histogram_us(samples_us: &[u32]) -> Vec<u64> {
+    if samples_us.is_empty() {
+        Vec::new()
+    } else {
+        bucket_latencies_us(samples_us).to_vec()
+    }
+}
+
+/// Upper median of a sorted, NON-EMPTY sample set, in the samples' own unit.
+/// The one selection rule shared by [`percentile_nanos`] and the
+/// per-resolver medians.
+fn upper_median(sorted_samples: &[u32]) -> u32 {
+    sorted_samples[sorted_samples.len() / 2]
 }
 
 /// Median of the RTT sample set in nanos (sorted upper-median).
@@ -426,8 +553,72 @@ pub(crate) fn percentile_nanos(samples_us: &[u32]) -> Option<u64> {
     }
     let mut sorted = samples_us.to_vec();
     sorted.sort_unstable();
-    let mid = sorted.len() / 2;
-    Some(u64::from(sorted[mid]) * 1_000)
+    Some(u64::from(upper_median(&sorted)) * 1_000)
+}
+
+/// Groups DNS samples by answering resolver, most samples first (resolver IP
+/// ascending breaks ties so the payload order is deterministic), capped at
+/// [`DNS_RESOLVER_LIMIT`]. PURE.
+///
+/// Each row's `median_us` is the upper median of THAT resolver's samples; the
+/// pooled circuit/network median is a separate figure (see
+/// [`percentile_nanos`]). The value IS one of the `u32` sample values: no
+/// nanos round trip and no fallible narrowing, so a resolver row can never be
+/// dropped by a conversion.
+pub fn dns_resolver_stats(samples: &[DnsSample]) -> Vec<DnsResolverStat> {
+    let mut by_resolver: FxHashMap<IpAddr, Vec<u32>> = FxHashMap::default();
+    for sample in samples {
+        by_resolver
+            .entry(sample.resolver_ip)
+            .or_default()
+            .push(sample.latency_us);
+    }
+    let mut stats: Vec<DnsResolverStat> = by_resolver
+        .into_iter()
+        .map(|(resolver_ip, mut latencies_us)| {
+            // A resolver key exists only because at least one sample was
+            // pushed, so the upper median always exists here.
+            latencies_us.sort_unstable();
+            DnsResolverStat {
+                resolver_ip,
+                samples: latencies_us.len() as u64,
+                median_us: upper_median(&latencies_us),
+            }
+        })
+        .collect();
+    stats.sort_unstable_by(|left, right| {
+        right
+            .samples
+            .cmp(&left.samples)
+            .then_with(|| left.resolver_ip.cmp(&right.resolver_ip))
+    });
+    stats.truncate(DNS_RESOLVER_LIMIT);
+    stats
+}
+
+/// Folds every host row's DNS samples into the poll's network-wide summary —
+/// the union across circuits, with the same bucketing and top-resolver fold a
+/// circuit row uses. PURE.
+///
+/// Only the shaped host rows are read (the best-effort rows are a separate,
+/// unmapped population), so the result is the current poll's shaped host rows
+/// — a proxy for the union of the per-circuit rows in the same snapshot, not
+/// an identity (unresolvable subscriber IPs join no circuit; carried last-good
+/// rows carry no DNS).
+pub fn network_dns_summary(hosts: &[HostRow]) -> NetworkDnsSummary {
+    let mut dns_samples: Vec<DnsSample> = Vec::new();
+    for row in hosts {
+        dns_samples.extend_from_slice(&row.dns_samples_us);
+    }
+    let latencies_us: Vec<u32> = dns_samples.iter().map(|sample| sample.latency_us).collect();
+    let histogram = dns_histogram_us(&latencies_us);
+    NetworkDnsSummary {
+        samples: latencies_us.len() as u64,
+        p50_ms: percentile_nanos(&latencies_us).map(|nanos| nanos as f64 / 1_000_000.0),
+        p90_ms: histogram_p90_ms(&histogram),
+        histogram,
+        resolvers: dns_resolver_stats(&dns_samples),
+    }
 }
 
 /// Deterministic iteration order helper for tests and diagnostics.
@@ -494,12 +685,32 @@ mod tests {
         }
     }
 
+    fn dns_sample(latency_us: u32, resolver_ip: &str) -> DnsSample {
+        DnsSample {
+            latency_us,
+            resolver_ip: resolver_ip.parse().expect("valid resolver ip"),
+        }
+    }
+
+    fn resolver_v4(last: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
+    }
+
+    fn resolver(ip: &str) -> IpAddr {
+        ip.parse().expect("valid resolver ip")
+    }
+
     fn resolve_known(ip: &IpAddr) -> Option<&'static str> {
         match ip.to_string().as_str() {
             "192.0.2.10" | "192.0.2.11" => Some("circuit-a"),
             "198.51.100.5" => Some("circuit-b"),
             _ => None,
         }
+    }
+
+    /// The slot fallback is inert for the IP-resolvable tests (`lqos-74t.219`).
+    fn no_slots(_: u64) -> Option<String> {
+        None
     }
 
     #[test]
@@ -623,7 +834,7 @@ mod tests {
                 tcp_retransmits: 1,
             },
         );
-        let joined = join_by_circuit(&snap, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
         // circuit-b's only row has NO measured interval (first sight) —
         // the circuit stays absent this poll ("no rate yet"); the
         // unknown-IP row never joins.
@@ -638,6 +849,80 @@ mod tests {
             a.tcp_retransmit_sample.down.packets.get(),
             90,
             "no first-sight sample"
+        );
+    }
+
+    /// `lqos-74t.219`: a tunnel-only circuit has no catalog IP, so its host
+    /// rows resolve through the bridge SLOT table. The first poll has no
+    /// measured interval (seeded, absent); the next poll joins with real
+    /// deltas under the product id.
+    #[test]
+    fn slot_mapped_tunnel_circuit_joins_after_a_measured_interval() {
+        let tunnel_ip = "203.0.113.9";
+        let snap1 = snapshot(1_000, vec![row(42, tunnel_ip, 5_000, 1_000, 0, 100)]);
+        let (first_deltas, seeds) = difference(&FxHashMap::default(), 0, &snap1);
+        let first = join_by_circuit(&snap1, &first_deltas, |_| None, |slot| {
+            (slot == 42).then(|| "unit-1000".to_string())
+        });
+        assert!(
+            first.is_empty(),
+            "a first-poll tunnel row has no measured interval — stays absent"
+        );
+
+        let snap2 = snapshot(2_000, vec![row(42, tunnel_ip, 9_000, 1_500, 0, 160)]);
+        let (deltas, _) = difference(&seeds, snap1.captured_at_millis, &snap2);
+        let joined = join_by_circuit(&snap2, &deltas, |_| None, |slot| {
+            (slot == 42).then(|| "unit-1000".to_string())
+        });
+        assert_eq!(joined.len(), 1);
+        let live = joined.get("unit-1000").expect("tunnel circuit joined by slot");
+        assert_eq!(live.bytes_per_second.down, 4_000);
+        assert_eq!(live.bytes_per_second.up, 500);
+        assert_eq!(live.bridge_circuit_id, 42, "the slot is preserved");
+    }
+
+    /// `lqos-74t.219`: IP resolution keeps PRECEDENCE. The slot resolver must
+    /// not even be consulted for a normal IP/MAC circuit's row.
+    #[test]
+    fn ip_resolution_takes_precedence_over_the_slot_fallback() {
+        let snap = snapshot(1_000, vec![row(42, "192.0.2.10", 1_000, 100, 0, 10)]);
+        let mut deltas = FxHashMap::default();
+        deltas.insert(
+            (42, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
+            HostDelta {
+                bytes_per_second: DownUpOrder { down: 900, up: 90 },
+                ..HostDelta::default()
+            },
+        );
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, |_| {
+            panic!("the slot resolver must not run when the IP resolves")
+        });
+        assert_eq!(joined.len(), 1);
+        assert!(joined.contains_key("circuit-a"));
+        assert!(!joined.contains_key("unit-1000"));
+    }
+
+    /// `lqos-74t.219` fail-closed: a row whose IP is absent from the catalog
+    /// AND whose slot is unknown (dead/reused numeric, a hole, or no consistent
+    /// report) is DROPPED — never joined to a neighbour or a fabricated zero.
+    #[test]
+    fn unresolved_row_with_no_slot_is_dropped_never_mislabelled() {
+        let snap = snapshot(1_000, vec![row(7, "203.0.113.9", 1_000, 100, 0, 10)]);
+        let mut deltas = FxHashMap::default();
+        deltas.insert(
+            (7, "203.0.113.9".parse::<IpAddr>().expect("test invariant")),
+            HostDelta {
+                bytes_per_second: DownUpOrder { down: 900, up: 90 },
+                ..HostDelta::default()
+            },
+        );
+        // Slot 7 is a dead/reused numeric, not a live slot: no mapping.
+        let joined = join_by_circuit(&snap, &deltas, |_| None, |slot| {
+            (slot == 2).then(|| "unit-1000".to_string())
+        });
+        assert!(
+            joined.is_empty(),
+            "no circuit is fabricated for an unresolved row"
         );
     }
 
@@ -669,7 +954,7 @@ mod tests {
                 ..HostDelta::default()
             },
         );
-        let joined = join_by_circuit(&snap, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
         assert_eq!(
             joined.len(),
             1,
@@ -695,7 +980,7 @@ mod tests {
         let (_, seeds) = difference(&FxHashMap::default(), 0, &snap1);
         let snap2 = snapshot(4_000, vec![row(1, "192.0.2.10", 5_000, 1_000, 0, 100)]);
         let (deltas, _) = difference(&seeds, snap1.captured_at_millis, &snap2);
-        let joined = join_by_circuit(&snap2, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap2, &deltas, resolve_known, no_slots);
         let a = joined.get("circuit-a").expect("idle circuit visible");
         assert_eq!(a.bytes_per_second.down, 0);
         assert_eq!(a.bytes_per_second.up, 0);
@@ -710,7 +995,7 @@ mod tests {
             (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
             HostDelta::default(),
         );
-        let joined = join_by_circuit(&snap, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
         assert_eq!(
             joined["circuit-a"].last_seen_nanos,
             500 * 1_000_000,
@@ -726,7 +1011,7 @@ mod tests {
             (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
             HostDelta::default(),
         );
-        let joined2 = join_by_circuit(&snap_never, &deltas2, resolve_known);
+        let joined2 = join_by_circuit(&snap_never, &deltas2, resolve_known, no_slots);
         assert_eq!(joined2["circuit-a"].last_seen_nanos, u64::MAX);
     }
 
@@ -749,7 +1034,7 @@ mod tests {
             (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
             HostDelta::default(),
         );
-        let joined = join_by_circuit(&snap, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
         let a = &joined["circuit-a"];
         assert_eq!(
             a.rtt_current_p50_nanos.down,
@@ -778,7 +1063,7 @@ mod tests {
             (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
             HostDelta::default(),
         );
-        let joined = join_by_circuit(&snap, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
         assert!(joined.contains_key("circuit-a"));
     }
 
@@ -830,6 +1115,147 @@ mod tests {
         assert_eq!(delta.enqueued_packets_per_second.up, 400);
         assert_eq!(delta.sent_packets_per_second.down, 900);
         assert_eq!(delta.sent_packets_per_second.up, 450);
+    }
+
+    #[test]
+    fn dns_samples_pool_into_the_circuit_median_histogram_and_resolvers() {
+        // DNS samples are per-poll instantaneous (like the RTT rings): they
+        // pool across the circuit's host rows and keep their resolver tags.
+        let mut first = row(1, "192.0.2.10", 0, 0, 0, 0);
+        first.dns_samples_us = vec![dns_sample(1_000, "8.8.8.8"), dns_sample(300_000, "8.8.8.8")];
+        let mut second = row(1, "192.0.2.11", 0, 0, 0, 0);
+        second.dns_samples_us = vec![dns_sample(20_000, "1.1.1.1")];
+        let snap = snapshot(1_000, vec![first, second]);
+        let mut deltas = FxHashMap::default();
+        deltas.insert(
+            (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
+            HostDelta::default(),
+        );
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
+        let a = &joined["circuit-a"];
+
+        // Pooled latencies {1 ms, 20 ms, 300 ms}: upper median = 20 ms.
+        assert_eq!(a.dns_current_p50_nanos, Some(20_000 * 1_000));
+        // The two resolvers stay DISTINCT; most samples first, each with its
+        // OWN median (upper median of {1 ms, 300 ms} is 300 ms).
+        assert_eq!(a.dns_resolvers.len(), 2);
+        assert_eq!(a.dns_resolvers[0].resolver_ip, resolver("8.8.8.8"));
+        assert_eq!(a.dns_resolvers[0].samples, 2);
+        assert_eq!(a.dns_resolvers[0].median_us, 300_000);
+        assert_eq!(a.dns_resolvers[1].resolver_ip, resolver("1.1.1.1"));
+        assert_eq!(a.dns_resolvers[1].samples, 1);
+        assert_eq!(a.dns_resolvers[1].median_us, 20_000);
+        // Every sample lands in exactly one bucket.
+        assert_eq!(a.dns_histogram.iter().sum::<u64>(), 3);
+    }
+
+    #[test]
+    fn circuit_without_dns_samples_has_no_dns_row() {
+        let snap = snapshot(1_000, vec![row(1, "192.0.2.10", 0, 0, 0, 0)]);
+        let mut deltas = FxHashMap::default();
+        deltas.insert(
+            (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
+            HostDelta::default(),
+        );
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
+        let a = &joined["circuit-a"];
+        assert_eq!(a.dns_current_p50_nanos, None, "no fabricated latency");
+        assert!(a.dns_histogram.is_empty(), "no fabricated zero buckets");
+        assert!(a.dns_resolvers.is_empty());
+    }
+
+    #[test]
+    fn dns_histogram_pins_the_wire_bucket_boundaries() {
+        // Wire bins are 10 ms wide: 9_999 us is still bin 0, 10_000 us opens
+        // bin 1, and a >= 490 ms sample clamps into the last bin.
+        let latencies_us = [1_000u32, 9_999, 10_000, 25_000, 500_000, 5_000];
+        let mut host = row(1, "192.0.2.10", 0, 0, 0, 0);
+        host.dns_samples_us = latencies_us
+            .iter()
+            .map(|&latency_us| dns_sample(latency_us, "9.9.9.9"))
+            .collect();
+        let snap = snapshot(1_000, vec![host]);
+        let mut deltas = FxHashMap::default();
+        deltas.insert(
+            (1, "192.0.2.10".parse::<IpAddr>().expect("test invariant")),
+            HostDelta::default(),
+        );
+        let joined = join_by_circuit(&snap, &deltas, resolve_known, no_slots);
+        let histogram = &joined["circuit-a"].dns_histogram;
+        assert_eq!(histogram.len(), LATENCY_BUCKETS);
+        assert_eq!(histogram[0], 3, "1 ms, 9.999 ms and 5 ms share bin 0");
+        assert_eq!(histogram[1], 1, "10 ms opens bin 1");
+        assert_eq!(histogram[2], 1, "25 ms lands in bin 2");
+        assert_eq!(
+            histogram[LATENCY_BUCKETS - 1],
+            1,
+            "500 ms clamps into the last bin"
+        );
+        assert_eq!(histogram.iter().sum::<u64>(), latencies_us.len() as u64);
+    }
+
+    #[test]
+    fn resolver_median_keeps_the_exact_sample_value() {
+        // No nanos round trip and no fallible narrowing: the median IS one of
+        // the u32 samples, even at the type's top end.
+        let stats = dns_resolver_stats(&[dns_sample(u32::MAX, "8.8.8.8")]);
+        assert_eq!(stats.len(), 1, "a resolver row is never dropped");
+        assert_eq!(stats[0].median_us, u32::MAX);
+    }
+
+    #[test]
+    fn dns_resolvers_cap_at_ten_most_sampled_with_deterministic_ties() {
+        // Twelve resolvers with one sample each, plus three extra samples for
+        // the highest address: the cap keeps ten, most samples first.
+        let mut samples: Vec<DnsSample> = (1..=12u8)
+            .map(|last| dns_sample(5_000, &format!("10.0.0.{last}")))
+            .collect();
+        for _ in 0..3 {
+            samples.push(dns_sample(5_000, "10.0.0.12"));
+        }
+        let stats = dns_resolver_stats(&samples);
+        assert_eq!(stats.len(), DNS_RESOLVER_LIMIT);
+        assert_eq!(stats[0].resolver_ip, resolver_v4(12));
+        assert_eq!(stats[0].samples, 4);
+        // Ties break by resolver IP ascending: 10.0.0.1 .. 10.0.0.9 fill the rest.
+        assert_eq!(stats[1].resolver_ip, resolver_v4(1));
+        assert_eq!(stats[9].resolver_ip, resolver_v4(9));
+    }
+
+    #[test]
+    fn network_dns_summary_is_the_union_across_circuits() {
+        let mut a1 = row(1, "192.0.2.10", 0, 0, 0, 0);
+        a1.dns_samples_us = vec![dns_sample(10_000, "8.8.8.8"), dns_sample(30_000, "8.8.8.8")];
+        let mut a2 = row(1, "192.0.2.11", 0, 0, 0, 0);
+        a2.dns_samples_us = vec![dns_sample(40_000, "1.1.1.1")];
+        let mut b = row(2, "198.51.100.5", 0, 0, 0, 0);
+        b.dns_samples_us = vec![dns_sample(50_000, "8.8.8.8")];
+        let snap = snapshot(1_000, vec![a1, a2, b]);
+
+        let summary = network_dns_summary(&snap.hosts);
+        assert_eq!(summary.samples, 4, "the union of both circuits");
+        assert_eq!(summary.histogram.len(), LATENCY_BUCKETS);
+        assert_eq!(summary.histogram.iter().sum::<u64>(), 4);
+        // Latencies {10, 30, 40, 50} ms: exact upper median = 40 ms.
+        assert_eq!(summary.p50_ms, Some(40.0));
+        // Histogram rank p90 of 4 samples is rank 4 -> the 50-60 ms bucket.
+        assert_eq!(summary.p90_ms, Some(50.0));
+        assert_eq!(summary.resolvers.len(), 2);
+        assert_eq!(summary.resolvers[0].resolver_ip, resolver("8.8.8.8"));
+        assert_eq!(summary.resolvers[0].samples, 3);
+        assert_eq!(summary.resolvers[1].samples, 1);
+    }
+
+    #[test]
+    fn network_dns_summary_without_samples_stays_empty() {
+        let snap = snapshot(1_000, vec![row(1, "192.0.2.10", 100, 100, 0, 10)]);
+        let summary = network_dns_summary(&snap.hosts);
+        assert_eq!(summary, NetworkDnsSummary::default());
+        assert_eq!(summary.samples, 0);
+        assert_eq!(summary.p50_ms, None);
+        assert_eq!(summary.p90_ms, None);
+        assert!(summary.histogram.is_empty());
+        assert!(summary.resolvers.is_empty());
     }
 
     /// `insight-g24`: the per-protocol UDP/ICMP SENT counters difference into
@@ -889,7 +1315,7 @@ mod tests {
             "the fixture's all-protocol total is zero: the split is not derived from it"
         );
 
-        let joined = join_by_circuit(&snap2, &deltas, resolve_known);
+        let joined = join_by_circuit(&snap2, &deltas, resolve_known, no_slots);
         let circuit_a = &joined["circuit-a"];
         assert_eq!(
             circuit_a.udp_packets_per_second,

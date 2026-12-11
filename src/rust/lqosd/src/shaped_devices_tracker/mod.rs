@@ -1095,28 +1095,66 @@ pub(crate) fn catalog_rows_to_circuits(devices: &[ShapedDevice]) -> Vec<Circuit>
         .collect()
 }
 
-/// Per-device rates from the analytics actor's by-IP rows. Devices whose IP
-/// has no rate row this interval stay zero (honest idle).
+/// Per-device rates from the analytics actor's by-IP rows. A single-device
+/// tunnel circuit (no catalog IP) falls back to its circuit row; any other
+/// device without a rate row stays zero (honest idle).
 pub(crate) fn overlay_device_rates(
     devices: &mut [Circuit],
     by_ip: &FxHashMap<std::net::IpAddr, crate::bridge_analytics::IpLiveRow>,
+    by_circuit_id: &FxHashMap<String, crate::bridge_analytics::translate::CircuitLiveRow>,
 ) {
+    // A tunnel-only circuit has no catalog IP, so every device row in it
+    // misses the by-IP overlay. The circuit aggregate is only a valid
+    // per-device rate when the circuit has exactly one device; with more than
+    // one we must not copy the same aggregate onto every row.
+    let mut device_count_by_circuit: FxHashMap<String, usize> = FxHashMap::default();
+    for device in devices.iter() {
+        if let Some(circuit_id) = device.circuit_id.as_deref() {
+            *device_count_by_circuit
+                .entry(circuit_id.to_string())
+                .or_default() += 1;
+        }
+    }
+
     for device in devices.iter_mut() {
-        let Some(row) = by_ip.get(&device.ip) else {
+        // Unspecified IPs (`0.0.0.0` / `::`) are the catalog sentinel for
+        // IP-less tunnel devices — never match them against `by_ip` (which
+        // legitimately holds `0.0.0.0` host rows from DHCP Discover / ARP / L2
+        // frames and would otherwise shadow the single-device tunnel fallback
+        // and leak cross-circuit traffic).
+        if !device.ip.is_unspecified()
+            && let Some(row) = by_ip.get(&device.ip)
+        {
+            device.bytes_per_second = row.shaped_bytes_per_second;
+            device.actual_bytes_per_second = row.bytes_per_second;
+            device.tcp_retransmit_sample = down_up_retransmit_sample(
+                DownUpOrder {
+                    down: row.tcp_retransmits,
+                    up: row.tcp_retransmits,
+                },
+                DownUpOrder {
+                    down: row.tcp_packets,
+                    up: row.tcp_packets,
+                },
+            );
+            continue;
+        }
+        let Some(circuit_id) = device.circuit_id.as_deref() else {
+            continue;
+        };
+        if device_count_by_circuit.get(circuit_id).copied() != Some(1) {
+            continue;
+        }
+        // `lqos-74t.219` follow-up: the single tunnel device is the whole
+        // circuit, so the circuit row is its rate, RTT and last-seen too.
+        let Some(row) = by_circuit_id.get(circuit_id) else {
             continue;
         };
         device.bytes_per_second = row.shaped_bytes_per_second;
         device.actual_bytes_per_second = row.bytes_per_second;
-        device.tcp_retransmit_sample = down_up_retransmit_sample(
-            DownUpOrder {
-                down: row.tcp_retransmits,
-                up: row.tcp_retransmits,
-            },
-            DownUpOrder {
-                down: row.tcp_packets,
-                up: row.tcp_packets,
-            },
-        );
+        device.rtt_current_p50_nanos = row.rtt_current_p50_nanos;
+        device.tcp_retransmit_sample = row.tcp_retransmit_sample;
+        device.last_seen_nanos = row.last_seen_nanos;
     }
 }
 
@@ -1131,7 +1169,8 @@ fn snapshot_circuits_from_catalog(desired_circuit_id: Option<&str>) -> Vec<Pendi
         None => catalog.clone_all_devices(),
     };
     let mut rows = catalog_rows_to_circuits(&devices);
-    overlay_device_rates(&mut rows, &crate::bridge_analytics::snapshot().by_ip);
+    let snapshot = crate::bridge_analytics::snapshot();
+    overlay_device_rates(&mut rows, &snapshot.by_ip, &snapshot.by_circuit_id);
     pending_from_catalog_rows(rows)
 }
 
@@ -1743,6 +1782,7 @@ mod bridge_catalog_tests {
         by_ip.insert(
             "100.97.0.1".parse::<IpAddr>().unwrap(),
             IpLiveRow {
+                slot: 0,
                 bytes_per_second: DownUpOrder { down: 1000, up: 500 },
                 shaped_bytes_per_second: DownUpOrder { down: 800, up: 400 },
                 tcp_packets: 31_399,
@@ -1754,7 +1794,7 @@ mod bridge_catalog_tests {
                 total_bytes: DownUpOrder::zeroed(),
             },
         );
-        overlay_device_rates(&mut rows, &by_ip);
+        overlay_device_rates(&mut rows, &by_ip, &fxhash::FxHashMap::default());
         assert_eq!(
             rows[0].bytes_per_second.down, 800,
             "shaped headline from by_ip"
@@ -1768,8 +1808,196 @@ mod bridge_catalog_tests {
 
         // An unknown-IP device keeps the honest zeros (no fabrication).
         let mut unmapped = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
-        overlay_device_rates(&mut unmapped, &by_ip);
+        overlay_device_rates(&mut unmapped, &by_ip, &fxhash::FxHashMap::default());
         assert_eq!(unmapped[0].bytes_per_second.down, 0);
+    }
+
+    /// A single-device tunnel circuit has no catalog IP; the circuit row is
+    /// exactly that device's rate, RTT and last-seen.
+    #[test]
+    fn single_device_tunnel_circuit_uses_circuit_row() {
+        let mut rows = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
+        let mut by_circuit_id = FxHashMap::default();
+        by_circuit_id.insert(
+            "c1".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow {
+                bytes_per_second: DownUpOrder {
+                    down: 1400,
+                    up: 700,
+                },
+                shaped_bytes_per_second: DownUpOrder {
+                    down: 1250,
+                    up: 625,
+                },
+                rtt_current_p50_nanos: DownUpOrder {
+                    down: Some(2_807_000),
+                    up: Some(1_500_000),
+                },
+                tcp_retransmit_sample: down_up_retransmit_sample(
+                    DownUpOrder { down: 4, up: 2 },
+                    DownUpOrder { down: 140, up: 90 },
+                ),
+                last_seen_nanos: 1_000_000,
+                ..Default::default()
+            },
+        );
+
+        overlay_device_rates(&mut rows, &FxHashMap::default(), &by_circuit_id);
+        assert_eq!(rows[0].bytes_per_second.down, 1250);
+        assert_eq!(rows[0].bytes_per_second.up, 625);
+        assert_eq!(rows[0].actual_bytes_per_second.down, 1400);
+        assert_eq!(rows[0].actual_bytes_per_second.up, 700);
+        assert_eq!(
+            rows[0].rtt_current_p50_nanos,
+            DownUpOrder {
+                down: Some(2_807_000),
+                up: Some(1_500_000),
+            }
+        );
+        assert_eq!(rows[0].tcp_retransmit_sample.down.retransmits.get(), 4);
+        assert_eq!(rows[0].tcp_retransmit_sample.up.packets.get(), 90);
+        assert_eq!(rows[0].last_seen_nanos, 1_000_000);
+    }
+
+    /// With more than one device, copying the circuit aggregate onto each row
+    /// would invent per-device rates. Leave them at honest zero.
+    #[test]
+    fn multi_device_tunnel_circuit_does_not_duplicate_circuit_row() {
+        let mut rows = catalog_rows_to_circuits(&[
+            catalog_device("c1", "0.0.0.0"),
+            catalog_device("c1", "0.0.0.0"),
+        ]);
+        let mut by_circuit_id = FxHashMap::default();
+        by_circuit_id.insert(
+            "c1".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow {
+                bytes_per_second: DownUpOrder {
+                    down: 1400,
+                    up: 700,
+                },
+                shaped_bytes_per_second: DownUpOrder {
+                    down: 1250,
+                    up: 625,
+                },
+                rtt_current_p50_nanos: DownUpOrder {
+                    down: Some(2_807_000),
+                    up: Some(1_500_000),
+                },
+                last_seen_nanos: 1_000_000,
+                ..Default::default()
+            },
+        );
+
+        overlay_device_rates(&mut rows, &FxHashMap::default(), &by_circuit_id);
+        for row in &rows {
+            assert_eq!(row.bytes_per_second.down, 0);
+            assert_eq!(row.bytes_per_second.up, 0);
+            assert_eq!(row.actual_bytes_per_second.down, 0);
+            assert_eq!(row.last_seen_nanos, 0);
+        }
+    }
+
+    /// DHCP Discover / ARP / L2 frames inside a VXLAN+VLAN tunnel legitimately
+    /// populate `by_ip` with `0.0.0.0` (or `::`). The catalog sentinel IP on a
+    /// single-device tunnel circuit must never match those rows and shadow the
+    /// `by_circuit_id` fallback.
+    #[test]
+    fn single_device_tunnel_circuit_ignores_unspecified_by_ip_row() {
+        let mut by_ip = FxHashMap::default();
+        for addr in ["0.0.0.0", "::"] {
+            by_ip.insert(
+                addr.parse().expect("unspecified ip"),
+                crate::bridge_analytics::IpLiveRow {
+                    bytes_per_second: DownUpOrder { down: 0, up: 632 },
+                    shaped_bytes_per_second: DownUpOrder { down: 0, up: 632 },
+                    ..Default::default()
+                },
+            );
+        }
+        let mut by_circuit_id = FxHashMap::default();
+        by_circuit_id.insert(
+            "c1".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow {
+                bytes_per_second: DownUpOrder {
+                    down: 736_287,
+                    up: 18_884,
+                },
+                shaped_bytes_per_second: DownUpOrder {
+                    down: 739_204,
+                    up: 19_425,
+                },
+                rtt_current_p50_nanos: DownUpOrder {
+                    down: Some(8_686_000),
+                    up: Some(1_770_000),
+                },
+                tcp_retransmit_sample: down_up_retransmit_sample(
+                    DownUpOrder { down: 1, up: 0 },
+                    DownUpOrder { down: 50, up: 40 },
+                ),
+                last_seen_nanos: 46_000_000,
+                ..Default::default()
+            },
+        );
+
+        let mut v4_rows = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
+        overlay_device_rates(&mut v4_rows, &by_ip, &by_circuit_id);
+        assert_eq!(v4_rows[0].bytes_per_second.down, 739_204);
+        assert_eq!(v4_rows[0].bytes_per_second.up, 19_425);
+        assert_eq!(v4_rows[0].actual_bytes_per_second.down, 736_287);
+        assert_eq!(v4_rows[0].rtt_current_p50_nanos.down, Some(8_686_000));
+        assert_eq!(v4_rows[0].rtt_current_p50_nanos.up, Some(1_770_000));
+        assert_eq!(v4_rows[0].tcp_retransmit_sample.down.packets.get(), 50);
+        assert_eq!(v4_rows[0].last_seen_nanos, 46_000_000);
+
+        // IPv6 unspecified (`::`) must also bypass `by_ip`.
+        let mut v6_rows = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
+        v6_rows[0].ip = "::".parse().expect("ipv6 unspecified");
+        overlay_device_rates(&mut v6_rows, &by_ip, &by_circuit_id);
+        assert_eq!(v6_rows[0].bytes_per_second.down, 739_204);
+        assert_eq!(v6_rows[0].last_seen_nanos, 46_000_000);
+    }
+
+    /// A multi-device tunnel circuit must stay at honest zero even when `by_ip`
+    /// contains a `0.0.0.0` DHCP/ARP host row.
+    #[test]
+    fn multi_device_tunnel_circuit_ignores_unspecified_by_ip_row() {
+        let mut by_ip = FxHashMap::default();
+        by_ip.insert(
+            "0.0.0.0".parse().expect("unspecified ip"),
+            crate::bridge_analytics::IpLiveRow {
+                bytes_per_second: DownUpOrder { down: 0, up: 632 },
+                shaped_bytes_per_second: DownUpOrder { down: 0, up: 632 },
+                ..Default::default()
+            },
+        );
+        let mut by_circuit_id = FxHashMap::default();
+        by_circuit_id.insert(
+            "c1".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow {
+                bytes_per_second: DownUpOrder {
+                    down: 1400,
+                    up: 700,
+                },
+                shaped_bytes_per_second: DownUpOrder {
+                    down: 1250,
+                    up: 625,
+                },
+                last_seen_nanos: 1_000_000,
+                ..Default::default()
+            },
+        );
+
+        let mut rows = catalog_rows_to_circuits(&[
+            catalog_device("c1", "0.0.0.0"),
+            catalog_device("c1", "0.0.0.0"),
+        ]);
+        overlay_device_rates(&mut rows, &by_ip, &by_circuit_id);
+        for row in &rows {
+            assert_eq!(row.bytes_per_second.down, 0);
+            assert_eq!(row.bytes_per_second.up, 0);
+            assert_eq!(row.actual_bytes_per_second.up, 0);
+            assert_eq!(row.last_seen_nanos, 0);
+        }
     }
 
     /// A catalog row with no effective parent hands its configured parent to

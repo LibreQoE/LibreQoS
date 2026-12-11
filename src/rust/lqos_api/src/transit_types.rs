@@ -180,7 +180,28 @@ pub struct CircuitTransit {
     pub last_seen_nanos: Option<u64>,
     /// Current RTT p50 per direction, in nanoseconds. `null` per direction =
     /// no RTT sample for this circuit; v3 never fills an unmeasured leg with 0.
+    ///
+    /// On `/circuit/{circuit_id}` and `/circuit/by_ip/{ip_address}` this leg
+    /// is overwritten with the live circuit rollup, so it is circuit-scoped
+    /// even though the enclosing row is per device. The p95 and lifetime legs
+    /// are the per-device row's own values.
     pub rtt_current_p50_nanos: DownUpOptionalU64Transit,
+    /// Current RTT p95 per direction, in nanoseconds. `null` per direction =
+    /// no RTT sample for this circuit. Read from the per-device row, unlike
+    /// the circuit-scoped p50 above. Populated only when the source row
+    /// carries it: on a v3 bridge node the catalog rows default the RTT legs,
+    /// so it can be `null` for every circuit.
+    pub rtt_current_p95_nanos: DownUpOptionalU64Transit,
+    /// Lifetime RTT p50 per direction, in nanoseconds. `null` per direction =
+    /// no RTT sample for this circuit since the counters were reset. Populated
+    /// only when the source row carries it: on a v3 bridge node the catalog
+    /// rows default the RTT legs, so it can be `null` for every circuit.
+    pub rtt_total_p50_nanos: DownUpOptionalU64Transit,
+    /// Lifetime RTT p95 per direction, in nanoseconds. `null` per direction =
+    /// no RTT sample for this circuit since the counters were reset. Populated
+    /// only when the source row carries it: on a v3 bridge node the catalog
+    /// rows default the RTT legs, so it can be `null` for every circuit.
+    pub rtt_total_p95_nanos: DownUpOptionalU64Transit,
 }
 
 impl CircuitTransit {
@@ -215,6 +236,9 @@ impl From<Circuit> for CircuitTransit {
             // The bus row's zero is "no age reported", not "seen now".
             last_seen_nanos: (value.last_seen_nanos != 0).then_some(value.last_seen_nanos),
             rtt_current_p50_nanos: DownUpOptionalU64Transit::from(value.rtt_current_p50_nanos),
+            rtt_current_p95_nanos: DownUpOptionalU64Transit::from(value.rtt_current_p95_nanos),
+            rtt_total_p50_nanos: DownUpOptionalU64Transit::from(value.rtt_total_p50_nanos),
+            rtt_total_p95_nanos: DownUpOptionalU64Transit::from(value.rtt_total_p95_nanos),
         }
     }
 }

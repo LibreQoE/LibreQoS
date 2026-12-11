@@ -480,6 +480,14 @@ fn fold_dynamic_circuits_into_devices(
 ) -> DynamicFoldOutcome {
     let mut warnings = Vec::new();
     let mut origin_rows = lqos_utils::DynamicOriginRows::new();
+    // #347: an explicitly disabled feature contributes no rows. The store is not
+    // even read, so it keeps the circuits it holds for when the feature returns.
+    if !lqos_config::dynamic_circuits_store_live(config) {
+        return DynamicFoldOutcome {
+            warnings,
+            origin_rows,
+        };
+    }
     let store = lqos_config::DynamicCircuitsFile::load(config);
     if store.circuits.is_empty() {
         return DynamicFoldOutcome {
@@ -1039,9 +1047,11 @@ fn build_shaping_inputs_with(
     // lqos-74t.207.5: `tunnel_circuits.json` is RETIRED (its VNI-keyed circuits
     // now ride `libreqos_network.json`'s `vxlan*` match modes through the one
     // import contract below); its snapshot is no longer a shaping source.
-    // K1: a non-empty dynamic store is a live shaping source on its own.
-    let dynamic_store_present =
-        !lqos_config::DynamicCircuitsFile::load(config).circuits.is_empty();
+    // K1: a non-empty dynamic store is a live shaping source on its own — but
+    // only while the feature is live (#347: a disabled feature is no source, so
+    // a store-only world has nothing to publish).
+    let dynamic_store_present = lqos_config::dynamic_circuits_store_live(config)
+        && !lqos_config::DynamicCircuitsFile::load(config).circuits.is_empty();
     // u5: a configured range rule is live coverage on its own — a box with only
     // `[[dynamic_circuits.ranges]]` must still publish a fallback transaction.
     let range_rules_present = !live_range_rules(config).is_empty();
@@ -1175,8 +1185,14 @@ fn build_shaping_inputs_with(
     let effective_overrides = load_runtime_shaping_overrides(config, read_only).with_context(
         || "Unable to load effective overrides while building shaping_inputs.json",
     )?;
-    let (runtime_devices, replaced_origin_rows) =
-        apply_runtime_shaped_device_overrides(shaped_devices.devices.clone(), &effective_overrides);
+    let operator_persistent_device_ids =
+        lqos_overrides::OverrideStore::operator_persistent_device_ids(config)
+            .with_context(|| "Unable to load operator persistent device ids")?;
+    let (runtime_devices, replaced_origin_rows) = apply_runtime_shaped_device_overrides(
+        shaped_devices.devices.clone(),
+        &effective_overrides,
+        &operator_persistent_device_ids,
+    );
     shaped_devices.replace_with_new_data(runtime_devices);
     // A persistent override PROVISIONS the rows it supplies: an override row
     // REPLACES the row carrying its `device_id`, so that fold row is no longer
@@ -1605,8 +1621,10 @@ pub(crate) fn apply_circuit_aqm_overrides(
 fn apply_runtime_shaped_device_overrides(
     base_devices: Vec<lqos_config::ShapedDevice>,
     overrides: &lqos_overrides::OverrideFile,
+    operator_persistent_device_ids: &HashMap<String, String>,
 ) -> (Vec<lqos_config::ShapedDevice>, Vec<(String, String)>) {
     let mut devices = base_devices;
+    let now_unix = now_unix_secs();
     let mut replaced_rows: Vec<(String, String)> = Vec::new();
     for override_device in overrides.persistent_devices() {
         if let Some(existing_index) = devices
@@ -1621,15 +1639,79 @@ fn apply_runtime_shaped_device_overrides(
         }
     }
 
+    // U3c: operator claims are decided BEFORE the fold so a machine
+    // CircuitAdjustSpeed cannot overwrite an operator device edit or an
+    // operator persistent row. Removed devices/circuits do not claim.
+    let mut removed_devices = HashSet::new();
+    let mut removed_circuits = HashSet::new();
     for adjustment in overrides.circuit_adjustments() {
         match adjustment {
+            CircuitAdjustment::RemoveDevice { device_id } => {
+                removed_devices.insert(device_id.clone());
+            }
+            CircuitAdjustment::RemoveCircuit { circuit_id } => {
+                removed_circuits.insert(circuit_id.clone());
+            }
+            _ => {}
+        }
+    }
+    let mut operator_claims: HashSet<String> = HashSet::new();
+    for adjustment in overrides.circuit_adjustments() {
+        match adjustment {
+            CircuitAdjustment::CircuitAdjustSpeed {
+                circuit_id,
+                expires_at_unix: None,
+                ..
+            } => {
+                operator_claims.insert(circuit_id.clone());
+            }
+            CircuitAdjustment::DeviceAdjustSpeed { device_id, .. } => {
+                if removed_devices.contains(device_id) {
+                    continue;
+                }
+                for device in &devices {
+                    if device.device_id == *device_id
+                        && !removed_circuits.contains(&device.circuit_id)
+                    {
+                        operator_claims.insert(device.circuit_id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for (device_id, circuit_id) in operator_persistent_device_ids {
+        if removed_devices.contains(device_id) || removed_circuits.contains(circuit_id) {
+            continue;
+        }
+        if devices
+            .iter()
+            .any(|device| device.device_id == *device_id && device.circuit_id == *circuit_id)
+        {
+            operator_claims.insert(circuit_id.clone());
+        }
+    }
+
+    for adjustment in overrides.circuit_adjustments() {
+        match adjustment {
+            CircuitAdjustment::CircuitAdjustSpeed {
+                circuit_id,
+                expires_at_unix: Some(_),
+                ..
+            } if operator_claims.contains(circuit_id) => continue,
             CircuitAdjustment::CircuitAdjustSpeed {
                 circuit_id,
                 min_download_bandwidth,
                 max_download_bandwidth,
                 min_upload_bandwidth,
                 max_upload_bandwidth,
+                expires_at_unix,
             } => {
+                // Defense-in-depth: a lapsed entry must not apply even before
+                // the periodic sweep drops it from the layer file.
+                if expires_at_unix.is_some_and(|expires| expires <= now_unix) {
+                    continue;
+                }
                 for device in devices
                     .iter_mut()
                     .filter(|device| device.circuit_id == *circuit_id)
@@ -1714,4 +1796,154 @@ fn apply_runtime_shaped_device_overrides(
     }
 
     (devices, replaced_rows)
+}
+
+#[cfg(test)]
+mod u3c_tests {
+    use super::*;
+    use lqos_config::ShapedDevice;
+    use lqos_overrides::{CircuitAdjustment, OverrideFile};
+    use std::collections::HashMap;
+
+    fn device(circuit: &str, device_id: &str, min: f32, max: f32) -> ShapedDevice {
+        ShapedDevice {
+            circuit_id: circuit.to_string(),
+            circuit_name: circuit.to_string(),
+            device_id: device_id.to_string(),
+            device_name: device_id.to_string(),
+            download_min_mbps: min,
+            download_max_mbps: max,
+            upload_min_mbps: min,
+            upload_max_mbps: max,
+            ..Default::default()
+        }
+    }
+
+    fn circuit_speed(circuit: &str, expires: Option<u64>, min: f32, max: f32) -> CircuitAdjustment {
+        CircuitAdjustment::CircuitAdjustSpeed {
+            circuit_id: circuit.to_string(),
+            min_download_bandwidth: Some(min),
+            max_download_bandwidth: Some(max),
+            min_upload_bandwidth: Some(min),
+            max_upload_bandwidth: Some(max),
+            expires_at_unix: expires,
+        }
+    }
+
+    fn device_speed(device_id: &str, min: f32, max: f32) -> CircuitAdjustment {
+        CircuitAdjustment::DeviceAdjustSpeed {
+            device_id: device_id.to_string(),
+            min_download_bandwidth: Some(min),
+            max_download_bandwidth: Some(max),
+            min_upload_bandwidth: Some(min),
+            max_upload_bandwidth: Some(max),
+        }
+    }
+
+    fn pair(devices: &[ShapedDevice], device_id: &str) -> (f32, f32) {
+        let device = devices
+            .iter()
+            .find(|device| device.device_id == device_id)
+            .expect("device");
+        (device.download_min_mbps, device.download_max_mbps)
+    }
+
+    #[test]
+    fn operator_device_speed_beats_machine_circuit_cap() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_circuit_adjustment(device_speed("d1", 50.0, 50.0));
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![device("c1", "d1", 100.0, 100.0)],
+            &overrides,
+            &HashMap::new(),
+        );
+        assert_eq!(pair(&devices, "d1"), (50.0, 50.0));
+    }
+
+    #[test]
+    fn a_non_first_device_edit_still_claims_the_circuit() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_circuit_adjustment(device_speed("d2", 50.0, 50.0));
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![
+                device("c1", "d1", 100.0, 100.0),
+                device("c1", "d2", 100.0, 100.0),
+            ],
+            &overrides,
+            &HashMap::new(),
+        );
+        assert_eq!(pair(&devices, "d1"), (100.0, 100.0));
+        assert_eq!(pair(&devices, "d2"), (50.0, 50.0));
+    }
+
+    #[test]
+    fn operator_persistent_device_beats_machine_circuit_cap() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_persistent_shaped_device_return_changed(device("c1", "d1", 50.0, 50.0));
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let mut operator = HashMap::new();
+        operator.insert("d1".to_string(), "c1".to_string());
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![device("c1", "d1", 100.0, 100.0)],
+            &overrides,
+            &operator,
+        );
+        assert_eq!(pair(&devices, "d1"), (50.0, 50.0));
+    }
+
+    #[test]
+    fn stormguard_persistent_device_does_not_claim_the_circuit() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_persistent_shaped_device_return_changed(device("c1", "d1", 50.0, 50.0));
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![device("c1", "d1", 100.0, 100.0)],
+            &overrides,
+            &HashMap::new(),
+        );
+        assert_eq!(pair(&devices, "d1"), (40.0, 40.0));
+    }
+
+    #[test]
+    fn operator_circuit_suspend_beats_machine_circuit_cap() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_circuit_adjustment(circuit_speed("c1", None, 0.01, 0.01));
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![device("c1", "d1", 100.0, 100.0)],
+            &overrides,
+            &HashMap::new(),
+        );
+        assert_eq!(pair(&devices, "d1"), (0.01, 0.01));
+    }
+
+    #[test]
+    fn unclaimed_machine_cap_still_applies() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![device("c1", "d1", 100.0, 100.0)],
+            &overrides,
+            &HashMap::new(),
+        );
+        assert_eq!(pair(&devices, "d1"), (40.0, 40.0));
+    }
+
+    #[test]
+    fn removed_device_does_not_claim_its_circuit() {
+        let mut overrides = OverrideFile::default();
+        overrides.add_circuit_adjustment(device_speed("d1", 50.0, 50.0));
+        overrides.add_circuit_adjustment(CircuitAdjustment::RemoveDevice {
+            device_id: "d1".to_string(),
+        });
+        overrides.add_circuit_adjustment(circuit_speed("c1", Some(u64::MAX), 40.0, 40.0));
+        let (devices, _) = apply_runtime_shaped_device_overrides(
+            vec![device("c1", "d1", 100.0, 100.0), device("c1", "d2", 100.0, 100.0)],
+            &overrides,
+            &HashMap::new(),
+        );
+        assert_eq!(pair(&devices, "d2"), (40.0, 40.0));
+    }
 }

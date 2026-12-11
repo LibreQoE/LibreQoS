@@ -155,6 +155,9 @@ mod tests {
             },
             last_seen_nanos: 5_000,
             bridge_circuit_id: 7,
+            dns_current_p50_nanos: None,
+            dns_histogram: Vec::new(),
+            dns_resolvers: Vec::new(),
         }
     }
 
@@ -190,6 +193,59 @@ mod tests {
         assert_eq!(rows[0].source, CircuitStatsSource::Bridge);
         assert!(rows[0].stale, "stale rides inside the snapshot");
         assert_eq!(rows[0].qoo.down, None, "QoO renders empty bridge-side");
+
+        CACHE.store(std::sync::Arc::new(BridgeStatsSnapshot::default()));
+    }
+
+    /// `lqos-74t.219` acceptance: a tunnel-only circuit has no catalog IP, so
+    /// its host row joins through the bridge slot table to `unit-1000`. The
+    /// endpoint must serve that row — and dedupe/trim exactly as before.
+    #[test]
+    fn bridge_metrics_serves_a_slot_joined_tunnel_circuit_by_product_id() {
+        use crate::bridge_analytics::translate::{HostDelta, HostKey, join_by_circuit};
+        use analytics_ipc::{AnalyticsSnapshot, HostId, HostRow};
+
+        let _guard = SOURCE_TEST_LOCK.lock().expect("test invariant");
+        let ip: std::net::IpAddr = "203.0.113.9".parse().expect("test invariant");
+        let snapshot = AnalyticsSnapshot {
+            captured_at_millis: 1_000,
+            hosts: vec![HostRow {
+                id: HostId {
+                    circuit_id: 42,
+                    subscriber_ip: ip,
+                },
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut deltas: FxHashMap<HostKey, HostDelta> = FxHashMap::default();
+        deltas.insert(
+            (42, ip),
+            HostDelta {
+                shaped_bytes_per_second: DownUpOrder {
+                    down: 4_000_000,
+                    up: 2_000,
+                },
+                ..HostDelta::default()
+            },
+        );
+        let joined = join_by_circuit(&snapshot, &deltas, |_| None, |slot| {
+            (slot == 42).then(|| "unit-1000".to_string())
+        });
+        assert_eq!(joined.len(), 1, "the tunnel row joins by slot");
+        CACHE.store(std::sync::Arc::new(BridgeStatsSnapshot {
+            by_circuit_id: joined,
+            stale: false,
+            captured_at_millis: 1_000,
+            host_rows: 1,
+            ..Default::default()
+        }));
+
+        let rows = bridge_metrics(&query(&["unit-1000", " unit-1000 ", "1", ""]));
+        assert_eq!(rows.len(), 1, "trim/dedupe + unknown ids omitted");
+        assert_eq!(rows[0].circuit_id, "unit-1000");
+        assert_eq!(rows[0].bytes_per_second.down, 4_000_000);
+        assert_eq!(rows[0].source, CircuitStatsSource::Bridge);
 
         CACHE.store(std::sync::Arc::new(BridgeStatsSnapshot::default()));
     }

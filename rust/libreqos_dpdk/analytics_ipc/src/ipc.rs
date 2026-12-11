@@ -1,6 +1,7 @@
 use crate::{
-    AnalyticsSnapshot, CaptureBatch, CompletionBatch, HealthReport, MAX_QUEUE_STATS_IDS,
-    MAX_WATCH_ENTRIES, QueueStatsReply, WatchAck,
+    AcmCircuitOverrideEntry, AcmOverridesAck, AnalyticsSnapshot, CaptureBatch, CompletionBatch,
+    HealthReport, MAX_ACM_OVERRIDE_ENTRIES, MAX_QUEUE_STATS_IDS, MAX_WATCH_ENTRIES,
+    QueueStatsReply, WatchAck,
 };
 use nix::cmsg_space;
 use nix::sys::socket::{ControlMessage, ControlMessageOwned, MsgFlags, recvmsg, sendmsg};
@@ -28,6 +29,8 @@ pub const MAX_QUEUE_STATS_REQUEST_BYTES: usize = 1024;
 /// The flow-completion drain kinds carry `epoch` + `after_seq` (two u64s) on
 /// top of `limit`, so they get a slightly wider request-frame bound.
 pub const MAX_COMPLETIONS_REQUEST_BYTES: usize = 256;
+/// `SetAcmOverrides` carries up to `MAX_ACM_OVERRIDE_ENTRIES` compact `(slot_id, enabled)` rows.
+pub const MAX_ACM_OVERRIDES_REQUEST_BYTES: usize = 64 * 1024;
 /// Directional-wire headroom raise: the fully-populated snapshot bound is
 /// hosts + active + recent = 3 × [`DEFAULT_MAX_ROWS`] rows; the per-direction
 /// RTT pair + six u64 counters add ~4.1 MiB at that bound. The pre-change
@@ -201,10 +204,11 @@ pub struct StateReport {
     /// report's transaction order + the named urgent).
     #[serde(default)]
     pub slot_order: Vec<u8>,
-    /// `lqos-74t.191` MUST 2 (v4 review): CBOR of the numeric SLOTS
+    /// `lqos-74t.191` MUST 2 (v4 review): CBOR of the SLOT-TABLE INDICES
     /// (Vec<u64>), PARALLEL to `slot_order`. `slot_order` is dense over the
     /// live circuits, so a completed remove leaves holes that its position
-    /// cannot express; the broker must index owners by these actual numbers.
+    /// cannot express; the broker must index owners by these actual slots
+    /// (`lqos-74t.219`: the slot index, never the ownership-row numeric).
     /// Additive + `#[serde(default)]`: a pre-MUST-2 bridge sends empty bytes
     /// and the broker rejects the owner table whole (groups nothing) instead
     /// of guessing dense positions.
@@ -668,6 +672,8 @@ pub enum RequestKind {
     /// The flow-completion feed: drain the bridge's completion ring after the
     /// caller's `(epoch, after_seq)` cursor. ADDITIVE.
     DrainCompletions,
+    /// ACM v2 per-circuit enable/exclude override table (`lqosd` -> `bridge_rs`). ADDITIVE.
+    SetAcmOverrides,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -681,6 +687,7 @@ enum ReplyKind {
     DrainCapture,
     QueueStats,
     DrainCompletions,
+    SetAcmOverrides,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -703,6 +710,13 @@ struct WireRequest {
     epoch: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     after_seq: u64,
+    /// Per-circuit ACM v2 overrides (`SetAcmOverrides` only; omitted on all other kinds).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    acm_overrides: Vec<AcmCircuitOverrideEntry>,
+    /// Optional fleet-wide Virtual Lanes (ACM v2) default-enable toggle from `lqos.conf`
+    /// (`SetAcmOverrides` only; `None` = inherit bridge boot default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    acm_default_enabled: Option<bool>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -729,16 +743,20 @@ pub struct SnapshotService {
     /// §2). `None` = no ring in this build ⇒ `DrainCompletions` reports
     /// `CollectorUnavailable` and the consumer falls back to the snapshot.
     completions_requester: Option<DrainCompletionsRequester>,
+    acm_overrides_handler: Option<
+        std::sync::Arc<
+            dyn Fn(&[AcmCircuitOverrideEntry], Option<bool>) -> AcmOverridesAck + Send + Sync,
+        >,
+    >,
 }
 
 impl SnapshotService {
-    /// Binds the analytics socket. HIGH-1 (supervision contract §7): under
-    /// bridge-root/lqosd-libreqos, mode-only permissions leave the socket
-    /// root:root 0600 and lqosd can NEVER connect (invisible in the
-    /// all-root lab). The root bridge CHOWNS the socket to the `libreqos`
-    /// user at bind — fail-visible degrade when the user is absent — and
-    /// checks the parent-dir exec path (mirrors control_channel.rs's G5
-    /// pattern exactly; NO new privilege grant).
+    /// Binds the analytics socket. HIGH-1 (supervision contract §7): mode-only
+    /// permissions leave the socket root:root 0600, which a non-root client
+    /// cannot open (invisible in the all-root lab). The root bridge CHOWNS the
+    /// socket to the v3 service user at bind — fail-visible degrade when the
+    /// account is absent — and checks the parent-dir exec path (mirrors
+    /// control_channel.rs's G5 pattern exactly; NO new privilege grant).
     ///
     /// This legacy path serves snapshot/health/state only. Heimdall
     /// capture kinds answer `CollectorUnavailable` until the bridge
@@ -786,7 +804,7 @@ impl SnapshotService {
         let _ = fs::remove_file(path);
         let listener = UnixListener::bind(path)?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        adopt_for_libreqos(path);
+        adopt_for_service_user(path);
         let bound_inode = path_inode(path).unwrap_or(0);
         Ok(Self {
             listener,
@@ -799,6 +817,7 @@ impl SnapshotService {
             drain_requester,
             queue_stats_requester,
             completions_requester: None,
+            acm_overrides_handler: None,
         })
     }
 
@@ -809,6 +828,15 @@ impl SnapshotService {
         requester: DrainCompletionsRequester,
     ) -> Self {
         self.completions_requester = Some(requester);
+        self
+    }
+
+    /// Wires live per-circuit ACM v2 overrides + optional global default (`RequestKind::SetAcmOverrides`). Additive.
+    pub fn with_acm_overrides_handler<F>(mut self, handler: F) -> Self
+    where
+        F: Fn(&[AcmCircuitOverrideEntry], Option<bool>) -> AcmOverridesAck + Send + Sync + 'static,
+    {
+        self.acm_overrides_handler = Some(std::sync::Arc::new(handler));
         self
     }
 
@@ -840,6 +868,7 @@ impl SnapshotService {
                         &self.drain_requester,
                         &self.queue_stats_requester,
                         self.completions_requester.as_ref(),
+                        self.acm_overrides_handler.as_deref(),
                     ) {
                         log_serve_one_error(&self.socket_path, &error);
                     }
@@ -881,7 +910,7 @@ impl SnapshotService {
                 let _ = listener.set_nonblocking(true);
                 if fs::set_permissions(&self.socket_path, fs::Permissions::from_mode(0o600)).is_ok()
                 {
-                    adopt_for_libreqos(&self.socket_path);
+                    adopt_for_service_user(&self.socket_path);
                 }
                 self.listener = listener;
                 self.bound_inode = path_inode(&self.socket_path).unwrap_or(0);
@@ -953,6 +982,9 @@ fn serve_one(
     drain_requester: &DrainRequester,
     queue_stats_requester: &QueueStatsRequester,
     completions_requester: Option<&DrainCompletionsRequester>,
+    acm_overrides_handler: Option<
+        &(dyn Fn(&[AcmCircuitOverrideEntry], Option<bool>) -> AcmOverridesAck + Send + Sync),
+    >,
 ) -> Result<(), IpcError> {
     // §1.3b: the frame bound is per-kind, so read at the widest bound and
     // reject a frame that exceeds its own kind's bound.
@@ -1026,6 +1058,16 @@ fn serve_one(
             let batch = requester.request(request.epoch, request.after_seq, request.limit)?;
             (serde_cbor::to_vec(&batch)?, ReplyKind::DrainCompletions)
         }
+        RequestKind::SetAcmOverrides => {
+            let Some(handler) = acm_overrides_handler else {
+                return Err(IpcError::CollectorUnavailable);
+            };
+            if request.acm_overrides.len() > MAX_ACM_OVERRIDE_ENTRIES {
+                return Err(IpcError::MalformedFrame);
+            }
+            let ack = handler(&request.acm_overrides, request.acm_default_enabled);
+            (serde_cbor::to_vec(&ack)?, ReplyKind::SetAcmOverrides)
+        }
     };
     if bytes.len() > MAX_SNAPSHOT_BYTES {
         return Err(IpcError::MalformedFrame);
@@ -1051,28 +1093,60 @@ fn serve_one(
     Ok(())
 }
 
-/// HIGH-1 ownership adoption: chown the socket to the `libreqos` service
-/// user (fail-visible warn on absence/failure — the bridge keeps serving
-/// root-only) and warn when the parent dir is not traversable by that
-/// user. Mirrors control_channel.rs's G5 pattern; no new privilege grant.
-fn adopt_for_libreqos(path: &Path) {
-    let name = b"libreqos\0";
-    let pw = unsafe { libc::getpwnam(name.as_ptr() as *const libc::c_char) };
+/// The v3 service account name. Operators log in as `libreqos` on the ISP
+/// fleet, so the service identity must never be that login name. This is the
+/// ONE resolver shared by the analytics socket and the bridge's control/LKG
+/// ownership paths; an empty override falls back to the default.
+fn service_user_name_from(override_name: Option<String>) -> String {
+    override_name
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "lqosuser".to_string())
+}
+
+fn service_user_name() -> String {
+    service_user_name_from(std::env::var("LIBREQOS_SERVICE_USER").ok())
+}
+
+fn uid_gid_for_name(name: &str) -> Option<(u32, u32)> {
+    let c_name = std::ffi::CString::new(name).ok()?;
+    let pw = unsafe { libc::getpwnam(c_name.as_ptr() as *const libc::c_char) };
     if pw.is_null() {
+        return None;
+    }
+    Some(unsafe { ((*pw).pw_uid, (*pw).pw_gid) })
+}
+
+/// Resolves the v3 service account's uid/gid. `None` = absent or unusable;
+/// callers keep the fail-visible root-owned degrade and never fall back to the
+/// login-capable `libreqos` name. Cold path only.
+pub fn service_uid_gid() -> Option<(u32, u32)> {
+    uid_gid_for_name(&service_user_name())
+}
+
+/// HIGH-1 ownership adoption: chown the socket to the v3 service user
+/// (fail-visible warn on absence/failure — the bridge keeps serving root-only)
+/// and warn when the parent dir is not traversable by that user. Uses the same
+/// `LIBREQOS_SERVICE_USER`/`lqosuser` resolver as the bridge's control channel;
+/// no new privilege grant.
+fn adopt_for_service_user(path: &Path) {
+    let name = service_user_name();
+    let Some((uid, gid)) = uid_gid_for_name(&name) else {
         warn!(
-            "libreqos user not found; analytics socket {} stays root-owned — lqosd cannot connect until provisioned",
+            "{name} service user not found; analytics socket {} stays root:root 0600 — \
+             non-root clients cannot connect until provisioned (a root lqosd is unaffected)",
             path.display()
         );
         return;
-    }
-    let (uid, gid) = unsafe { ((*pw).pw_uid, (*pw).pw_gid) };
+    };
     let c_path = match std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) {
         Ok(c) => c,
         Err(_) => return,
     };
     if unsafe { libc::chown(c_path.as_ptr(), uid, gid) } < 0 {
         warn!(
-            "chown of analytics socket {} to libreqos {uid}:{gid} failed ({:?}); lqosd cannot connect until provisioned",
+            "chown of analytics socket {} to {name} {uid}:{gid} failed ({:?}); \
+             non-root clients cannot connect until provisioned (a root lqosd is unaffected)",
             path.display(),
             std::io::Error::last_os_error()
         );
@@ -1088,7 +1162,7 @@ fn adopt_for_libreqos(path: &Path) {
             .unwrap_or(false);
         if !traversable {
             warn!(
-                "analytics socket parent dir {} is not traversable by the libreqos user — lqosd cannot connect",
+                "analytics socket parent dir {} is not traversable by the {name} service user — lqosd cannot connect",
                 parent.display()
             );
         }
@@ -1110,6 +1184,8 @@ pub fn connect_health(path: impl AsRef<Path>) -> Result<HealthReport, IpcError> 
             queue_slots: Vec::new(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
     let mut header = [0_u8; 4];
@@ -1173,6 +1249,8 @@ pub fn connect_snapshot(
             queue_slots: Vec::new(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
 
@@ -1238,6 +1316,7 @@ fn request_bound(kind: RequestKind) -> usize {
         RequestKind::SetWatchList => MAX_WATCH_REQUEST_BYTES,
         RequestKind::QueueStats => MAX_QUEUE_STATS_REQUEST_BYTES,
         RequestKind::DrainCompletions => MAX_COMPLETIONS_REQUEST_BYTES,
+        RequestKind::SetAcmOverrides => MAX_ACM_OVERRIDES_REQUEST_BYTES,
         RequestKind::Snapshot
         | RequestKind::Health
         | RequestKind::State
@@ -1286,6 +1365,8 @@ pub fn connect_state(path: impl AsRef<Path>) -> Result<StateReport, IpcError> {
             queue_slots: Vec::new(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
     // `lqos-74t.15.3` MalformedFrame localization: name the sub-arm that rejects
@@ -1416,6 +1497,8 @@ pub fn connect_watch(path: impl AsRef<Path>, watch: &[u64]) -> Result<WatchAck, 
             queue_slots: Vec::new(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
     let (reply, memory) = recv_memfd_reply(&mut stream)?;
@@ -1441,6 +1524,8 @@ pub fn connect_drain(path: impl AsRef<Path>, limit: usize) -> Result<CaptureBatc
             queue_slots: Vec::new(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
     let (reply, memory) = recv_memfd_reply(&mut stream)?;
@@ -1473,10 +1558,54 @@ pub fn connect_drain_completions(
             queue_slots: Vec::new(),
             epoch,
             after_seq,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
     let (reply, memory) = recv_memfd_reply(&mut stream)?;
     if reply.kind != ReplyKind::DrainCompletions {
+        return Err(IpcError::MalformedFrame);
+    }
+    Ok(serde_cbor::from_slice(&memory)?)
+}
+
+/// Replaces the bridge's live per-circuit ACM v2 override table (0-pause),
+/// preserving the bridge's current fleet-wide default setting.
+pub fn connect_acm_overrides(
+    path: impl AsRef<Path>,
+    entries: &[AcmCircuitOverrideEntry],
+) -> Result<AcmOverridesAck, IpcError> {
+    connect_acm_overrides_with_default(path, entries, None)
+}
+
+/// Replaces the bridge's live per-circuit ACM v2 override table and optional
+/// fleet-wide default-enable setting from `lqos.conf` (0-pause).
+pub fn connect_acm_overrides_with_default(
+    path: impl AsRef<Path>,
+    entries: &[AcmCircuitOverrideEntry],
+    default_enabled: Option<bool>,
+) -> Result<AcmOverridesAck, IpcError> {
+    if entries.len() > MAX_ACM_OVERRIDE_ENTRIES {
+        return Err(IpcError::MalformedFrame);
+    }
+    let mut stream = UnixStream::connect(path)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    write_frame(
+        &mut stream,
+        &WireRequest {
+            kind: RequestKind::SetAcmOverrides,
+            limit: 1,
+            watch: Vec::new(),
+            queue_slots: Vec::new(),
+            epoch: 0,
+            after_seq: 0,
+            acm_overrides: entries.to_vec(),
+            acm_default_enabled: default_enabled,
+        },
+    )?;
+    let (reply, memory) = recv_memfd_reply(&mut stream)?;
+    if reply.kind != ReplyKind::SetAcmOverrides {
         return Err(IpcError::MalformedFrame);
     }
     Ok(serde_cbor::from_slice(&memory)?)
@@ -1514,6 +1643,8 @@ pub fn connect_queue_stats(
             queue_slots: slots.to_vec(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         },
     )?;
     let (reply, memory) = recv_memfd_reply(&mut stream)?;
@@ -1528,6 +1659,22 @@ mod tests {
     use super::*;
     use std::sync::mpsc::TryRecvError;
     use std::thread;
+
+    #[test]
+    fn service_user_defaults_to_lqosuser_and_honours_a_nonempty_override() {
+        assert_eq!(service_user_name_from(None), "lqosuser");
+        assert_eq!(service_user_name_from(Some("   ".to_string())), "lqosuser");
+        assert_eq!(
+            service_user_name_from(Some("  custom-service  ".to_string())),
+            "custom-service"
+        );
+    }
+
+    #[test]
+    fn service_uid_gid_resolves_an_existing_account_and_fails_closed() {
+        assert_eq!(uid_gid_for_name("root"), Some((0, 0)));
+        assert_eq!(uid_gid_for_name("lqos-no-such-service-user"), None);
+    }
 
     #[test]
     fn capacity_one_requests_never_block_collector() {
@@ -1699,6 +1846,7 @@ mod tests {
                     &service.drain_requester,
                     &service.queue_stats_requester,
                     None,
+                    None,
                 )
                 .unwrap();
             }
@@ -1762,6 +1910,7 @@ mod supervision_tests {
                     &service.drain_requester,
                     &service.queue_stats_requester,
                     None,
+                    None,
                 );
             }
         });
@@ -1793,6 +1942,7 @@ mod supervision_tests {
                     host_cap_drops: 0,
                     recent_full_drops: 0,
                     pending_telemetry_drops: 0,
+                    mtu: 0,
                     workers: vec![crate::WorkerHealth {
                         queue_id: 1,
                         rollup_age_ms: None,
@@ -1801,12 +1951,15 @@ mod supervision_tests {
                     channel: crate::ChannelHealth::default(),
                     barrier: crate::BarrierHealth::default(),
                     classification_empty: false,
+                    orientation_suspect: false,
                     topology_tier: crate::TopologyTier::default(),
+                    queue_mode: "shape".to_string(),
                     degraded_subsystems: Vec::new(),
                     boots: 0,
                     last_boot_unix: 0,
                     tier_counts: std::collections::BTreeMap::new(),
                     ports: Vec::new(),
+                    block_list: crate::BlockListTraffic::default(),
                 })
                 .unwrap();
         });
@@ -1850,6 +2003,7 @@ mod supervision_tests {
                     &service.watch_requester,
                     &service.drain_requester,
                     &service.queue_stats_requester,
+                    None,
                     None,
                 );
             }
@@ -1946,6 +2100,8 @@ mod capture_tests {
             queue_slots: Vec::new(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         })
         .unwrap();
         assert!(
@@ -1968,6 +2124,8 @@ mod capture_tests {
                 queue_slots: Vec::new(),
                 epoch: 0,
                 after_seq: 0,
+                acm_overrides: Vec::new(),
+            acm_default_enabled: None,
             },
         )
         .unwrap();
@@ -2011,6 +2169,8 @@ mod capture_tests {
             queue_slots: slots.clone(),
             epoch: 0,
             after_seq: 0,
+            acm_overrides: Vec::new(),
+            acm_default_enabled: None,
         })
         .unwrap();
         assert!(
@@ -2033,6 +2193,8 @@ mod capture_tests {
                 queue_slots: slots.clone(),
                 epoch: 0,
                 after_seq: 0,
+                acm_overrides: Vec::new(),
+            acm_default_enabled: None,
             },
         )
         .unwrap();
@@ -2116,6 +2278,7 @@ mod capture_tests {
                     &service.watch_requester,
                     &service.drain_requester,
                     &service.queue_stats_requester,
+                    None,
                     None,
                 );
             }
@@ -2205,6 +2368,7 @@ mod capture_tests {
                     &service.drain_requester,
                     &service.queue_stats_requester,
                     None,
+                    None,
                 );
             }
         });
@@ -2238,6 +2402,7 @@ mod capture_tests {
                         },
                         upload: crate::QdiscDirectionRow::default(),
                         rtt_histogram: crate::RttHistogram(histogram),
+                        acm: None,
                     }],
                     ..QueueStatsReply::default()
                 })
@@ -2262,6 +2427,67 @@ mod capture_tests {
         assert_eq!(row.rtt_histogram.0[49], 2);
         server.join().unwrap();
         collector.join().unwrap();
+        let _ = fs::remove_dir_all(socket.parent().unwrap());
+    }
+
+    #[test]
+    fn acm_overrides_round_trip_through_socket() {
+        let socket = temp_socket("acm-overrides");
+        let (requester, _rx) = snapshot_channel(Duration::from_secs(1));
+        let (health_requester, _hrx) = health_channel(Duration::from_secs(1));
+        let (state_requester, _srx) = state_channel(Duration::from_millis(100));
+        let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received_default = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let received_clone = received.clone();
+        let received_default_clone = received_default.clone();
+        let service = SnapshotService::bind(&socket, requester, health_requester, state_requester)
+            .unwrap()
+            .with_acm_overrides_handler(move |entries, default_enabled| {
+                let mut guard = received_clone.lock().unwrap();
+                *guard = entries.to_vec();
+                *received_default_clone.lock().unwrap() = default_enabled;
+                crate::AcmOverridesAck {
+                    applied: entries.len(),
+                }
+            });
+        let server = thread::spawn(move || {
+            for stream in service.listener.incoming().take(3) {
+                serve_one(
+                    &mut stream.unwrap(),
+                    &service.requester,
+                    &service.health_requester,
+                    &service.state_requester,
+                    &service.watch_requester,
+                    &service.drain_requester,
+                    &service.queue_stats_requester,
+                    None,
+                    service.acm_overrides_handler.as_deref(),
+                )
+                .unwrap();
+            }
+        });
+        let entries = vec![
+            crate::AcmCircuitOverrideEntry {
+                slot_id: 7,
+                enabled: false,
+            },
+            crate::AcmCircuitOverrideEntry {
+                slot_id: 11,
+                enabled: true,
+            },
+        ];
+        let ack = connect_acm_overrides(&socket, &entries).unwrap();
+        assert_eq!(ack.applied, 2);
+        assert_eq!(*received.lock().unwrap(), entries);
+        assert_eq!(*received_default.lock().unwrap(), None);
+        let global_ack = connect_acm_overrides_with_default(&socket, &entries, Some(true)).unwrap();
+        assert_eq!(global_ack.applied, 2);
+        assert_eq!(*received_default.lock().unwrap(), Some(true));
+        let clear_ack = connect_acm_overrides_with_default(&socket, &[], Some(false)).unwrap();
+        assert_eq!(clear_ack.applied, 0);
+        assert!(received.lock().unwrap().is_empty());
+        assert_eq!(*received_default.lock().unwrap(), Some(false));
+        server.join().unwrap();
         let _ = fs::remove_dir_all(socket.parent().unwrap());
     }
 }

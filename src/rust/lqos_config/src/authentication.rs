@@ -102,6 +102,26 @@ struct PasswordVerification {
     needs_rehash: bool,
 }
 
+/// How many times [`WebUsers::load_or_create`] has read or created the users
+/// file in this process.
+///
+/// Only compiled with the `test-counters` feature, which lqosd's test build
+/// enables and no shipped build does. It exists so a test can prove the
+/// per-request account question does not re-read the file: asserting the
+/// answers cannot tell a cached answer from a fresh read.
+#[cfg(feature = "test-counters")]
+static USERS_FILE_LOADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The number of [`WebUsers::load_or_create`] calls so far.
+///
+/// Test-only (see the `test-counters` feature). Process-global, so a caller that
+/// asserts a delta must hold whatever lock serializes the users-file readers it
+/// shares a process with.
+#[cfg(feature = "test-counters")]
+pub fn users_file_loads() -> usize {
+    USERS_FILE_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Container holding the authorized web users.
 #[derive(Clone, Debug, Deserialize, Serialize, Allocative)]
 pub struct WebUsers {
@@ -278,7 +298,14 @@ impl WebUsers {
     }
 
     /// Try to load `lqusers.toml`, creating a new version 2 file if no auth file exists.
+    ///
+    /// This is the one API that reads, parses and possibly migrates the users
+    /// file, so a caller that invokes it per request re-reads the file per
+    /// request. lqosd's tests count these calls (`test-counters`) to witness that
+    /// the per-request account question does not take that path.
     pub fn load_or_create() -> Result<Self, AuthenticationError> {
+        #[cfg(feature = "test-counters")]
+        USERS_FILE_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if let Some(path) = Self::existing_path()? {
             let raw = read_to_string(&path).map_err(|e| {
                 error!("Unable to read auth file {:?}: {e}", path);

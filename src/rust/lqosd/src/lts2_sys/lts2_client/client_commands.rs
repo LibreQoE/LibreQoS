@@ -1,13 +1,10 @@
 use crate::lts2_sys::lts2_client::ingestor;
-use crate::lts2_sys::shared_types::FreeTrialDetails;
 use anyhow::{Result, bail};
 use std::sync::{OnceLock, mpsc};
 use tokio::sync::oneshot;
 
 /// Commands that can be sent to the LTS client.
 pub(crate) enum LtsClientCommand {
-    /// Request the creation of a free trial. The response is returned to the sender, either a license key of `FAIL`.
-    RequestFreeTrial(FreeTrialDetails, oneshot::Sender<String>),
     /// Pass timeseries data to the ingestor for submission to the LTS server.
     IngestData(ingestor::commands::IngestorCommand),
     IngestBatchComplete,

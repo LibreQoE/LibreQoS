@@ -12,9 +12,12 @@ use tokio::join;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, warn};
+mod acm_v2;
+mod impact;
 mod asn_top;
 mod cadence;
 mod circuit_capacity;
+mod dns;
 mod endpoint_latlon;
 mod executive_dashboard_summary;
 mod flow_counter;
@@ -428,6 +431,7 @@ async fn one_second_cadence(
                 "rtt_histogram",
                 rtt_histogram::rtt_histo(channels.clone(), bus_tx.clone())
             ),
+            ticker_with_timeout("dns_summary", dns::dns_summary(channels.clone())),
             ticker_with_timeout(
                 "flow_counter",
                 flow_counter::flow_count(channels.clone(), bus_tx.clone())
@@ -531,6 +535,14 @@ async fn one_second_cadence(
             ticker_with_timeout(
                 "executive_dashboard_summary",
                 executive_dashboard_summary::executive_dashboard_summary(channels.clone())
+            ),
+            ticker_with_timeout(
+                "acm_v2_summary",
+                acm_v2::acm_v2_summary(channels.clone())
+            ),
+            ticker_with_timeout(
+                "impact_summary",
+                impact::impact_summary(channels.clone())
             ),
         );
 

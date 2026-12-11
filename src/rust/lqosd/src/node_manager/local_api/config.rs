@@ -7,12 +7,12 @@ use axum::http::StatusCode;
 use axum::http::header;
 use default_net::get_interfaces;
 use lqos_config::{
-    Config, ConfigShapedDevices, NetworkJson, ShapedDevice, TopologySource,
+    Config, ConfigShapedDevices, ShapedDevice, TopologyOperatorViewFile, TopologySource,
     TopologySourceConflict, TopologySourceOrigin, UserRole, WebUser, WebUsers,
 };
 use lqos_utils::hash_to_i64;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{Cursor, ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -415,6 +415,12 @@ pub struct ConfigView {
     pub topology_source_origin: TopologySourceOrigin,
     #[serde(default)]
     pub topology_source_conflict: Option<TopologySourceConflict>,
+    /// The server's authoritative read-only lock for the generic Network /
+    /// Devices editors. The JS uses the presence of this string; the text is
+    /// the operator-facing reason (legacy, integration, drop, conflict, or no
+    /// source selected).
+    #[serde(default)]
+    pub topology_editor_lock: Option<String>,
     /// Integration sources: the scheduler's last import time. The manual
     /// `shaped_devices` producer has no scheduler status, so this stays null;
     /// for `libreqos_network`, the 150-owned `libreqos_network_status` block is
@@ -703,6 +709,7 @@ pub fn get_config_data(login: LoginResult) -> Result<ConfigView, StatusCode> {
                 topology_source_origin,
                 topology_source_conflict,
             ) = topology_source_view(&config);
+            let topology_editor_lock = topology_lock_message_for_config(&config);
             let scheduler_status =
                 crate::node_manager::local_api::scheduler::scheduler_status_data();
             let (
@@ -734,6 +741,7 @@ pub fn get_config_data(login: LoginResult) -> Result<ConfigView, StatusCode> {
                 topology_source_label,
                 topology_source_origin,
                 topology_source_conflict,
+                topology_editor_lock,
                 topology_source_last_update,
                 topology_source_last_result,
                 topology_source_reject_reason,
@@ -908,17 +916,133 @@ pub fn list_nics_data(login: LoginResult) -> Result<Vec<(String, String, String)
     Ok(result)
 }
 
-pub fn network_json_data() -> Value {
-    if let Ok(config) = lqos_config::load_config() {
-        let path = NetworkJson::path_for_config(config.as_ref());
-        if let Ok(raw) = std::fs::read_to_string(path)
-            && let Ok(json) = serde_json::from_str(&raw)
-        {
-            return json;
-        }
+/// The effective editor/display tree is a name-keyed map of sites/APs. The
+/// operator view is a flat id-keyed list that also carries circuit nodes;
+/// convert the sites/APs into the dict shape. The legacy `network.json` is an
+/// ingest-only format and is deliberately not rendered here: one effective
+/// tree keeps the layout, the Parent Node display, and the runtime aligned.
+fn operator_view_to_editor_tree(view: &TopologyOperatorViewFile) -> Value {
+    #[derive(Default)]
+    struct EditorNode {
+        download_mbps: f64,
+        upload_mbps: f64,
+        children: BTreeMap<String, EditorNode>,
     }
 
-    Value::String("Not done yet".to_string())
+    struct SourceNode {
+        parent_id: Option<String>,
+        name: String,
+        download_mbps: f64,
+        upload_mbps: f64,
+    }
+
+    let mut nodes: BTreeMap<String, SourceNode> = BTreeMap::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    for node in &view.nodes {
+        if node.node_type.eq_ignore_ascii_case("circuit") {
+            continue;
+        }
+        let base_name = node.name.trim();
+        if node.id.trim().is_empty() || base_name.is_empty() {
+            continue;
+        }
+        // The operator view normally carries globally unique display names;
+        // keep the legacy name-keyed map safe for a hand-edited/ambiguous file
+        // by deterministically suffixing the second claim with the node id.
+        let mut name = base_name.to_string();
+        if !used_names.insert(name.clone()) {
+            name = format!("{base_name} ({})", node.id);
+            used_names.insert(name.clone());
+        }
+        nodes.insert(
+            node.id.clone(),
+            SourceNode {
+                parent_id: node
+                    .parent_id
+                    .clone()
+                    .filter(|parent| !parent.trim().is_empty()),
+                name,
+                download_mbps: node.download_mbps.unwrap_or(0.0),
+                upload_mbps: node.upload_mbps.unwrap_or(0.0),
+            },
+        );
+    }
+
+    let mut children_by_parent: BTreeMap<Option<String>, Vec<String>> = BTreeMap::new();
+    for (id, node) in &nodes {
+        let parent = node
+            .parent_id
+            .clone()
+            .filter(|parent| nodes.contains_key(parent));
+        children_by_parent.entry(parent).or_default().push(id.clone());
+    }
+
+    fn build(
+        id: &str,
+        nodes: &BTreeMap<String, SourceNode>,
+        children_by_parent: &BTreeMap<Option<String>, Vec<String>>,
+        seen: &mut BTreeSet<String>,
+    ) -> Option<(String, EditorNode)> {
+        if !seen.insert(id.to_string()) {
+            return None;
+        }
+        let node = nodes.get(id)?;
+        let mut editor = EditorNode {
+            download_mbps: node.download_mbps,
+            upload_mbps: node.upload_mbps,
+            children: BTreeMap::new(),
+        };
+        if let Some(children) = children_by_parent.get(&Some(id.to_string())) {
+            for child_id in children {
+                if let Some((child_name, child)) =
+                    build(child_id, nodes, children_by_parent, seen)
+                {
+                    editor.children.insert(child_name, child);
+                }
+            }
+        }
+        Some((node.name.clone(), editor))
+    }
+
+    fn to_value(node: &EditorNode) -> Value {
+        let mut map = Map::new();
+        map.insert(
+            "downloadBandwidthMbps".to_string(),
+            json!(node.download_mbps),
+        );
+        map.insert("uploadBandwidthMbps".to_string(), json!(node.upload_mbps));
+        let mut children = Map::new();
+        for (name, child) in &node.children {
+            children.insert(name.clone(), to_value(child));
+        }
+        map.insert("children".to_string(), Value::Object(children));
+        Value::Object(map)
+    }
+
+    let mut roots: BTreeMap<String, EditorNode> = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    if let Some(root_ids) = children_by_parent.get(&None) {
+        for id in root_ids {
+            if let Some((name, node)) = build(id, &nodes, &children_by_parent, &mut seen) {
+                roots.insert(name, node);
+            }
+        }
+    }
+    let mut tree = Map::new();
+    for (name, node) in roots {
+        tree.insert(name, to_value(&node));
+    }
+    Value::Object(tree)
+}
+
+pub fn network_json_data() -> Value {
+    let Ok(config) = lqos_config::load_config() else {
+        return Value::Object(Map::new());
+    };
+    if let Ok(view) = TopologyOperatorViewFile::load(config.as_ref()) {
+        return operator_view_to_editor_tree(&view);
+    }
+    Value::Object(Map::new())
 }
 
 pub fn all_shaped_devices_data() -> Vec<ShapedDevice> {
@@ -927,6 +1051,7 @@ pub fn all_shaped_devices_data() -> Vec<ShapedDevice> {
 
 /// Returns the enabled integration names that act as the source of truth for
 /// `network.json` and `ShapedDevices.csv`.
+#[cfg(test)]
 pub fn active_topology_source_integrations(config: &Config) -> Vec<&'static str> {
     config
         .active_topology_source()
@@ -940,9 +1065,17 @@ fn topology_lock_message_for_config(config: &Config) -> Option<String> {
         return Some(conflict.message.clone());
     }
     match config.topology.source {
-        Some(lqos_config::TopologySource::ShapedDevices) => None,
+        Some(lqos_config::TopologySource::ShapedDevices) => Some(
+            "Legacy topology source: network.json + ShapedDevices.csv are ingest-only \
+             (read-only) in the WebUI. Edit them with your sync script, or run \
+             `sudo lqos_setup migrate-classic-topology` to move to libreqos_network.json \
+             (LibreQoS Network)."
+                .to_string(),
+        ),
         Some(lqos_config::TopologySource::LibreqosNetwork) => Some(
-            "Topology is produced by the libreqos_network.json drop.".to_string(),
+            "Topology is produced by the libreqos_network.json drop. Edit it on the \
+             LibreQoS Network page."
+                .to_string(),
         ),
         Some(source) if source.is_integration() => Some(format!(
             "Topology is produced by {}. Change Topology Source to edit manually.",
@@ -1196,11 +1329,29 @@ pub async fn update_lqosd_config_data(
         return Err("Unauthorized".to_string());
     }
     lqos_config::validate_port_aliases(&config.port_aliases)?;
+    config.normalize_and_validate_blocked_prefixes()?;
     let _guard = super::local_api_keys::lock_config_update().await;
     let existing =
         lqos_config::load_config().map_err(|_| "Unable to load the current config".to_string())?;
     apply_secret_updates(existing.as_ref(), &mut config, &clear_secrets);
     super::local_api_keys::persist_config(config).await
+}
+
+/// Atomically toggles `[tuning].virtual_lanes_enabled` in `lqos.conf` for
+/// admin callers without touching any other configuration field or secret.
+/// The bridge analytics actor picks up the new config on its 1 Hz poll and
+/// pushes it live via `SetAcmOverrides` with zero traffic interruption.
+pub async fn set_virtual_lanes_default(login: LoginResult, enabled: bool) -> Result<bool, String> {
+    if login != LoginResult::Admin {
+        return Err("Unauthorized".to_string());
+    }
+    let _guard = super::local_api_keys::lock_config_update().await;
+    let mut config = (*lqos_config::load_config()
+        .map_err(|_| "Unable to load the current config".to_string())?)
+    .clone();
+    config.tuning.virtual_lanes_enabled = enabled;
+    super::local_api_keys::persist_config(config).await?;
+    Ok(enabled)
 }
 
 /// Persists both `network.json` and `ShapedDevices.csv` for administrative
@@ -1462,8 +1613,8 @@ C 02  Network controller\n\
 mod tests {
     use super::{
         CobrandUploadValidationError, ConfigSecretClearRequest, apply_secret_updates, cobrand_path,
-        persist_cobrand_png, redact_config_secrets, upload_cobrand, validate_cobrand_upload,
-        validate_network_json,
+        network_json_data, persist_cobrand_png, redact_config_secrets, update_lqosd_config_data,
+        upload_cobrand, validate_cobrand_upload, validate_network_json,
     };
     use crate::node_manager::auth::LoginResult;
     use crate::test_support::runtime_config_test_lock;
@@ -1474,6 +1625,7 @@ mod tests {
         Config, LocalApiKeyConfig, TopologySource, TopologySourceConflict, TopologySourceOrigin,
     };
     use serde_json::json;
+    use std::collections::HashSet;
     use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
@@ -1503,15 +1655,15 @@ mod tests {
         png_bytes
     }
 
-    fn cobrand_test_runtime_dir() -> PathBuf {
+    fn runtime_test_dir() -> PathBuf {
         let unique_suffix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .expect("time should move forward")
             .as_nanos();
-        std::env::temp_dir().join(format!("lqosd-cobrand-test-{unique_suffix}"))
+        std::env::temp_dir().join(format!("lqosd-config-test-{unique_suffix}"))
     }
 
-    fn write_cobrand_test_config(runtime_dir: &std::path::Path) -> PathBuf {
+    fn write_runtime_test_config(runtime_dir: &std::path::Path) -> PathBuf {
         fs::create_dir_all(runtime_dir).expect("create runtime dir");
         let config_path = runtime_dir.join("lqos.conf");
         let runtime_dir_string = runtime_dir.display().to_string();
@@ -1524,20 +1676,25 @@ mod tests {
         config_path
     }
 
-    struct CobrandTestContext {
+    /// A temp runtime directory with the shipped example config and
+    /// `LQOS_CONFIG`/`LQOS_DIRECTORY` pinned to it, serialized by the runtime
+    /// config lock. Every test that reads or writes the process-global config
+    /// uses this one harness (the cobrand upload tests and, since issue #339 U5,
+    /// the block-list save round trip).
+    struct RuntimeConfigTestContext {
         _guard: std::sync::MutexGuard<'static, ()>,
         old_lqos_config: Option<OsString>,
         old_lqos_directory: Option<OsString>,
         runtime_dir: PathBuf,
     }
 
-    impl CobrandTestContext {
+    impl RuntimeConfigTestContext {
         fn new() -> Self {
             let guard = runtime_config_test_lock()
                 .lock()
-                .expect("cobrand test lock should not be poisoned");
-            let runtime_dir = cobrand_test_runtime_dir();
-            let config_path = write_cobrand_test_config(&runtime_dir);
+                .expect("the runtime config test lock should not be poisoned");
+            let runtime_dir = runtime_test_dir();
+            let config_path = write_runtime_test_config(&runtime_dir);
             let old_lqos_config = std::env::var_os("LQOS_CONFIG");
             let old_lqos_directory = std::env::var_os("LQOS_DIRECTORY");
             unsafe {
@@ -1554,7 +1711,7 @@ mod tests {
         }
     }
 
-    impl Drop for CobrandTestContext {
+    impl Drop for RuntimeConfigTestContext {
         fn drop(&mut self) {
             match &self.old_lqos_config {
                 Some(value) => unsafe { std::env::set_var("LQOS_CONFIG", value) },
@@ -1897,6 +2054,145 @@ mod tests {
         assert_eq!(cleared.local_api, existing.local_api);
     }
 
+    /// Issue #339 U5: the save gate refuses every bad entry the strict parser
+    /// refuses, with the parser's own named reason — one assertion per rule.
+    #[test]
+    fn blocked_prefix_save_refuses_each_invalid_entry_rule() {
+        let cases = [
+            ("192.168.0.1", "is not a CIDR"),
+            ("not-an-ip/24", "does not start with a valid IPv4 or IPv6 address"),
+            ("203.0.113.0/twenty", "does not end with a numeric prefix length"),
+            ("0.0.0.0/0", "is a /0"),
+            ("::/0", "is a /0"),
+            ("192.168.0.5/24", "has host bits set"),
+            ("203.0.113.0/33", "has a prefix length longer than IPv4 (32) allows"),
+        ];
+        for (entry, reason) in cases {
+            let mut config = Config {
+                blocked_prefixes: vec![entry.to_string()],
+                ..Config::default()
+            };
+            let error = config.normalize_and_validate_blocked_prefixes()
+                .expect_err("a bad entry must refuse the save");
+            assert!(
+                error.contains(entry) && error.contains(reason),
+                "{entry}: expected {reason:?} in {error:?}"
+            );
+        }
+    }
+
+    /// The gate normalizes exactly as a load does: duplicates collapse on the
+    /// PARSED identity, the first spelling and the operator's order survive.
+    #[test]
+    fn blocked_prefix_save_dedupes_on_parsed_identity_keeping_the_first_spelling() {
+        let mut config = Config {
+            blocked_prefixes: vec![
+                "2001:0DB8::/32".to_string(),
+                "203.0.113.0/24".to_string(),
+                "2001:db8::/32".to_string(),
+                "0.0.0.0/1".to_string(),
+                "0000:0000::/1".to_string(),
+                "203.0.113.0/24".to_string(),
+            ],
+            ..Config::default()
+        };
+
+        config.normalize_and_validate_blocked_prefixes().expect("the list is valid");
+
+        assert_eq!(
+            config.blocked_prefixes,
+            vec!["2001:0DB8::/32", "203.0.113.0/24", "0.0.0.0/1", "0000:0000::/1"]
+        );
+    }
+
+    /// Issue #339 U5 acceptance 3 and 4: the save persists the list, the NEXT
+    /// read serves it from the process cache (so the broker's per-emit read
+    /// sees the edit without a restart), and a fresh load of the written file
+    /// returns the same list in the same order.
+    #[test]
+    fn a_saved_block_list_reloads_in_operator_order_and_reaches_the_running_cache() {
+        let context = RuntimeConfigTestContext::new();
+        let mut config = (*lqos_config::load_config().expect("the fixture config loads")).clone();
+        config.blocked_prefixes = vec![
+            "2001:0DB8::/32".to_string(),
+            "203.0.113.0/24".to_string(),
+            "2001:db8::/32".to_string(),
+        ];
+        config.normalize_and_validate_blocked_prefixes().expect("the fixture list is valid");
+
+        // The bus arm behind the save (`BusRequest::UpdateLqosdConfig`) is this
+        // call; the WS hop in front of it is the existing, unchanged path.
+        lqos_config::update_config(&config).expect("the save is written");
+
+        // Deliberately NOT cleared first: the point is that the save itself left
+        // a current value in `lqos_config`'s cache for the broker to read.
+        let cached = lqos_config::load_config().expect("the cache serves the save");
+        assert_eq!(
+            cached.blocked_prefixes,
+            vec!["2001:0DB8::/32", "203.0.113.0/24"]
+        );
+
+        let written =
+            fs::read_to_string(context.runtime_dir.join("lqos.conf")).expect("the save is on disk");
+        let reloaded = Config::load_from_string(&written).expect("the next lqosd start loads it");
+        assert_eq!(reloaded.blocked_prefixes, cached.blocked_prefixes);
+    }
+
+    /// Issue #339 U5 acceptance 2: the SAVE ROUTE itself refuses a bad entry,
+    /// before anything is persisted. This is the wiring test: with the gate
+    /// removed the call would fall through to the bus and come back with a
+    /// transport error instead of the parser's message.
+    #[tokio::test]
+    async fn update_config_data_refuses_a_bad_blocked_prefix_before_persisting() {
+        let context = RuntimeConfigTestContext::new();
+        let mut config = (*lqos_config::load_config().expect("the fixture config loads")).clone();
+        config.blocked_prefixes = vec!["192.168.0.5/24".to_string()];
+
+        let error = update_lqosd_config_data(
+            LoginResult::Admin,
+            config,
+            ConfigSecretClearRequest::default(),
+        )
+        .await
+        .expect_err("a bad entry must refuse the save");
+
+        assert!(
+            error.contains("192.168.0.5/24") && error.contains("host bits set"),
+            "the refusal names the entry: {error:?}"
+        );
+
+        let written =
+            fs::read_to_string(context.runtime_dir.join("lqos.conf")).expect("read the config");
+        let reloaded = Config::load_from_string(&written).expect("the old config is untouched");
+        assert!(
+            reloaded.blocked_prefixes.is_empty(),
+            "a refused save must not write the list"
+        );
+    }
+
+    /// The editor reads `window.config.blocked_prefixes`, so the payload name and
+    /// the "absent means empty" rule are pinned: a rename or a dropped
+    /// `skip_serializing_if` would silently empty (or bloat) the page's list.
+    #[test]
+    fn the_config_payload_spells_the_block_list_the_page_reads() {
+        let populated = Config {
+            blocked_prefixes: vec!["203.0.113.0/24".to_string()],
+            ..Config::default()
+        };
+        let payload = serde_json::to_value(&populated).expect("the config serializes");
+        assert_eq!(
+            payload["blocked_prefixes"],
+            json!(["203.0.113.0/24"]),
+            "the page reads this exact name"
+        );
+
+        let empty = serde_json::to_value(Config::default()).expect("the default config serializes");
+        assert!(
+            empty.get("blocked_prefixes").is_none(),
+            "an empty list stays out of the payload; the page treats absence as empty"
+        );
+    }
+
     #[test]
     fn validate_cobrand_upload_requires_exact_png_content_type() {
         let body = VALID_PNG.to_vec();
@@ -1968,7 +2264,7 @@ mod tests {
 
     #[tokio::test]
     async fn upload_cobrand_accepts_admin_png_and_persists_file() {
-        let _context = CobrandTestContext::new();
+        let _context = RuntimeConfigTestContext::new();
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -1990,7 +2286,7 @@ mod tests {
 
     #[test]
     fn persist_cobrand_png_writes_runtime_static_file() {
-        let _context = CobrandTestContext::new();
+        let _context = RuntimeConfigTestContext::new();
 
         let png_body = VALID_PNG.to_vec();
         persist_cobrand_png(&png_body).expect("write cobrand");
@@ -1999,6 +2295,51 @@ mod tests {
         let path = cobrand_path(config.as_ref());
         assert_eq!(fs::read(path).expect("read cobrand"), png_body);
     }
+
+    #[test]
+    fn network_json_data_returns_the_effective_operator_view() {
+        let ctx = RuntimeConfigTestContext::new();
+        // A legacy manual file must not drive the editor/display tree.
+        fs::write(
+            ctx.runtime_dir.join("network.json"),
+            json!({
+                "ManualOnly": {
+                    "downloadBandwidthMbps": 1000,
+                    "uploadBandwidthMbps": 1000,
+                    "children": {}
+                }
+            })
+            .to_string(),
+        )
+        .expect("write manual network.json");
+        let topology_dir = ctx.runtime_dir.join("state/topology");
+        fs::create_dir_all(&topology_dir).expect("create topology dir");
+        fs::write(
+            topology_dir.join("topology_operator_view.json"),
+            json!({
+                "schema_version": 1,
+                "source_generation": "g",
+                "nodes": [
+                    {"id": "site-1", "name": "Effective_Pool_1", "type": "site", "download_mbps": 1000.0, "upload_mbps": 1000.0},
+                    {"id": "site-2", "name": "Effective_Pool_2", "parent_id": "site-1", "type": "ap", "download_mbps": 500.0, "upload_mbps": 500.0}
+                ],
+                "ambiguous_base_names": []
+            })
+            .to_string(),
+        )
+        .expect("write operator view");
+
+        let tree = network_json_data();
+
+        assert!(tree.get("Effective_Pool_1").is_some(), "{tree}");
+        assert!(tree.get("ManualOnly").is_none(), "{tree}");
+        let mut nodes = HashSet::new();
+        super::collect_network_nodes(&tree, &mut nodes);
+        assert!(nodes.contains("Effective_Pool_1"));
+        assert!(nodes.contains("Effective_Pool_2"));
+        assert!(!nodes.contains("schema_version"));
+    }
+
 }
 
 #[cfg(test)]
@@ -2008,6 +2349,7 @@ mod e3_authz_tests {
     // affordances; the backend remains the authority).
     use super::*;
     use crate::node_manager::auth::LoginResult;
+    use serde_json::json;
 
     fn sample_device() -> ShapedDevice {
         ShapedDevice {
@@ -2070,7 +2412,13 @@ mod e3_authz_tests {
 
         config.topology.source = Some(TopologySource::ShapedDevices);
         assert!(super::active_topology_source_integrations(&config).is_empty());
-        assert!(super::topology_lock_message_for_config(&config).is_none());
+        let legacy_message = super::topology_lock_message_for_config(&config)
+            .expect("legacy source must be read-only");
+        assert!(legacy_message.contains("ingest-only"), "{legacy_message}");
+        assert!(
+            legacy_message.contains("libreqos_network.json"),
+            "{legacy_message}"
+        );
 
         config.topology.source = Some(TopologySource::LibreqosNetwork);
         assert!(super::active_topology_source_integrations(&config).is_empty());
@@ -2132,4 +2480,50 @@ mod e3_authz_tests {
         assert!(conflict.is_none());
     }
 
+    #[test]
+    fn operator_view_to_editor_tree_nests_sites_and_skips_circuits() {
+        let view: lqos_config::TopologyOperatorViewFile = serde_json::from_value(json!({
+            "schema_version": 1,
+            "source_generation": "g",
+            "nodes": [
+                {"id": "site-1", "name": "VPS_Pool_1", "type": "site", "download_mbps": 1000.0, "upload_mbps": 1000.0},
+                {"id": "site-2", "name": "VPS_Pool_2", "parent_id": "site-1", "type": "ap", "download_mbps": 500.0, "upload_mbps": 500.0},
+                {"id": "c1", "name": "Circuit 1", "parent_id": "site-2", "type": "circuit", "download_mbps": 100.0, "upload_mbps": 100.0}
+            ],
+            "ambiguous_base_names": []
+        }))
+        .expect("operator view should parse");
+
+        let tree = operator_view_to_editor_tree(&view);
+
+        assert!(tree.get("VPS_Pool_1").is_some(), "{tree}");
+        assert!(tree.get("Circuit 1").is_none(), "{tree}");
+        let child = &tree["VPS_Pool_1"]["children"]["VPS_Pool_2"];
+        assert_eq!(child["downloadBandwidthMbps"], 500.0);
+    }
+
+    #[test]
+    fn operator_view_to_editor_tree_disambiguates_duplicate_names() {
+        let view: lqos_config::TopologyOperatorViewFile = serde_json::from_value(json!({
+            "schema_version": 1,
+            "source_generation": "g",
+            "nodes": [
+                {"id": "site-1", "name": "Same", "type": "site"},
+                {"id": "site-2", "name": "Same", "type": "site"}
+            ],
+            "ambiguous_base_names": ["Same"]
+        }))
+        .expect("operator view should parse");
+
+        let tree = operator_view_to_editor_tree(&view);
+        let keys: Vec<String> = tree
+            .as_object()
+            .expect("tree object")
+            .keys()
+            .cloned()
+            .collect();
+
+        assert!(keys.contains(&"Same".to_string()), "{keys:?}");
+        assert!(keys.iter().any(|key| key == "Same (site-2)"), "{keys:?}");
+    }
 }

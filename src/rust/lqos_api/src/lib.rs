@@ -7,6 +7,7 @@
 //! routes.
 
 pub mod api;
+pub mod mcp_docs;
 pub mod services;
 pub mod transit_types;
 pub mod web;

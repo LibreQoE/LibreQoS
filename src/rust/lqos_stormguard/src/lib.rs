@@ -272,7 +272,7 @@ pub async fn start_stormguard(
         // republishes the un-clamped rates. A dead detector's clamp is bounded
         // by the TTL regardless of this loop's health.
         if active_mode == StormguardRuntimeMode::Live
-            && let Err(error) = adaptive_actions::sweep_lapsed_site_overrides(unix_time_ms() / 1000)
+            && let Err(error) = adaptive_actions::sweep_lapsed_overrides(unix_time_ms() / 1000)
         {
             warn!("StormGuard could not sweep lapsed clamp overrides; will retry: {error}");
         }

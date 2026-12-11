@@ -1,4 +1,4 @@
-import {enableTooltips} from "../helpers/content_builders";
+import {enableTooltips} from "../helpers/content_builders.js";
 import {t} from "../../i18n/index.js";
 
 // translatable: false — "_graph" "_zoomed_graph" "_zoomed" "_btn_" "_btn" are DOM id suffixes this class appends, not labels

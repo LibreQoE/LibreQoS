@@ -90,9 +90,11 @@ Inside `sudo lqos_setup tui`, complete these screens in order before saving:
 5. **Users:** Create your initial Node Manager admin account. (Optional Caddy
    HTTPS is configured afterward in the WebUI under **Configuration → SSL
    Setup**.)
-6. **Save & Activate:** Writes `/etc/libreqos/lqos.conf`, generates
+6. **Save & Activate:** Writes `/etc/libreqos/lqos.conf`, generates the first
    `/etc/libreqos/bridge.env.d/50-ports.conf`, binds the dataplane NICs to DPDK,
-   and starts the v3 services.
+   and starts the v3 services. On every later bridge start the
+   `libreqos-ports-plan.service` oneshot re-renders that plan from the current
+   `lqos.conf` and persisted NIC facts.
 
 Useful non-TUI subcommands for inspection and automation:
 
@@ -101,6 +103,36 @@ Useful non-TUI subcommands for inspection and automation:
 - `sudo lqos_setup bind-nics --unbind` — release bound DPDK ports back to their
   original kernel drivers (stops shaping).
 - `sudo lqos_setup power-apply --dry-run` — inspect the CPU power profile plan.
+- `sudo lqos_setup render-ports-plan --queues <N>` — re-render the managed
+  plan when the VF/netdev is already bound and the live queue count is gone.
+
+#### VM / SR-IOV VF ports (`iavf`)
+
+The dataplane package ships the DPDK `net_iavf` PMD. LibreQoS 3.0.12 and later
+classify an Intel `iavf` VF as a Tier-2 Intel port: `vfio` when the guest has
+usable IOMMU groups, otherwise `vfio-noiommu`; it never writes `BIND_MODE=none`
+for a VF. On 3.0.11 the class is not in the setup table — use the explicit pin
+and the 60-drop-in below until 3.0.12 is installed.
+
+- Put `LIBREQOS_SETUP_NIC_DRIVER=iavf` in **`/etc/libreqos/bridge.env`** (the
+  main file). The Rust preflight reads the main file; a pin that exists only in
+  `bridge.env.d/*.conf` is seen by the shell gate but not by the preflight.
+- Bind the VFs to `vfio-pci` (`vfio` with IOMMU, `vfio-noiommu` without).
+  Never use `none` for an Intel VF; `none` is the mlx5 in-place class.
+- For 3.0.11, keep the working override:
+  `/etc/libreqos/bridge.env.d/60-bind.conf` with
+  `LIBREQOS_DPDK_BIND_MODE=vfio-noiommu` (or `vfio`). It must sort after
+  `50-ports.conf`. Do not run `ports-plan`/`render-ports-plan` for iavf on
+  3.0.11: the unresolved-driver fallback writes `none`.
+- Queues: the derived worker count is `min(target, physical_cores - 2,
+  queues)`. On a 6-vCPU guest the reserve leaves one OS vCPU, not two; check
+  the generated `cores=`/`queues=`/`topology_ok` line before assuming W=4.
+  Verify the VF queue capability (`ethtool -l` or the sysfs queue count) before
+  passing `--queues N`; an over-cap override can fail `rte_eth_dev_configure`.
+- `render-ports-plan --queues N` is the recovery when the netdev is already
+  bound and no `LQOS_DPDK_NIC_QUEUES` fact was recorded. It uses the managed
+  `LIBREQOS_DPDK_RX_QUEUES`/`TX_QUEUES` fallback first; an explicit override is
+  an operator recovery, not a hardware fact.
 
 ### Package lifecycle and updates
 

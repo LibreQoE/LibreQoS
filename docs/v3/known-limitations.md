@@ -31,11 +31,13 @@
   where `link` is the larger of the download and upload rates in Mbps. Core or
   queue limits can hold it below the target; setup warns when they do. Override
   it with `[queues] workers` in `lqos.conf` before first activation.
-- **Changing the worker count after activation.** On a running host,
-  `lqos_setup ports-plan --wan <WAN_BDF> --lan <LAN_BDF> --queues N` may fail
-  with `NIC queue count undetectable`. Do not hand-edit
-  `/etc/libreqos/bridge.env.d/50-ports.conf`; contact support if you need a
-  different count.
+- **Changing the worker count after activation.** Edit `[queues] workers` in
+  `lqos.conf` and restart `libreqos-bridge`. The `libreqos-ports-plan.service`
+  oneshot re-renders `/etc/libreqos/bridge.env.d/50-ports.conf` from the
+  persisted NIC queue/BDF facts before systemd reads the bridge environment, so
+  a bound NIC no longer requires `lqos_setup ports-plan --queues N`. Do not
+  hand-edit `50-ports.conf`; use a `60-*.conf` drop-in for a last-resort
+  operator override.
 - **`bridge.env` is transitional.** Settings are moving into `lqos.conf` and
   `bridge.conf`; `50-*.conf` files under `bridge.env.d/` are generated (custom
   operator drop-ins belong in `60-*.conf`).

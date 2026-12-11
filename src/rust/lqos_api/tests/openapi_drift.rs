@@ -24,7 +24,6 @@ const REGEN_HINT: &str = "Regenerate it with: cargo test -p lqos_api --test open
 fn openapi_json_matches_generated() {
     let _env = common::env();
 
-    let generated = lqos_api::ApiDoc::openapi();
     let committed_raw =
         std::fs::read_to_string(committed_path()).expect("read committed openapi.json");
 
@@ -57,6 +56,10 @@ fn openapi_json_matches_generated() {
         "the OpenAPI licence URL must not be empty"
     );
     let description = info["description"].as_str().unwrap_or_default();
+    assert!(
+        description.contains("[Local API Keys](/config_lts.html)"),
+        "the API description must carry develop's Local API Keys sentence"
+    );
     assert!(
         !description.contains("All Rights Reserved"),
         "the API description must not carry a proprietary licence claim"

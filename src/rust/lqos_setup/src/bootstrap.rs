@@ -1051,6 +1051,48 @@ pub fn state_value_at(path: &Path, key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+/// Set/replace one key in the bind-originals STATE file atomically. Used by
+/// the Rust `bind-nics` path to persist the pre-bind NIC queue fact (the shell
+/// bind script writes the same key on the packaged boot path). Missing file is
+/// created; other lines (per-BDF drivers/BDFs) are preserved.
+pub fn set_state_value_at(path: &Path, key: &str, value: &str) -> std::io::Result<()> {
+    let existing = fs::read_to_string(path).unwrap_or_default();
+    let prefix = format!("{key}=");
+    let mut out = String::with_capacity(existing.len() + key.len() + value.len() + 2);
+    let mut replaced = false;
+    for line in existing.lines() {
+        if line.trim_start().starts_with(&prefix) {
+            if !replaced {
+                out.push_str(&format!("{key}={value}\n"));
+                replaced = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !replaced {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "bind-state".to_string()),
+        std::process::id()
+    ));
+    fs::write(&tmp, out)?;
+    fs::rename(&tmp, path)
+}
+
+/// Production path for [`set_state_value_at`].
+pub fn set_state_value(key: &str, value: &str) -> std::io::Result<()> {
+    set_state_value_at(Path::new(BIND_ORIGINALS_STATE), key, value)
+}
+
 /// Per-port pre-bind kernel drivers (the restore prefers these; the singular
 /// `ENV_ORIGINAL_DRIVER` is the fallback for a same-driver host). The WAN/LAN
 /// may differ (e.g. a mixed-NIC box), so the pair must not be collapsed.
@@ -1609,8 +1651,8 @@ mod tests {
         BridgeBdfPair, PostinstAction, TOKEN_TTL, classify_postinst_action_from_inputs,
         current_unix_seconds, ensure_bridge_conf_at, ensure_bridge_env_bdf_pair_at,
         ensure_bridge_interface_topology_at_with, ensure_bridge_interface_topology_at_with_env_file, migrate_legacy_config_at, new_bootstrap_token,
-        resolve_bridge_bdf_pair_at, set_bridge_env_value_at, v3_runtime_ready,
-        validate_bridge_bdf_pair,
+        resolve_bridge_bdf_pair_at, set_bridge_env_value_at, set_state_value_at,
+        v3_runtime_ready, validate_bridge_bdf_pair,
     };
     use lqos_config::{BridgeConfig, Config, SingleInterfaceConfig};
     use std::path::Path;
@@ -1805,6 +1847,25 @@ mod tests {
             )
             .is_err()
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn set_state_value_replaces_only_the_queue_fact() {
+        let root = scratch("state-queues");
+        std::fs::create_dir_all(&root).unwrap();
+        let state = root.join("dpdk-bind-originals.env");
+        std::fs::write(
+            &state,
+            "LQOS_DPDK_ORIG_WAN_BDF=0000:00:12.0\nLQOS_DPDK_NIC_QUEUES=1\nLQOS_DPDK_ORIG_LAN_DRIVER=i40e\n",
+        )
+        .unwrap();
+        set_state_value_at(&state, "LQOS_DPDK_NIC_QUEUES", "8").unwrap();
+        let text = std::fs::read_to_string(&state).unwrap();
+        assert_eq!(text.matches("LQOS_DPDK_NIC_QUEUES=").count(), 1, "{text}");
+        assert!(text.contains("LQOS_DPDK_NIC_QUEUES=8"), "{text}");
+        assert!(text.contains("LQOS_DPDK_ORIG_WAN_BDF=0000:00:12.0"), "{text}");
+        assert!(text.contains("LQOS_DPDK_ORIG_LAN_DRIVER=i40e"), "{text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -1,10 +1,12 @@
-// License & Services availability rendering: the mapped-circuit limit figure
-// and the availability alert beneath the status cards, both driven by the
-// server's `LtsCapabilitiesSummary` payload. The alert element is a parameter
-// so a test can witness every branch with a plain object standing in for it.
+// License & Services hardware and entitlement rendering: the mapped-circuit
+// limit and availability alert, plus the Hardware ID row and its Copy action,
+// all driven by the server's `LtsCapabilitiesSummary` payload. The alert and
+// hardware controls are parameters so a test can witness every branch with a
+// plain object standing in for them.
 
 import {t, tHtml} from "../i18n/index.js";
 import {formatNumber} from "../i18n/format.js";
+import {copyReadonlyValue} from "./clipboard.mjs";
 
 // `license_state` is the numeric `LtsStatus` the server sends
 // (lts2_sys/shared_types.rs): Invalid (0) is the unlicensed state — the
@@ -78,4 +80,67 @@ export function renderAvailabilityAlert(alertElement, capabilities) {
         alertElement.textContent = "";
         alertElement.classList.add(HIDDEN);
     }
+}
+
+const HARDWARE_ID_COPY_RESET_MS = 1500;
+
+/**
+ * Renders the Hardware ID row from the capability payload. The row is never
+ * hidden: a host with no usable fingerprint shows the translated "unavailable"
+ * placeholder with copying disabled, so the operator can tell an absent ID
+ * apart from a page that failed to load.
+ *
+ * @param {{classList: object}} rowElement The `#hardwareIdRow` element.
+ * @param {{value: string, placeholder: string}} inputElement The read-only field.
+ * @param {{disabled: boolean}} copyButton The Copy button.
+ * @param {object} capabilities An `LtsCapabilitiesSummary`-shaped payload.
+ * @returns {void}
+ */
+export function renderHardwareId(rowElement, inputElement, copyButton, capabilities) {
+    const hardwareId = typeof capabilities?.hardware_id === "string" ? capabilities.hardware_id : "";
+    inputElement.value = hardwareId;
+    inputElement.placeholder = hardwareId
+        ? ""
+        : t("config.lts.status.hardware_id_unavailable");
+    copyButton.disabled = hardwareId.length === 0;
+    rowElement.classList.remove(HIDDEN);
+}
+
+function copyHardwareIdValue(input) {
+    return copyReadonlyValue(input, {
+        emptyMessage: t("config.lts.status.hardware_id_copy_empty"),
+        manualMessage: t("config.lts.status.hardware_id_copy_failed_manual"),
+    });
+}
+
+/**
+ * Copies the hardware ID and reports the outcome on the row's own controls.
+ *
+ * Returns the message the page should alert on failure, or `""` on success.
+ * The label reset is scheduled through a parameter so a test can run it.
+ *
+ * @param {{input: object, button: object, status: {textContent: string},
+ *          copy?: Function, schedule?: Function}} controls
+ * @returns {Promise<string>}
+ */
+export async function copyHardwareId({
+    input,
+    button,
+    status,
+    copy = copyHardwareIdValue,
+    schedule = setTimeout,
+}) {
+    const idleLabel = button.innerHTML;
+    try {
+        await copy(input);
+    } catch (error) {
+        status.textContent = "";
+        return error instanceof Error ? error.message : t("config.lts.status.hardware_id_copy_failed");
+    }
+    status.textContent = t("config.lts.status.hardware_id_copied_status");
+    button.innerHTML = `<i class="fa fa-check me-1"></i> ${t("config.lts.status.hardware_id_copied")}`;
+    schedule(() => {
+        button.innerHTML = idleLabel;
+    }, HARDWARE_ID_COPY_RESET_MS);
+    return "";
 }

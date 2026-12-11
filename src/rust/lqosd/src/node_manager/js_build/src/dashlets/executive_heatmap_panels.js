@@ -11,6 +11,8 @@ import {
 import {
     colorByCapacity,
     formatLatest,
+    formatUtilization,
+    formatUtilizationRaw,
     latestValue,
     heatRow,
     rttHeatRow,
@@ -296,7 +298,7 @@ export class ExecutiveGlobalHeatmapDashlet extends ExecutiveHeatmapBase {
             { kind: "qoo", label: t("executive.panel.overall_qoo"), labelHtml: `${t("executive.panel.overall_qoo")}${qooInfoIconHtml()}`, badge: "Global", blocks: globalQoq },
             { kind: "rtt", label: t("executive.panel.rtt_label"), badge: "Global", blocks: global },
             { kind: "retransmit", label: t("common.table.tcp_retransmits"), badge: "Global", blocks: global, color: (v) => colorByRetransmitPct(Math.min(10, Math.max(0, v || 0))), format: (v) => formatLatest(v, "%", 1) },
-            { kind: "utilization", label: t("circuit.queuing.utilization"), badge: "Global", blocks: global, color: colorByCapacity, format: (v) => formatLatest(v, "%") },
+            { kind: "utilization", label: t("circuit.queuing.utilization"), badge: "Global", blocks: global, color: colorByCapacity, format: formatUtilization, rawFormat: formatUtilizationRaw },
         ];
         const body = rows
             .map((row) => {
@@ -328,6 +330,8 @@ export class ExecutiveGlobalHeatmapDashlet extends ExecutiveHeatmapBase {
                         row.blocks,
                         row.color,
                         row.format,
+                        null,
+                        row.rawFormat,
                     );
                 }
                 return heatRow(row.label, row.badge, row.values, row.color, row.format);
@@ -465,6 +469,7 @@ class ExecutiveMetricHeatmapBase extends ExecutiveHeatmapBase {
                     this.config.colorFn,
                     this.config.formatFn,
                     link,
+                    this.config.rawFormatFn,
                 );
             }
             return heatRow(
@@ -559,7 +564,8 @@ export class ExecutiveDownloadHeatmapDashlet extends ExecutiveMetricHeatmapBase 
             metricKey: "utilization",
             scope: "circuit",
             colorFn: colorByCapacity,
-            formatFn: (v) => formatLatest(v, "%"),
+            formatFn: formatUtilization,
+            rawFormatFn: formatUtilizationRaw,
             link: "executive_heatmap_download.html",
             caption: t("executive.heat.kind.circuits"),
         });
@@ -575,7 +581,8 @@ export class ExecutiveUploadHeatmapDashlet extends ExecutiveMetricHeatmapBase {
             metricKey: "utilization",
             scope: "site",
             colorFn: colorByCapacity,
-            formatFn: (v) => formatLatest(v, "%"),
+            formatFn: formatUtilization,
+            rawFormatFn: formatUtilizationRaw,
             link: "executive_heatmap_download.html",
             caption: t("executive.caption.sites_aps"),
         });

@@ -50,6 +50,38 @@ fn lock_config(operation: &str) -> ProcessLockConfig {
     )
 }
 
+/// Test-only: point the overrides [`FileLock`] at `dir` for the current thread.
+///
+/// Every test that exercises a one-lock RMW must use this. Without it the test
+/// takes the production `/run/lqos` lock, which is writable on a developer box
+/// but not on CI — a permission failure that has nothing to do with the code
+/// under test. The guard restores the real path on drop.
+#[cfg(test)]
+pub(crate) struct TestLockConfigGuard;
+
+#[cfg(test)]
+impl TestLockConfigGuard {
+    pub(crate) fn set_dir(dir: &std::path::Path) -> Self {
+        let config = ProcessLockConfig::new(
+            dir.join("lqos_overrides.lock"),
+            dir,
+            dir.join("lqos_overrides.lock.guard"),
+            "test overrides lock",
+            LOCK_CONTENTION_CODE,
+            "The LibreQoS overrides file lock",
+        );
+        TEST_LOCK_CONFIG.with(|stored| *stored.borrow_mut() = Some(config));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestLockConfigGuard {
+    fn drop(&mut self) {
+        TEST_LOCK_CONFIG.with(|stored| *stored.borrow_mut() = None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

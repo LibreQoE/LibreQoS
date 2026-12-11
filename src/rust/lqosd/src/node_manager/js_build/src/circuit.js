@@ -17,6 +17,9 @@ import {CircuitRetransmitGraph} from "./graphs/circuit_retransmit_graph";
 import {scaleNanos, scaleNumber, toNumber} from "./lq_js_common/helpers/scaling";
 import {openFlowRttExcludeWizard} from "./lq_js_common/helpers/flow_rtt_exclude_wizard";
 import {DevicePingHistogram} from "./graphs/device_ping_graph";
+import {DnsHistogram} from "./graphs/dns_histo";
+import {buildDnsResolversTable, updateDnsResolversTable} from "./helpers/dns_resolvers_table.mjs";
+import {dnsAdvisoryFor, dnsTabRenderState} from "./helpers/dns_values.mjs";
 import {WindowedLatencyHistogram} from "./graphs/windowed_latency_histogram";
 import {FlowsSankey, getRenderableSankeyFlowCount} from "./graphs/flow_sankey";
 import {get_ws_client, subscribeWS} from "./pubsub/ws";
@@ -31,14 +34,15 @@ import {
 } from "./circuit_admin_actions.mjs";
 import {sendWsRequest} from "./config/config_helper";
 import {CakeTinMatrix} from "./graphs/cake_tin_matrix";
+import {
+    acmLaneStateBadge,
+    acmLaneStateLabel,
+    formatAcmBps,
+    renderAcmPanel,
+} from "./circuit_acm.mjs";
 import {QueuingActivityWaveform} from "./graphs/queuing_activity_uplot";
 import {getNodeIdMap, linkToTreeNode} from "./executive_utils";
 import {loadConfig} from "./config/config_helper";
-import {
-    appendRedactableText,
-    setIconText,
-    setPacketCaptureDownloadButton,
-} from "./circuit_packet_capture_dom.mjs";
 import {
     applyMaxRateDisplay,
     formatRatePairValue,
@@ -76,6 +80,15 @@ let funnelParentNodeId = null;
 let excludeRttToggle = null;
 let excludeRttLastValue = false;
 let excludeRttBusy = false;
+let acmToggle = null;
+let acmToggleLabel = null;
+let acmOverrideTag = null;
+let acmHeaderLanePill = null;
+let acmLastEffectiveValue = false;
+let acmLastGlobalEnabled = false;
+let acmLastOverrideValue = null;
+let acmBusy = false;
+let acmLaneFilter = "all";
 let latestCakeMsg = null;
 let cakeMatrix = null;
 
@@ -91,6 +104,11 @@ let latestCircuitQooScore = null;
 let latestSankeyFlowMsg = { flows: [] };
 let latestTopAsnData = { total_asns: 0, rows: [] };
 let latestTrafficPage = null;
+let dnsHistogramGraph = null;
+let dnsResolversTable = null;
+// A DNS-bearing CircuitWatcher summary has arrived: until then the DNS pane
+// keeps its loading block instead of claiming "No data" on the first tick.
+let dnsPayloadSeen = false;
 let deviceGraphSpecs = [];
 let deviceGraphsInitialized = false;
 let devicePollTimer = null;
@@ -178,6 +196,22 @@ function renderEthernetAdvisory(advisory) {
     badge.setAttribute("aria-label", t("common.ethernet.review_aria", {tier: portLabel}));
     disposeTooltip();
     initTooltipsWithin(badge.parentElement || document);
+}
+
+function renderDnsAdvisory(dns) {
+    const row = document.getElementById("dnsAdvisoryRow");
+    const badge = document.getElementById("dnsAdvisoryBadge");
+    if (!row || !badge) {
+        return;
+    }
+    const advisory = dnsAdvisoryFor(dns);
+    if (!advisory.visible) {
+        row.classList.add("d-none");
+        badge.textContent = "";
+        return;
+    }
+    badge.textContent = advisory.text;
+    row.classList.remove("d-none");
 }
 
 function retransmitPacketsForNode(node, direction) {
@@ -569,6 +603,10 @@ function isDevicesTabActive() {
 
 function isTopAsnTabActive() {
     return document.getElementById("top-asns-tab")?.classList.contains("active") ?? false;
+}
+
+function isDnsTabActive() {
+    return document.getElementById("dns-tab")?.classList.contains("active") ?? false;
 }
 
 function isSankeyTabActive() {
@@ -1014,12 +1052,36 @@ function renderCakeGraphShell() {
     setQueueTypeDisplayFromKinds(latestCakeMsg?.kind_down, latestCakeMsg?.kind_up);
 }
 
+function refreshAcmPanelView() {
+    renderAcmPanel(latestCakeMsg?.acm ?? null, document, t, {
+        effectiveEnabled: acmLastEffectiveValue,
+        activeLane: latestCircuitSummary?.acm_virtual_lane ?? null,
+        planDownBps: currentDirectionValue(plan, "down", 0) * 1_000_000,
+        planUpBps: currentDirectionValue(plan, "up", 0) * 1_000_000,
+        deliveredDownBps: currentDirectionValue(latestCircuitSummary?.bytes_per_second, "down", 0) * 8,
+        deliveredUpBps: currentDirectionValue(latestCircuitSummary?.bytes_per_second, "up", 0) * 8,
+        subscriberRttUs: latestCircuitSummary?.subscriber_rtt_nanos
+            ? Math.round(Number(latestCircuitSummary.subscriber_rtt_nanos) / 1000)
+            : 0,
+        cakeMarksDown: latestCakeMsg?.current_download?.marks ?? 0,
+        cakeDropsDown: latestCakeMsg?.current_download?.drops ?? 0,
+        parentNodeName: funnelParentNodeName || document.getElementById("parentNode")?.textContent || "",
+        laneFlows: Array.isArray(latestCircuitSummary?.lane_flows) ? latestCircuitSummary.lane_flows : [],
+        laneFilter: acmLaneFilter,
+        onSelectLaneFilter: (next) => {
+            acmLaneFilter = next;
+            refreshAcmPanelView();
+        },
+    });
+}
+
 function applyCakeMessage(msg) {
     if (!msg) {
         return;
     }
     setQueueTypeDisplayFromKinds(msg.kind_down, msg.kind_up);
     $("#cakeQueueMemory").text(scaleNumber(msg.current_download.memory_used) + " / " + scaleNumber(msg.current_upload.memory_used));
+    refreshAcmPanelView();
     if (!cakeMatrix) {
         return;
     }
@@ -1076,6 +1138,11 @@ function initTabLifecycle(parentNode) {
                 }
                 if (target === "#top-asns") {
                     renderTopAsnTab();
+                    syncCircuitDetailSubscriptions();
+                    return;
+                }
+                if (target === "#dns") {
+                    renderDnsTab();
                     syncCircuitDetailSubscriptions();
                     return;
                 }
@@ -1256,6 +1323,7 @@ function applyCircuitHeaderPayload(payload) {
     applyParentNodeLink(parentNode);
     $("#bwMin").text(formatPlanSpeedPair(circuit.download_min_mbps, circuit.upload_min_mbps));
     renderEthernetAdvisory(advisory);
+    renderDnsAdvisory(payload.dns_advisory);
     return {assignedRate, circuit, parentNode};
 }
 
@@ -1294,6 +1362,8 @@ function applyCircuitSummary(summary) {
         excludeRttLastValue = !!summary.rtt_excluded;
         excludeRttToggle.checked = excludeRttLastValue;
     }
+    renderAcmHeaderControl(summary);
+    refreshAcmPanelView();
     if (speedometer) {
         // 3b display semantics (rev 846): customer-facing throughput = the
         // DELIVERED (shaped, `bytes_per_second`) rate — the ingress demand is a
@@ -1322,6 +1392,10 @@ function applyCircuitSummary(summary) {
     }
     updateTopAsnCountBadge();
     updateTrafficCountBadge();
+    renderDnsAdvisory(summary?.dns);
+    if (isDnsTabActive()) {
+        renderDnsTab();
+    }
     pushQueuingActivitySample();
 }
 
@@ -1379,6 +1453,124 @@ function initExcludeRttToggle() {
             },
         );
         wsClient.send({ SetCircuitRttExcluded: { circuit_id, excluded: desired } });
+    });
+}
+
+function renderAcmHeaderControl(summary) {
+    if (!acmToggle) return;
+    if (summary && summary.acm_effective_enabled !== undefined) {
+        acmLastGlobalEnabled = !!summary.acm_v2_enabled;
+        acmLastOverrideValue =
+            summary.acm_override === undefined ? null : summary.acm_override;
+        acmLastEffectiveValue = !!summary.acm_effective_enabled;
+    }
+    if (!acmBusy) {
+        acmToggle.checked = acmLastEffectiveValue;
+    }
+    if (acmToggleLabel) {
+        if (acmLastEffectiveValue) {
+            acmToggleLabel.textContent = t("circuit.acm.toggle.enabled");
+        } else if (acmLastOverrideValue === false) {
+            acmToggleLabel.textContent = t("circuit.acm.toggle.excluded");
+        } else {
+            acmToggleLabel.textContent = t("circuit.acm.toggle.disabled");
+        }
+    }
+    if (acmOverrideTag) {
+        if (acmLastOverrideValue !== null && acmLastOverrideValue !== undefined) {
+            acmOverrideTag.textContent = t("circuit.acm.toggle.override");
+            acmOverrideTag.classList.remove("d-none");
+        } else {
+            acmOverrideTag.textContent = "";
+            acmOverrideTag.classList.add("d-none");
+        }
+    }
+    if (acmHeaderLanePill) {
+        const lane = summary?.acm_virtual_lane || null;
+        if (lane && Number(lane.lane_rate_kbps) > 0) {
+            const rateText = formatAcmBps(Number(lane.lane_rate_kbps) * 1000);
+            const stateText = acmLaneStateLabel(lane.ctrl_state, t);
+            acmHeaderLanePill.textContent = `${rateText} · ${stateText}`;
+            acmHeaderLanePill.className = `badge rounded-pill text-decoration-none ms-auto ${acmLaneStateBadge(lane.ctrl_state)}`;
+            acmHeaderLanePill.title = t("circuit.acm.toggle.lane_pill_title");
+        } else {
+            acmHeaderLanePill.textContent = "";
+            acmHeaderLanePill.className =
+                "badge rounded-pill text-bg-primary text-decoration-none ms-auto d-none";
+            acmHeaderLanePill.removeAttribute("title");
+        }
+    }
+}
+
+function initAcmToggle() {
+    acmToggle = document.getElementById("acmToggle");
+    acmToggleLabel = document.getElementById("acmToggleLabel");
+    acmOverrideTag = document.getElementById("acmOverrideTag");
+    acmHeaderLanePill = document.getElementById("acmHeaderLanePill");
+    if (!acmToggle) return;
+
+    if (!isAdminRole(window.USER_ROLE)) {
+        acmToggle.disabled = true;
+    }
+
+    if (acmHeaderLanePill) {
+        acmHeaderLanePill.addEventListener("click", (ev) => {
+            ev.preventDefault();
+            const cakeTab = document.getElementById("cake-tab");
+            if (cakeTab && window.bootstrap?.Tab) {
+                window.bootstrap.Tab.getOrCreateInstance(cakeTab).show();
+            } else if (cakeTab) {
+                cakeTab.click();
+            }
+            const panel = document.getElementById("acmPanel");
+            if (panel && typeof panel.scrollIntoView === "function") {
+                panel.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+        });
+    }
+
+    const listenOnceMatch = (eventName, predicate, handler) => {
+        const wrapped = (msg) => {
+            if (!predicate(msg)) return;
+            wsClient.off(eventName, wrapped);
+            handler(msg);
+        };
+        wsClient.on(eventName, wrapped);
+    };
+
+    acmToggle.addEventListener("change", () => {
+        if (acmBusy) return;
+        const desired = !!acmToggle.checked;
+        // Return to inherit (null) when toggling back to match the global default so
+        // routine circuit-page toggles do not fill override slots; explicit pre-exclusion
+        // while global default is OFF is persisted via the Virtual Lanes Exclude button.
+        const payloadEnabled = desired === !!acmLastGlobalEnabled ? null : desired;
+        acmBusy = true;
+        listenOnceMatch(
+            // translatable: false — WebSocket event name
+            "SetCircuitAcmOverrideResult",
+            (msg) => !msg?.circuit_id || msg.circuit_id === circuit_id,
+            (msg) => {
+                acmBusy = false;
+                if (!msg || !msg.ok) {
+                    alert(
+                        msg && msg.message
+                            ? msg.message
+                            : t("circuit.acm.toggle.update_failed")
+                    );
+                    acmToggle.checked = !!acmLastEffectiveValue;
+                    return;
+                }
+                acmLastOverrideValue =
+                    msg.acm_override === undefined ? null : msg.acm_override;
+                acmLastEffectiveValue = !!msg.acm_effective_enabled;
+                renderAcmHeaderControl(latestCircuitSummary);
+                refreshAcmPanelView();
+            },
+        );
+        wsClient.send({
+            SetCircuitAcmOverride: { circuit_id, enabled: payloadEnabled },
+        });
     });
 }
 
@@ -1972,6 +2164,70 @@ function sortTopAsnRows(rows) {
     });
 }
 
+function renderDnsTab() {
+    if (!latestCircuitSummary) {
+        return;
+    }
+    const dns = latestCircuitSummary.dns ?? null;
+    const state = dnsTabRenderState(dns, dnsPayloadSeen);
+    if (state === "ready") {
+        dnsPayloadSeen = true;
+    }
+    ensureDnsTabGraph();
+    if (state === "waiting") {
+        // No DNS sample has arrived yet: leave the pane's loading block (and
+        // the graph's own loading spinner) rather than rendering "No data".
+        return;
+    }
+    applyDnsHistogram(dns, state);
+    const target = document.getElementById("dnsResolvers");
+    if (!target) {
+        return;
+    }
+    if (dnsResolversTable && target.contains(dnsResolversTable)) {
+        updateDnsResolversTable(dnsResolversTable, dns?.resolvers);
+        return;
+    }
+    const wrap = document.createElement("div");
+    wrap.classList.add("lqos-table-wrap");
+    dnsResolversTable = buildDnsResolversTable(dns?.resolvers, [
+        "lqos-table", "lqos-table-tight", "lqos-circuit-traffic-table", "lqos-circuit-data-table",
+    ]);
+    wrap.appendChild(dnsResolversTable);
+    target.replaceChildren(wrap);
+}
+
+function applyDnsHistogram(dns, state) {
+    if (!dnsHistogramGraph) {
+        return;
+    }
+    if (state === "waiting") {
+        // Nothing measured yet: keep the chart's loading spinner up.
+        return;
+    }
+    dnsHistogramGraph.update(dns?.histogram);
+}
+
+function ensureDnsTabGraph() {
+    if (dnsHistogramGraph) {
+        return;
+    }
+    const target = document.getElementById("dnsHistogram");
+    if (!target || !isElementVisible(target)) {
+        return;
+    }
+    runWhenRenderable(target, () => {
+        if (dnsHistogramGraph || !hasRenderableSize(target)) {
+            return;
+        }
+        dnsHistogramGraph = new DnsHistogram("dnsHistogram", { circuitTheme: true });
+        // The pane only became paintable now: re-run the one tab render so the
+        // graph receives the current summary and `dnsPayloadSeen` keeps its
+        // single reader in `renderDnsTab`.
+        renderDnsTab();
+    });
+}
+
 function renderTopAsnTab() {
     const target = document.getElementById("topAsnsTable");
     if (!target) {
@@ -2121,7 +2377,14 @@ function renderTrafficTab() {
             row.classList.add("small");
             row.style.opacity = toNumber(rowData.opacity, 1);
 
-            row.appendChild(truncatedTrafficCell(rowData.protocol_name, "lqos-circuit-traffic-protocol-cell"));
+            const protoCell = truncatedTrafficCell(rowData.protocol_name, "lqos-circuit-traffic-protocol-cell");
+            if (rowData.virtual_lane) {
+                const vlBadge = document.createElement("span");
+                vlBadge.className = "badge text-bg-primary ms-1";
+                vlBadge.textContent = t("circuit.acm.flows.badge_virtual");
+                protoCell.appendChild(vlBadge);
+            }
+            row.appendChild(protoCell);
             row.appendChild(simpleRowTrustedHtml(formatThroughput(rowData.down_bps, plan.down)));
             row.appendChild(simpleRowTrustedHtml(formatThroughput(rowData.up_bps, plan.up)));
             row.appendChild(simpleRow(scaleNumber(rowData.bytes_sent_down)));
@@ -2625,81 +2888,6 @@ function stopCakeSubscription() {
     }
 }
 
-function wireupAnalysis(circuits) {
-    let ipAddresses = fullIpList(circuits);
-    let list = document.createElement("div");
-    let listBtn = document.createElement("button");
-    listBtn.type = "button";
-    listBtn.id = "CaptureTopBtn";
-    listBtn.classList.add("btn", "btn-outline-secondary", "dropdown-toggle", "btn-sm");
-    listBtn.setAttribute("data-bs-toggle", "dropdown");
-    setIconText(listBtn, ["fa", "fa-search"], t("circuit.capture.title"));
-    list.appendChild(listBtn);
-
-    let listUl = document.createElement("ul");
-    listUl.classList.add("dropdown-menu", "dropdown-menu-sized");
-    ipAddresses.forEach((ip) => {
-        let entry = document.createElement("li");
-        let item = document.createElement("a");
-        item.classList.add("dropdown-item");
-        let address = ip[0]; // For closure capture
-        setIconText(item, ["fa", "fa-search"], t("circuit.capture.from"));
-        appendRedactableText(item, address);
-        item.onclick = () => {
-            //console.log("Clicky " + address);
-            listenOnce("RequestAnalysisResult", (msg) => {
-                const data = msg ? msg.data : null;
-                const okData = data && data.Ok ? data.Ok : null;
-                if (!okData) {
-                    alert(t("circuit.capture.busy"));
-                    return;
-                }
-                let counter = parseInt(okData.countdown) + 1;
-                let sessionId = okData.session_id;
-                let btn = document.getElementById("CaptureTopBtn");
-                btn.disabled = true;
-                setIconText(btn, ["fa", "fa-spinner", "fa-spin"], t("circuit.capture.capturing", {count: counter}));
-                let interval = setInterval(() => {
-                    counter--;
-                    if (counter === -1) {
-                        clearInterval(interval);
-                        btn.disabled = false;
-                        setPacketCaptureDownloadButton(btn, address);
-                        btn.classList.remove("btn-secondary");
-                        btn.classList.add("btn-success");
-                        btn.onclick = () => {
-                            let url = "/local-api/pcapDump/" + sessionId;
-                            download(url, "capture.pcap");
-                            //console.log(url);
-
-                            // Restore the buttons
-                            requestCircuitById((payload) => {
-                                wireupAnalysis(payload.devices || []);
-                            });
-                        }
-                        return;
-                    }
-                    setIconText(btn, ["fa", "fa-spinner", "fa-spin"], t("circuit.capture.capturing", {count: counter}));
-                }, 1000);
-            });
-            wsClient.send({ RequestAnalysis: { ip: address } });
-        }
-        entry.appendChild(item);
-        listUl.appendChild(entry);
-    });
-    list.appendChild(listUl);
-    let parent = document.getElementById("captureButton");
-    clearDiv(parent);
-    parent.appendChild(list);
-}
-
-function download(dataurl, filename) {
-    const link = document.createElement("a");
-    link.href = dataurl;
-    link.download = filename;
-    link.click();
-}
-
 // ---------------------------------------------------------------------------
 // E3 — admin actions (rate edit, remove) + the bridge publish lifecycle.
 // Affordances render for Admin sessions only (window.USER_ROLE from the
@@ -2999,6 +3187,7 @@ function initAdminActions() {
 function loadInitial() {
     initTooltipsWithin(document);
     initExcludeRttToggle();
+    initAcmToggle();
     initFlowFilters();
     initQueuingActivityControls();
     loadRttThresholds();
@@ -3024,7 +3213,6 @@ function loadInitial() {
         updateQueuingActivityCards();
 
         connectCircuitSummaryChannel();
-        wireupAnalysis(circuits);
         startCircuitRateRefresh();
         initAdminActions();
     }, () => {
@@ -3072,6 +3260,12 @@ function cleanupCircuitPage() {
             graph.dispose();
         }
     });
+    if (dnsHistogramGraph) {
+        dnsHistogramGraph.chart?.dispose?.();
+        dnsHistogramGraph = null;
+    }
+    dnsResolversTable = null;
+    dnsPayloadSeen = false;
     deviceGraphs = {};
     deviceGraphSpecs = [];
     deviceGraphsInitialized = false;

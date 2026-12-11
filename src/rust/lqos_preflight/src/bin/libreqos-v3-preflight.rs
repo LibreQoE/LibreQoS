@@ -67,6 +67,18 @@ fn print_verdict(verdict: &Verdict) {
         "  hardware: {:?} ({} dataplane port(s), kernel {:?})",
         verdict.hardware.class, verdict.hardware.dataplane_ports, verdict.hardware.kernel
     );
+    if let Some(cpu) = &verdict.cpu {
+        println!(
+            "  cpu: {} physical core(s) / {} logical CPU(s), {} socket(s), {} NUMA node(s)",
+            cpu.physical_cores, cpu.logical_cpus, cpu.physical_packages, cpu.online_numa_nodes
+        );
+        if let Some(note) = cpu.smt_advisory() {
+            println!("  note: {note}");
+        }
+        if let Some(note) = cpu.nps_advisory() {
+            println!("  note: {note}");
+        }
+    }
     match verdict.circuit_count {
         Some(count) => println!(
             "  circuits: at least {count} (unlicensed cap {})",
@@ -194,6 +206,7 @@ fn main() -> ExitCode {
         units_probe,
         fresh_install,
     )
+    .with_cpu(lqos_preflight::cpu::probe())
     .with_os(lqos_preflight::os::check())
     .with_fetch(check_fetch())
     .with_repo(check_repo());

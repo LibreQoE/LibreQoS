@@ -103,6 +103,27 @@ impl utoipa::Modify for KeyOnlyAuthDocumentation {
     }
 }
 
+/// Appends the MCP section to the API description.
+///
+/// The section is rendered from [`crate::mcp_docs`], the constants the MCP
+/// server itself uses, so the served document, the regenerated `openapi.json`
+/// and the manual page cannot disagree with the server about the mount, the
+/// instructions or the tool list.
+struct McpDocumentationSection;
+
+impl utoipa::Modify for McpDocumentationSection {
+    fn modify(&self, document: &mut utoipa::openapi::OpenApi) {
+        let section = crate::mcp_docs::markdown_section();
+        match document.info.description.as_mut() {
+            Some(description) => {
+                description.push_str("\n\n");
+                description.push_str(&section);
+            }
+            None => document.info.description = Some(section),
+        }
+    }
+}
+
 /// Every operation on one path item.
 fn operations_mut(item: &mut PathItem) -> impl Iterator<Item = &mut Operation> {
     [
@@ -188,7 +209,7 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
 #[openapi(
     info(
         title = "LibreQoS API",
-        description = "LibreQoS node API. Every request carries an API key in the `x-bearer` header; the node manager creates and revokes keys under Local API Keys.",
+        description = "LibreQoS node API. Every request carries an API key in the `x-bearer` header; the node manager creates and revokes keys under [Local API Keys](/config_lts.html).",
         contact(
             name = "LibreQoS Support",
             email = "support@libreqos.io"
@@ -223,6 +244,7 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         system_stats_health,
         status_snapshot,
         host_counts,
+        ap_polling,
         unknown_ips,
         active_user_count,
         active_user_list,
@@ -248,6 +270,7 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         get_circuit_combined,
         get_circuit_stats_by_id,
         get_circuit_stats_by_ip,
+        get_circuit_queue,
         get_funnel,
         get_lqos_stats,
         device_counts,
@@ -284,6 +307,8 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         write_shaped_devices,
         shaped_devices_by_circuit_id,
         identify_ip_address,
+        identify,
+        ethernet_caps,
         circuits_at_capacity,
         tree_nodes_at_capacity,
         circuits_high_retransmits,
@@ -354,10 +379,16 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         schemas(NodeOwners),
         schemas(MovesSection),
         schemas(MoveRow),
+        schemas(ApPollingResponse),
+        schemas(ApPollingDevice),
+        schemas(ApPollingAggregate),
         schemas(StatusSnapshotTransit),
         schemas(HostCountsData),
         schemas(IpstatsTransit),
         schemas(CircuitTransit),
+        schemas(crate::api::CircuitQueueResponse),
+        schemas(crate::api::CircuitQueueDirection),
+        schemas(crate::api::CircuitQueueTin),
         schemas(crate::transit_types::CircuitRollupTransit),
         schemas(crate::transit_types::DownUpF32Transit),
         schemas(crate::transit_types::DownUpOptionalU64Transit),
@@ -391,6 +422,12 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         schemas(crate::api::TreeSummaryL2Child),
         schemas(crate::api::TreeSummaryL2Entry),
         schemas(crate::api::SearchResultData),
+        schemas(crate::api::IdentifyMatch),
+        schemas(crate::api::EthernetCapsPage),
+        schemas(crate::api::EthernetCapsPageQuery),
+        schemas(crate::api::EthernetCapsPageRow),
+        schemas(crate::api::EthernetCapBadge),
+        schemas(crate::api::EthernetCapTier),
         schemas(ShapedDeviceTransit),
         schemas(CircuitCapacityData),
         schemas(CircuitsAtCapacityResponse),
@@ -421,7 +458,11 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         schemas(crate::api::LiveUpdateResponse),
         schemas(crate::api::LiveRemovedCountResponse),
     ),
-    modifiers(&KeyOnlyAuthDocumentation, &LegacyTopologyDeprecated),
+    modifiers(
+        &KeyOnlyAuthDocumentation,
+        &LegacyTopologyDeprecated,
+        &McpDocumentationSection
+    ),
     tags(
         (name = "Configuration", description = "Read and update LibreQoS configuration."),
         (name = "Topology & Files", description = "Manage network.json and ShapedDevices.csv."),
@@ -514,6 +555,7 @@ fn route_table() -> Router<Arc<api::ApiState>> {
         )
         .route("/status_snapshot", axum::routing::get(status_snapshot))
         .route("/host_counts", axum::routing::get(host_counts))
+        .route("/ap_polling", axum::routing::get(ap_polling))
         .route(
             "/active_user_count/{seconds}",
             axum::routing::get(active_user_count),
@@ -578,6 +620,10 @@ fn route_table() -> Router<Arc<api::ApiState>> {
         .route(
             "/circuit/by_ip/{ip_address}",
             axum::routing::get(get_circuit_stats_by_ip),
+        )
+        .route(
+            "/circuit/{circuit_id}/queue",
+            axum::routing::get(get_circuit_queue),
         )
         .route("/funnel/{target}", axum::routing::get(get_funnel))
         .route("/lqos_stats", axum::routing::get(get_lqos_stats))
@@ -677,6 +723,8 @@ fn route_table() -> Router<Arc<api::ApiState>> {
             "/identify_ip/{ip_address}",
             axum::routing::get(identify_ip_address),
         )
+        .route("/identify", axum::routing::get(identify))
+        .route("/ethernet_caps", axum::routing::get(ethernet_caps))
         .route(
             "/circuits_at_capacity",
             axum::routing::get(circuits_at_capacity),
@@ -1013,6 +1061,15 @@ mod tests {
         assert!(!texts.is_empty());
 
         for (path, text) in texts {
+            // The MCP section quotes the server's pinned instructions, which
+            // name Insight by product design. That section's own prose (minus
+            // the quoted instructions) is checked for retired wording in
+            // `crate::mcp_docs`; this licence-claim guard applies to the API's
+            // own prose.
+            let text = text
+                .split(crate::mcp_docs::SECTION_HEADING)
+                .next()
+                .unwrap_or_default();
             let lowered = text.to_lowercase();
             for retired in RETIRED_WORDING {
                 assert!(

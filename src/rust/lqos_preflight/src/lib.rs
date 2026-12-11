@@ -9,6 +9,7 @@
 
 pub mod bindplan;
 pub mod circuits;
+pub mod cpu;
 pub mod hardware;
 pub mod install;
 pub mod netplan;
@@ -21,6 +22,7 @@ pub mod verdict;
 
 pub use bindplan::{BindMode, NicPlan};
 pub use circuits::count_shaped_devices;
+pub use cpu::CpuTopology;
 pub use hardware::{HardwareClass, HardwareVerdict, HugePages};
 pub use install::{InstallIntegrityReport, INTEGRITY_SET};
 pub use netplan::{NetplanReport, pair_from_config};

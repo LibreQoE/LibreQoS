@@ -76,6 +76,19 @@ pub enum WsMessage {
         node_name: String,
         #[serde(default)]
         shaper_version: Option<String>,
+        /// Derived hardware fingerprint used for capacity-licence binding.
+        ///
+        /// Always produced as a pair with [`Self::License::provenance`]: both
+        /// are `Some` or both are `None`. Absence is `None` (CBOR `null`, JSON
+        /// `null`), never the string `"none"`.
+        #[serde(default)]
+        hardware_id: Option<String>,
+        /// Fingerprint source: `"dmi"` or `"machine-id"`.
+        ///
+        /// Meaningless without [`Self::License::hardware_id`]: this field is
+        /// preserved in lockstep with it and is never set alone.
+        #[serde(default)]
+        provenance: Option<String>,
     },
     LicenseGrantRequest {
         public_key: Vec<u8>,
@@ -283,10 +296,12 @@ impl WsMessage {
 #[cfg(test)]
 mod tests {
     use super::WsMessage;
-    use serde::Serialize;
+    use serde::{Deserialize, Serialize};
     use uuid::Uuid;
 
-    #[derive(Serialize)]
+    /// The pre-`shaper_version`/pre-hardware shape: an old shaper or Insight
+    /// must keep decoding payloads that carry the newer optional keys.
+    #[derive(Deserialize, Serialize)]
     enum LegacyWsMessage {
         License {
             license: Uuid,
@@ -295,14 +310,20 @@ mod tests {
         },
     }
 
-    #[test]
-    fn license_round_trips_with_version() {
-        let message = WsMessage::License {
+    fn license_message(hardware_id: Option<&str>, provenance: Option<&str>) -> WsMessage {
+        WsMessage::License {
             license: Uuid::nil(),
             node_id: "node-1".to_string(),
             node_name: "Node 1".to_string(),
             shaper_version: Some("2.1.0".to_string()),
-        };
+            hardware_id: hardware_id.map(str::to_string),
+            provenance: provenance.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn license_round_trips_with_version() {
+        let message = license_message(Some("0123456789abcdef0123456789abcdef"), Some("dmi"));
         let (_, _, bytes) = message
             .to_bytes()
             .expect("license message should serialize for round-trip test");
@@ -312,6 +333,8 @@ mod tests {
         {
             WsMessage::License {
                 shaper_version,
+                hardware_id,
+                provenance,
                 node_id,
                 node_name,
                 ..
@@ -319,13 +342,41 @@ mod tests {
                 assert_eq!(node_id, "node-1");
                 assert_eq!(node_name, "Node 1");
                 assert_eq!(shaper_version.as_deref(), Some("2.1.0"));
+                assert_eq!(
+                    hardware_id.as_deref(),
+                    Some("0123456789abcdef0123456789abcdef")
+                );
+                assert_eq!(provenance.as_deref(), Some("dmi"));
             }
             other => panic!("unexpected decoded message: {other:?}"),
         }
     }
 
     #[test]
-    fn legacy_license_payload_without_version_still_decodes() {
+    fn license_round_trips_both_provenance_literals() {
+        for provenance in ["dmi", "machine-id"] {
+            let message =
+                license_message(Some("0123456789abcdef0123456789abcdef"), Some(provenance));
+            let (_, _, bytes) = message
+                .to_bytes()
+                .expect("license message should serialize for round-trip test");
+
+            match WsMessage::from_bytes(&bytes)
+                .expect("license message should decode for round-trip test")
+            {
+                WsMessage::License {
+                    provenance: decoded,
+                    ..
+                } => {
+                    assert_eq!(decoded.as_deref(), Some(provenance));
+                }
+                other => panic!("unexpected decoded message: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_license_payload_without_optional_fields_decodes_to_none() {
         let legacy = LegacyWsMessage::License {
             license: Uuid::nil(),
             node_id: "legacy-node".to_string(),
@@ -336,10 +387,12 @@ mod tests {
         let bytes = miniz_oxide::deflate::compress_to_vec(&raw_bytes, 1);
 
         match WsMessage::from_bytes(&bytes)
-            .expect("legacy license payload should decode without shaper_version")
+            .expect("legacy license payload should decode without optional fields")
         {
             WsMessage::License {
                 shaper_version,
+                hardware_id,
+                provenance,
                 node_id,
                 node_name,
                 ..
@@ -347,8 +400,131 @@ mod tests {
                 assert_eq!(node_id, "legacy-node");
                 assert_eq!(node_name, "Legacy Node");
                 assert_eq!(shaper_version, None);
+                assert_eq!(hardware_id, None);
+                assert_eq!(provenance, None);
             }
             other => panic!("unexpected decoded message: {other:?}"),
         }
+    }
+
+    #[test]
+    fn license_round_trips_the_absent_hardware_pair() {
+        // The realistic white-box shape: no usable fingerprint at all.
+        let message = license_message(None, None);
+        let (_, _, bytes) = message
+            .to_bytes()
+            .expect("license message should serialize for round-trip test");
+
+        match WsMessage::from_bytes(&bytes)
+            .expect("license message should decode for round-trip test")
+        {
+            WsMessage::License {
+                hardware_id,
+                provenance,
+                ..
+            } => {
+                assert_eq!(hardware_id, None);
+                assert_eq!(provenance, None);
+            }
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_decoder_ignores_new_hardware_fields() {
+        let message = license_message(Some("0123456789abcdef0123456789abcdef"), Some("machine-id"));
+        let raw_bytes =
+            serde_cbor::to_vec(&message).expect("license message should encode to CBOR");
+
+        match serde_cbor::from_slice::<LegacyWsMessage>(&raw_bytes)
+            .expect("old decoder should ignore unknown optional keys")
+        {
+            LegacyWsMessage::License {
+                node_id, node_name, ..
+            } => {
+                assert_eq!(node_id, "node-1");
+                assert_eq!(node_name, "Node 1");
+            }
+        }
+    }
+
+    /// The decoded CBOR field map of a License message: variant name checked,
+    /// keys flattened to strings so the wire names can be pinned exactly.
+    fn license_cbor_fields(message: &WsMessage) -> Vec<(String, serde_cbor::Value)> {
+        let (_, _, compressed) = message
+            .to_bytes()
+            .expect("license message should serialize for a CBOR field test");
+        let raw = miniz_oxide::inflate::decompress_to_vec(&compressed)
+            .expect("license message should decompress for a CBOR field test");
+        let value: serde_cbor::Value =
+            serde_cbor::from_slice(&raw).expect("license message should be CBOR");
+        let serde_cbor::Value::Map(outer) = value else {
+            panic!("the License enum must encode as a CBOR map");
+        };
+        let mut outer = outer.into_iter();
+        let (serde_cbor::Value::Text(variant), serde_cbor::Value::Map(fields)) =
+            outer.next().expect("the enum map must carry one variant")
+        else {
+            panic!("the License variant must encode as a CBOR map");
+        };
+        assert_eq!(variant, "License", "the wire variant name is load-bearing");
+        assert!(
+            outer.next().is_none(),
+            "the enum map must carry exactly one variant"
+        );
+        fields
+            .into_iter()
+            .map(|(key, value)| match key {
+                serde_cbor::Value::Text(key) => (key, value),
+                other => panic!("CBOR map keys must be text, got {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn license_cbor_map_uses_the_exact_hardware_key_names() {
+        let mut names = license_cbor_fields(&license_message(
+            Some("0123456789abcdef0123456789abcdef"),
+            Some("dmi"),
+        ))
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "hardware_id",
+                "license",
+                "node_id",
+                "node_name",
+                "provenance",
+                "shaper_version",
+            ],
+            "the License map must carry exactly these field names"
+        );
+    }
+
+    #[test]
+    fn license_cbor_map_keeps_both_hardware_keys_when_absent() {
+        // Options have `#[serde(default)]` but no `skip_serializing_if`, so the
+        // absent pair is serialized as explicit nulls, not omitted keys. This
+        // documents the current encoding: a future `skip_serializing_if` would
+        // change the map's key set, and this test must be updated deliberately.
+        let fields = license_cbor_fields(&license_message(None, None));
+        let value_of = |wanted: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| key == wanted)
+                .map(|(_, value)| value)
+        };
+        assert!(
+            matches!(value_of("hardware_id"), Some(serde_cbor::Value::Null)),
+            "an absent hardware_id is a present key with a null value"
+        );
+        assert!(
+            matches!(value_of("provenance"), Some(serde_cbor::Value::Null)),
+            "an absent provenance is a present key with a null value"
+        );
     }
 }

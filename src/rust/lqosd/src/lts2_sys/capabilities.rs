@@ -86,6 +86,7 @@ pub fn current_capabilities() -> LtsCapabilitiesSummary {
             can_collect_long_term_stats: false,
             can_submit_long_term_stats: false,
             mapped_circuit_limit: Some(DEFAULT_MAPPED_CIRCUIT_LIMIT),
+            hardware_id: host_hardware_id(),
         };
     };
 
@@ -100,7 +101,19 @@ pub fn can_open_control_channel() -> bool {
     current_capabilities().can_open_control_channel
 }
 
+/// The fingerprint id to display, or `None` when the host has no usable one.
+fn host_hardware_id() -> Option<String> {
+    lqos_config::hardware_fingerprint().map(|fingerprint| fingerprint.id().to_string())
+}
+
 fn current_capabilities_for_config(config: &lqos_config::Config) -> LtsCapabilitiesSummary {
+    capabilities_with_hardware_id(config, host_hardware_id())
+}
+
+fn capabilities_with_hardware_id(
+    config: &lqos_config::Config,
+    hardware_id: Option<String>,
+) -> LtsCapabilitiesSummary {
     let runtime = RUNTIME_LICENSE_STATE.lock();
     let configured_license_key = normalize_non_empty(config.long_term_stats.license_key.as_deref());
     let configured_license_uuid = parse_license_uuid(config.long_term_stats.license_key.as_deref());
@@ -152,6 +165,7 @@ fn current_capabilities_for_config(config: &lqos_config::Config) -> LtsCapabilit
         can_collect_long_term_stats: can_collect_or_submit,
         can_submit_long_term_stats: can_collect_or_submit,
         mapped_circuit_limit,
+        hardware_id,
     }
 }
 
@@ -282,8 +296,8 @@ fn can_receive_remote_commands(status: LtsStatus) -> bool {
 mod tests {
     use super::{
         LicenseAuthority, can_use_api_link, can_use_support_tickets, can_view_insight_ui,
-        effective_license, lifts_mapped_circuit_cap, mapped_circuit_limit,
-        supports_long_term_stats,
+        capabilities_with_hardware_id, effective_license, lifts_mapped_circuit_cap,
+        mapped_circuit_limit, supports_long_term_stats,
     };
     use crate::lts2_sys::license_grant::LicenseGrant;
     use crate::lts2_sys::shared_types::LtsStatus;
@@ -319,6 +333,9 @@ mod tests {
             node_id: None,
             max_circuits: Some(2_000),
             lqosd_public_key: Vec::new(),
+            max_mbps: None,
+            refresh_by: None,
+            hardware_ids: None,
         };
         assert_eq!(
             mapped_circuit_limit(LtsStatus::ForeverFreeApi, Some(&grant)),
@@ -376,6 +393,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn capabilities_payload_carries_the_hardware_id() {
+        let config = lqos_config::Config::default();
+        let present = capabilities_with_hardware_id(
+            &config,
+            Some("0123456789abcdef0123456789abcdef".to_string()),
+        );
+        assert_eq!(
+            present.hardware_id.as_deref(),
+            Some("0123456789abcdef0123456789abcdef")
+        );
+
+        let absent = capabilities_with_hardware_id(&config, None);
+        assert_eq!(absent.hardware_id, None);
+    }
+
+    #[test]
+    fn bus_payload_serializes_the_hardware_id_for_the_ui() {
+        let config = lqos_config::Config::default();
+
+        let present = serde_json::to_value(capabilities_with_hardware_id(
+            &config,
+            Some("0123456789abcdef0123456789abcdef".to_string()),
+        ))
+        .expect("the capabilities payload should serialize for the bus");
+        assert_eq!(
+            present.get("hardware_id").and_then(|id| id.as_str()),
+            Some("0123456789abcdef0123456789abcdef"),
+            "the UI reads hardware_id from this bus payload"
+        );
+
+        let absent = serde_json::to_value(capabilities_with_hardware_id(&config, None))
+            .expect("the absent payload should serialize for the bus");
+        assert!(
+            absent.get("hardware_id").is_some_and(|id| id.is_null()),
+            "an absent fingerprint must still be a null hardware_id field, not a missing key"
+        );
+    }
+
     fn test_grant(status: LtsStatus, max_circuits: Option<u64>) -> LicenseGrant {
         LicenseGrant {
             license_state: status as i32,
@@ -386,6 +442,9 @@ mod tests {
             node_id: None,
             max_circuits,
             lqosd_public_key: Vec::new(),
+            max_mbps: None,
+            refresh_by: None,
+            hardware_ids: None,
         }
     }
 }

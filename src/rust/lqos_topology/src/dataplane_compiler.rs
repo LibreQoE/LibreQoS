@@ -130,7 +130,7 @@ pub fn compile_dataplane_transaction_with_sqm(
         // the compiler EMITS the version — one source.
         schema_version: Some(lqos_dataplane_types::wire::PROTOCOL_VERSION),
     
-        steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, }
+        steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, blocked_prefixes: Vec::new(), }
 }
 
 /// §`lqos-74t.30` (encode-once): the LEAF rate pair. The whole-Mbps product

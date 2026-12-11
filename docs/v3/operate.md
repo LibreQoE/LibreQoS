@@ -51,14 +51,26 @@ whenever one side of a wire loses link while traffic arrives on its partner.
   stops the bridge from starting.
 
 Do not edit the generated `50-*.conf` files under `/etc/libreqos/bridge.env.d/`
-(such as `50-ports.conf`). You may place custom operator drop-ins under
-`/etc/libreqos/bridge.env.d/60-*.conf`.
+(such as `50-ports.conf`). It is re-rendered at every bridge start from the
+current `lqos.conf` and persisted NIC facts. You may place custom operator
+drop-ins under `/etc/libreqos/bridge.env.d/60-*.conf`; those still win over the
+generated plan.
+
+Changing `[queues] workers`, `[queues] queue_mode` or `[bridge] mtu` in
+`lqos.conf` now takes effect on the next
+`sudo systemctl restart libreqos-bridge` (the ports-plan oneshot renders the
+managed `50-ports.conf` before the bridge environment is loaded). No port
+re-bind or separate `lqos_setup` run is required.
 
 Switching the bridge between `shape` and `observe` mode is controlled by
-`bridge.conf.queue_mode` or `LIBREQOS_DPDK_QUEUE_MODE` in `/etc/libreqos/bridge.env`
-and requires a manual `sudo systemctl restart libreqos-bridge` (the mode is
-latched at bridge launch, and the control-plane reload path never restarts the
-bridge). Plan for a brief dataplane interruption when switching modes, and
+`lqos.conf [queues] queue_mode`, which the ports-plan oneshot renders as
+`LIBREQOS_DPDK_QUEUE_MODE` in the managed `50-ports.conf`, and requires a manual
+`sudo systemctl restart libreqos-bridge` (the mode is latched at bridge launch,
+and the control-plane reload path never restarts the bridge). The WebUI toggle
+only saves the configured value and shows configured vs running; it does not
+apply it. The typed `bridge.conf.queue_mode` is deprecated — a stale value is
+warned and overridden. Plan for a brief dataplane interruption when switching
+modes, and
 remember that `observe` mode is single-FIFO pass-through with no shaping or
 AQM protection. See [Queue modes, SQM, and CakeCore](queue-modes-and-sqm.md).
 

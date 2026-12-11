@@ -488,15 +488,21 @@ mod tests {
     /// added cannot appear in the comparison. The first-run pin moved once more
     /// when `develop`'s first-run security card added the setup-code row and its
     /// help sentence: that copy is a deliberate operator-visible addition, and
-    /// the shell and login pins still hold across the merge.
+    /// the shell and login pins still hold across the merge. The first-run pin
+    /// moved again when issue #130's confirm-password field added its one
+    /// visible label ("Confirm password"); the shell and login pins still hold.
     /// The shell pin moved again when PR #291 (`b9fbdac57`) added the "Copy
-    /// summary" and "Download diagnostics" buttons to the System Health modal.
+    /// summary" and "Download diagnostics" buttons to the System Health modal,
+    /// once more when the queue-mode note was corrected to "saved; restart
+    /// libreqos-bridge to apply" (bridge-settings ownership card, Unit 2), and
+    /// again when PRs #367/#369/#371 added the Impact and Virtual Lanes sidebar
+    /// items plus the Ethernet Caps count badge.
     const SHELL_VISIBLE_TEXT_SHA256: &str =
-        "cc3680cf31a6420112eb44aa8a634acc4b3dcabf500902c1cd733c4b4ca71e91";
+        "380fb97ca08313a1fe452fd8e42b4d50cf9d0ea0fdf838412d06dca389108e66";
     const LOGIN_VISIBLE_TEXT_SHA256: &str =
         "81f7d23abffff681a08ce4d7db74cea0a11b613242db18f5d772f1d2c8d8f2cb";
     const FIRST_RUN_VISIBLE_TEXT_SHA256: &str =
-        "32a85f656f72f5620e6f53baf47be1ef7c7a95da7d5fb4266eb7196993e8e46d";
+        "d6873b7fe81f08bfe4c7141c37b59b9b791df92d3e397db9fc1371852a7737e8";
 
     const VALID_PNG: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',

@@ -20,7 +20,9 @@ use tower_http::services::{ServeDir, ServeFile};
 /// this list + the separately-routed shells equals `static2/*.html`.
 pub(super) const HTML_PAGES: &[&str] = &[
     "index.html",
+    "impact.html",
     "shaped_devices.html",
+    "virtual_lanes.html",
     "tree.html",
     "capacities.html",
     "poller.html",

@@ -1,0 +1,260 @@
+<div class="lqos-page lqos-impact-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="impact.title"><i class="fa fa-heart-pulse me-2 text-success"></i>Impact</h1>
+            <p class="lqos-page-subtitle" data-i18n="impact.subtitle">Live and 24-hour proof of how CAKE fair queuing, Virtual Lanes, StormGuard, and Ethernet Caps keep subscriber latency low under load.</p>
+        </div>
+        <div class="lqos-page-actions lqos-impact-header-controls">
+            <span id="impactModeBadge" class="lqos-chip lqos-chip--success lqos-vl-mode-pill"><span class="lqos-chip-dot" aria-hidden="true"></span><span id="impactModeBadgeText" data-i18n="impact.mode.shaping">Shaping Active</span></span>
+            <div class="btn-group btn-group-sm" role="group" aria-label="Impact chart time window" data-i18n-aria-label="impact.chart.window_aria">
+                <button type="button" class="btn btn-outline-secondary active" data-impact-window="15" data-i18n="virtual_lanes.chart.window_15m">15m</button>
+                <button type="button" class="btn btn-outline-secondary" data-impact-window="60" data-i18n="virtual_lanes.chart.window_1h">1h</button>
+                <button type="button" class="btn btn-outline-secondary" data-impact-window="1440" data-i18n="virtual_lanes.chart.window_24h">24h</button>
+            </div>
+            <button type="button" id="impactHowBtn" class="btn btn-sm btn-outline-secondary" aria-expanded="false" aria-controls="impactHowCard">
+                <i class="fa fa-circle-question me-1" aria-hidden="true"></i><span data-i18n="impact.how.toggle_btn">Guide</span>
+            </button>
+        </div>
+    </header>
+
+    <div id="impactObserveBanner" class="alert alert-warning small d-none mb-3" role="status">
+        <i class="fa fa-eye me-2" aria-hidden="true"></i>
+        <span data-i18n="impact.observe.banner">Observe Mode is active — LibreQoS is measuring your unshaped baseline latency, QoO, and Ethernet link faults without enforcing queues. Switch to Shape mode when ready to activate CAKE, Virtual Lanes, and StormGuard.</span>
+    </div>
+
+    <!-- Collapsible "How Shaping Works" Explainer Drawer -->
+    <section id="impactHowCard" class="lqos-config-panel lqos-vl-howto-panel mb-3 d-none">
+        <div class="lqos-config-section">
+            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+                <div>
+                    <h2 class="h6 mb-1" data-i18n="impact.how.heading">Four Measured Layers Keeping Subscribers Smooth</h2>
+                    <p class="small text-body-secondary mb-0" data-i18n="impact.how.lead">Every number on this page is measured directly from live bridge telemetry — zero simulated savings or synthetic multipliers.</p>
+                </div>
+                <button type="button" id="impactHowClose" class="btn btn-sm btn-outline-secondary" aria-label="Close" data-i18n-aria-label="common.action.close">
+                    <i class="fa fa-xmark" aria-hidden="true"></i>
+                </button>
+            </div>
+            <div class="row g-3">
+                <div class="col-md-3">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">1</span>
+                        <h3 class="h6 mb-1" data-i18n="impact.layer.ethernet_caps.title">Ethernet Caps</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="impact.how.step1">Detects silent 10/100 Mbps subscriber link faults and caps shaper ceilings before packets slam into an under-negotiated port.</p>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">2</span>
+                        <h3 class="h6 mb-1" data-i18n="impact.layer.stormguard.title">StormGuard &amp; HTB</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="impact.how.step2">Enforces site and AP hierarchy ceilings and dynamically cushions wireless sectors when RF or backhaul contention spikes.</p>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">3</span>
+                        <h3 class="h6 mb-1" data-i18n="impact.layer.cake.title">CAKE DiffServ4</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="impact.how.step3">Fair-queues every subscriber's flows and uses ECN marks plus surgical CoDel pacing so Voice and Video stay responsive under bulk downloads.</p>
+                    </div>
+                </div>
+                <div class="col-md-3">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">4</span>
+                        <h3 class="h6 mb-1" data-i18n="impact.layer.virtual_lanes.title">Virtual Lanes</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="impact.how.step4">Isolates congested in-home Wi-Fi or last-mile flows into a dedicated CAKE lane while healthy household traffic keeps full plan speed.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Hero 4-Card KPI Band -->
+    <section class="row g-3 mb-3" aria-label="Shaping impact metrics" data-i18n-aria-label="impact.kpi.section_aria">
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="impact.kpi.queues_protected">Subscriber Queues Protected</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="impactKpiBusyPct" class="lqos-vl-kpi-value font-monospace">—</div>
+                    <div id="impactKpiBusySub" class="small text-body-secondary"></div>
+                </div>
+                <div id="impactKpiBusyDetail" class="small text-body-secondary mt-2" data-i18n="impact.kpi.busy_idle">Measuring active queue protection across circuits…</div>
+            </div>
+        </div>
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="impact.kpi.queue_delay">Queue Delay Controlled</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="impactKpiSojourn" class="lqos-vl-kpi-value font-monospace">—</div>
+                    <div id="impactKpiSojournP95" class="small text-body-secondary font-monospace"></div>
+                </div>
+                <div id="impactKpiRttLine" class="small text-body-secondary mt-2"></div>
+            </div>
+        </div>
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span id="impactKpiAqmTitle" data-i18n="impact.kpi.aqm_pacing">Proactive AQM Pacing (15m)</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="impactKpiAqmTotal" class="lqos-vl-kpi-value font-monospace">0</div>
+                    <div id="impactKpiAqmRate" class="small text-body-secondary font-monospace"></div>
+                </div>
+                <div id="impactKpiAqmDetail" class="small text-body-secondary mt-2"></div>
+            </div>
+        </div>
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="impact.kpi.voice_video">Voice &amp; Video Protection</span>
+                </div>
+                <div class="d-flex align-items-baseline flex-wrap gap-2">
+                    <div id="impactKpiVvSojourn" class="lqos-vl-kpi-value font-monospace">—</div>
+                    <span id="impactKpiDns" class="small text-body-secondary font-monospace d-none"></span>
+                </div>
+                <div id="impactKpiVvDetail" class="small text-body-secondary mt-2" data-i18n="impact.kpi.vv_explain">DiffServ4 Voice p95 queue delay under load</div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Primary Story Row: Throughput & Latency (left) + QoO & DiffServ4 Matrix (right) -->
+    <section class="row g-3 mb-3">
+        <div class="col-xl-8">
+            <div class="lqos-config-panel h-100">
+                <div class="lqos-config-section d-flex flex-column h-100">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <div>
+                            <h2 class="h6 mb-0" data-i18n="impact.chart.title">Throughput &amp; Latency</h2>
+                            <div id="impactChartSubtitle" class="small text-body-secondary" data-i18n="impact.chart.subtitle">Aggregate shaped throughput overlaid with fleet passive RTT (p50 / p90) and median CAKE queue delay</div>
+                        </div>
+                        <span id="impactPeakBadge" class="lqos-chip lqos-chip--success d-none"></span>
+                    </div>
+                    <div class="lqos-vl-chart-legend mb-2 small">
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-impact-dot--throughput"></span><span data-i18n="impact.chart.series_throughput">Shaped Throughput</span></span>
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-impact-dot--rtt-p50"></span><span data-i18n="impact.chart.series_rtt_p50">Fleet RTT p50</span></span>
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-impact-dot--rtt-p90"></span><span data-i18n="impact.chart.series_rtt_p90">Fleet RTT p90</span></span>
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-vl-dot--controlled"></span><span data-i18n="impact.chart.series_sojourn">CAKE Queue Delay (p50)</span></span>
+                        <span id="impactChartHover" class="lqos-vl-chart-hover"></span>
+                    </div>
+                    <div id="impactChartWrap" class="lqos-vl-chart-wrap lqos-impact-chart-wrap flex-grow-1">
+                        <div id="impactChartEmpty" class="lqos-vl-chart-empty small text-body-secondary" data-i18n="impact.chart.empty">Collecting live 1 Hz shaping telemetry…</div>
+                        <div id="impactChart"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="col-xl-4">
+            <div class="lqos-config-panel h-100">
+                <div class="lqos-config-section d-flex flex-column gap-3 h-100">
+                    <!-- QoO Segmented Health Distribution -->
+                    <div>
+                        <div class="d-flex align-items-center justify-content-between gap-2">
+                            <h2 class="h6 mb-0" data-i18n="impact.qoo.title">Subscriber QoO Distribution</h2>
+                            <span id="impactQooScored" class="small text-body-secondary font-monospace"></span>
+                        </div>
+                        <div class="small text-body-secondary mb-2" data-i18n="impact.qoo.context">End-to-end subscriber experience (includes Wi-Fi, RF &amp; upstream)</div>
+                        <div class="lqos-impact-qoo-bar" id="impactQooBar" role="img" aria-label="Quality of Outcome distribution" data-i18n-aria-label="impact.qoo.bar_aria">
+                            <div id="impactQooExc" class="lqos-impact-qoo-seg--exc" style="width: 0%"></div>
+                            <div id="impactQooGood" class="lqos-impact-qoo-seg--good" style="width: 0%"></div>
+                            <div id="impactQooFair" class="lqos-impact-qoo-seg--fair" style="width: 0%"></div>
+                            <div id="impactQooPoor" class="lqos-impact-qoo-seg--poor" style="width: 0%"></div>
+                        </div>
+                        <div id="impactQooLegend" class="lqos-impact-qoo-chips mt-2 small"></div>
+                    </div>
+
+                    <hr class="my-0 opacity-25">
+
+                    <!-- DiffServ4 Priority Protection Matrix -->
+                    <div class="flex-grow-1 d-flex flex-column">
+                        <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                            <h2 class="h6 mb-0" data-i18n="impact.tins.title">DiffServ4 Priority Protection</h2>
+                            <span class="small text-body-secondary" data-i18n="impact.tins.p95_col">p95 Sojourn</span>
+                        </div>
+                        <div id="impactTinsBody" class="lqos-impact-tins-list"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Compact 4-Subsystem Horizontal Status Strip -->
+    <section class="lqos-impact-strip mb-3" aria-label="Shaping protection layers" data-i18n-aria-label="impact.layers.section_aria">
+        <a href="ethernet_caps.html" class="lqos-impact-strip-item text-decoration-none">
+            <div class="lqos-impact-strip-head">
+                <span data-i18n="impact.layer.ethernet_caps.title">Ethernet Caps</span>
+                <span id="impactLayerEthBadge" class="lqos-chip lqos-chip--neutral">0</span>
+            </div>
+            <div id="impactLayerEthMetric" class="lqos-impact-strip-val font-monospace">0</div>
+            <div id="impactLayerEthSub" class="small text-body-secondary text-truncate"></div>
+        </a>
+        <a id="impactLayerSgCard" href="capacities.html" class="lqos-impact-strip-item text-decoration-none">
+            <div class="lqos-impact-strip-head">
+                <span data-i18n="impact.layer.stormguard.title">StormGuard &amp; HTB</span>
+                <span id="impactLayerSgBadge" class="lqos-chip lqos-chip--neutral">—</span>
+            </div>
+            <div id="impactLayerSgMetric" class="lqos-impact-strip-val font-monospace">0</div>
+            <div id="impactLayerSgSub" class="small text-body-secondary text-truncate"></div>
+        </a>
+        <a href="shaped_devices.html" class="lqos-impact-strip-item text-decoration-none">
+            <div class="lqos-impact-strip-head">
+                <span data-i18n="impact.layer.cake.title">CAKE DiffServ4</span>
+                <span id="impactLayerCakeBadge" class="lqos-chip lqos-chip--success">—</span>
+            </div>
+            <div id="impactLayerCakeMetric" class="lqos-impact-strip-val font-monospace">0</div>
+            <div id="impactLayerCakeSub" class="small text-body-secondary text-truncate"></div>
+        </a>
+        <a href="virtual_lanes.html" class="lqos-impact-strip-item text-decoration-none">
+            <div class="lqos-impact-strip-head">
+                <span data-i18n="impact.layer.virtual_lanes.title">Virtual Lanes</span>
+                <span id="impactLayerVlBadge" class="lqos-chip lqos-chip--neutral">0</span>
+            </div>
+            <div id="impactLayerVlMetric" class="lqos-impact-strip-val font-monospace">0</div>
+            <div id="impactLayerVlSub" class="small text-body-secondary text-truncate"></div>
+        </a>
+    </section>
+
+    <!-- Bottom Tabbed Detail Panel (Capacities / Ethernet Caps Dense Table Shell) -->
+    <section class="lqos-config-panel">
+        <div class="lqos-config-section">
+            <ul class="nav nav-tabs lqos-vl-tabs mb-3" role="tablist">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" id="impactTabWinsBtn" data-bs-toggle="tab" data-bs-target="#impactTabWinsPane" type="button" role="tab" aria-controls="impactTabWinsPane" aria-selected="true">
+                        <span data-i18n="impact.tabs.top_subscribers">Protected Subscribers</span>
+                        <span id="impactTabWinsBadge" class="lqos-chip lqos-chip--neutral ms-2">0</span>
+                    </button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="impactTabAttrBtn" data-bs-toggle="tab" data-bs-target="#impactTabAttrPane" type="button" role="tab" aria-controls="impactTabAttrPane" aria-selected="false">
+                        <span data-i18n="impact.tabs.where_congestion">Congestion Breakdown</span>
+                    </button>
+                </li>
+            </ul>
+
+            <div class="tab-content">
+                <div class="tab-pane fade show active" id="impactTabWinsPane" role="tabpanel" aria-labelledby="impactTabWinsBtn">
+                    <div class="lqos-toolbar mb-3">
+                        <input id="impactSubSearch" class="form-control lqos-toolbar-search" type="search" placeholder="Filter by subscriber or parent AP…" data-i18n-placeholder="impact.filter.search_placeholder" aria-label="Search protected subscribers" data-i18n-aria-label="impact.filter.search_aria">
+                        <select id="impactLayerFilter" class="form-select" aria-label="Filter by protection layer" data-i18n-aria-label="impact.filter.layer_aria">
+                            <option value="" data-i18n="impact.filter.all_layers">All Protection Layers</option>
+                            <option value="vl" data-i18n="impact.filter.virtual_lane">Virtual Lane Active</option>
+                            <option value="cake" data-i18n="impact.filter.cake_aqm">Active CAKE AQM</option>
+                            <option value="eth" data-i18n="impact.filter.eth_cap">Ethernet Capped</option>
+                        </select>
+                    </div>
+                    <div id="impactTopSubsWrap">
+                        <div class="text-body-secondary small py-3"><i class="fa fa-spinner fa-spin me-1"></i><span data-i18n="impact.loading">Connecting to live Shaping Impact telemetry…</span></div>
+                    </div>
+                </div>
+
+                <div class="tab-pane fade" id="impactTabAttrPane" role="tabpanel" aria-labelledby="impactTabAttrBtn">
+                    <p class="small text-body-secondary mb-3" data-i18n="impact.attr.intro">Live bottleneck classification across monitored circuits — separating in-home Wi-Fi/last-mile bottlenecks from plan limits and shared AP/OLT congestion.</p>
+                    <div id="impactAttrWrap"></div>
+                </div>
+            </div>
+        </div>
+    </section>
+</div>
+
+<script src="impact.js%CACHEBUSTERS%"></script>

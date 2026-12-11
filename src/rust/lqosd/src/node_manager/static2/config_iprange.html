@@ -62,6 +62,23 @@
                         </div>
                     </div>
                 </div>
+                <div class="col-12">
+                    <div class="lqos-config-section">
+                        <h6 class="lqos-config-section-title" data-i18n="config.iprange.blocked.title">Blocked Prefixes</h6>
+                        <div class="lqos-config-section-subtitle" data-i18n="config.iprange.blocked.subtitle">Inbound traffic from these prefixes is dropped by the dataplane before it is shaped.</div>
+
+                        <div class="mb-3">
+                            <select class="form-select" id="blockedPrefixes" size="5"></select>
+                        </div>
+                        <div class="input-group mb-3">
+                            <input type="text" class="form-control" id="newBlockedPrefix" placeholder="Enter IP/CIDR (e.g. 192.168.1.0/24 or 2001:db8::/32)" data-i18n-placeholder="config.iprange.placeholder">
+                            <button class="btn btn-outline-primary" type="button" id="addBlockedPrefix" data-i18n="config.iprange.add">Add</button>
+                        </div>
+                        <button class="btn btn-outline-danger btn-sm" type="button" id="removeBlockedPrefix" data-i18n="config.iprange.remove">Remove Selected</button>
+
+                        <div class="form-text mt-3" data-i18n="config.iprange.blocked.note">Entries are validated when you save, and a running bridge picks the list up on its next publish without a restart. A bridge started in observe-only mode counts matching packets without dropping them.</div>
+                    </div>
+                </div>
             </div>
         </section>
 

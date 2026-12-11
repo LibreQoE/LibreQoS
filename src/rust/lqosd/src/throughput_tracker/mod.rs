@@ -329,18 +329,29 @@ impl BridgeIpRow {
 /// `circuit_id` is borrowed from the catalog snapshot the caller holds for the
 /// call and cloned exactly once, for the row actually returned — the ranking
 /// pass above this must not allocate a `String` per host.
+/// The broker's consistency-gated slot -> circuit table lookup (`lqos-74t.219`
+/// follow-up): the readers build the table once and reuse it.
+fn slot_circuit_id(slots: &[Option<String>], slot: u64) -> Option<String> {
+    slots
+        .get(usize::try_from(slot).ok()?)
+        .and_then(|name| name.clone())
+}
+
 fn bridge_live_ip_stats(
     ip: &IpAddr,
     row: &crate::bridge_analytics::IpLiveRow,
     catalog: &lqos_network_devices::NetworkDevicesCatalog,
 ) -> IpStats {
+    let slots = crate::bridge_broker::applied_slot_circuits_snapshot();
     let circuit_id = catalog
         .device_longest_match_for_ip(&XdpIpAddress::from_ip(*ip))
-        .map(|(_, device)| device.circuit_id.as_str())
+        .map(|(_, device)| device.circuit_id.clone())
+        .filter(|id| !id.trim().is_empty())
+        .or_else(|| slot_circuit_id(&slots, row.slot))
         .unwrap_or_default();
     IpStats {
         ip_address: ip.to_string(),
-        circuit_id: circuit_id.to_string(),
+        circuit_id,
         // 3b (rev 861) demand-source sweep: ranked/displayed throughput is the
         // DELIVERED (shaped) series.
         bits_per_second: row.shaped_bytes_per_second.to_bits_from_bytes(),
@@ -362,15 +373,21 @@ fn bridge_live_ip_stats(
 fn bridge_ip_rows() -> Vec<BridgeIpRow> {
     let snapshot = crate::bridge_analytics::snapshot();
     let catalog = lqos_network_devices::network_devices_catalog();
+    let slots = crate::bridge_broker::applied_slot_circuits_snapshot();
     snapshot
         .by_ip
         .iter()
         .filter(|(ip, _)| !ip.is_loopback())
         .map(|(ip, live)| {
-            let (circuit_hash, circuit_id) = catalog
+            let (circuit_hash, circuit_id) = match catalog
                 .device_longest_match_for_ip(&XdpIpAddress::from_ip(*ip))
-                .map(|(_, device)| (Some(device.circuit_hash), device.circuit_id.clone()))
-                .unwrap_or((None, String::new()));
+            {
+                Some((_, device)) => (Some(device.circuit_hash), device.circuit_id.clone()),
+                None => match slot_circuit_id(&slots, live.slot) {
+                    Some(id) => (Some(lqos_utils::hash_to_i64(&id)), id),
+                    None => (None, String::new()),
+                },
+            };
             BridgeIpRow {
                 ip: *ip,
                 // 3b (rev 861) demand-source sweep: ranked/displayed throughput
@@ -811,12 +828,11 @@ mod site_rtt_window_tests {
 
 /// 3a cluster-1 increment 2: site heatmaps roll the member circuits up through
 /// the tree (circuit id == node name, self-inclusive parent chain). The
-/// denominator is the summed member plan; `qoq_blocks` is honest-empty until
-/// the pinned QoO port lands.
+/// denominator is the node's effective/configured max throughput (lqos-74t.217);
+/// `qoq_blocks` is honest-empty until the pinned QoO port lands.
 fn site_heatmaps_from_snapshot(
     snapshot: &crate::bridge_analytics::circuit_heatmap::CircuitHeatmapSnapshot,
 ) -> BusResponse {
-    let meta = circuit_meta_by_id();
     // 3b DEFECT 1: the shared circuit→parent-node attribution — the tree keys
     // nodes by NAME, not by circuit id.
     let parent_by_circuit = crate::bridge_analytics::circuit_parent_node_by_id();
@@ -906,14 +922,13 @@ fn site_heatmaps_from_snapshot(
                 if node.id.as_deref() == Some(lqos_dataplane_types::ORPHANS_UMBRELLA_NODE_ID) {
                     return None;
                 }
-                let mut down_mbps = 0.0_f32;
-                let mut up_mbps = 0.0_f32;
-                for circuit_id in &circuits {
-                    if let Some((_, down, up)) = meta.get(*circuit_id) {
-                        down_mbps += *down;
-                        up_mbps += *up;
-                    }
-                }
+                // lqos-74t.217: denominator = the node's effective (E2) or
+                // configured max throughput, the same source as
+                // tree_capacity_data / TreeCapacity. No plan-sum fallback.
+                let transport = crate::shaped_devices_tracker::node_to_transport(node);
+                let effective_max = transport
+                    .effective_max_throughput
+                    .unwrap_or(transport.max_throughput);
                 let minutes = snapshot.rollup(circuits.iter().copied());
                 // Pooled-distribution QoO rollup (per node, keyed by name).
                 let qoq_blocks = crate::bridge_analytics::circuit_qoo_snapshot()
@@ -922,7 +937,9 @@ fn site_heatmaps_from_snapshot(
                 // the node's member samples (`node.rtt_buffer`, folded by
                 // `apply_tree_rtt_accumulation`) — NOT the per-member `max`.
                 let mut blocks = crate::bridge_analytics::circuit_heatmap::blocks_from_minutes(
-                    &minutes, down_mbps, up_mbps,
+                    &minutes,
+                    effective_max.0 as f32,
+                    effective_max.1 as f32,
                 );
                 // §lqos-74t.40 pin 1: the site RTT series = the A1 pooled
                 // percentile over the WHOLE window (the executive "Median RTT (ms)"
@@ -1661,12 +1678,23 @@ fn bridge_flow_rate_bytes_per_second(
 fn flow_row_to_summary(
     flow: &analytics_ipc::FlowRow,
     rate_bytes_per_second: DownUpOrder<u64>,
+    slot_circuits: &[Option<String>],
 ) -> lqos_bus::FlowbeeSummaryData {
     let remote_ip = flow.id.remote_ip;
     let subscriber_ip = flow.id.subscriber_ip;
+    // IP resolution keeps precedence; tunnel-only circuits fall back to the
+    // bridge classifier slot (`FlowId.circuit_id` -> the broker's applied
+    // slot->circuit table). The id is the best available name for a tunnel
+    // circuit with no catalog IP.
     let (circuit_id, circuit_name) = lqos_network_devices::network_devices_catalog()
         .device_longest_match_for_ip(&XdpIpAddress::from_ip(subscriber_ip))
         .map(|(_, device)| (device.circuit_id.clone(), device.circuit_name.clone()))
+        .or_else(|| {
+            slot_circuits
+                .get(usize::try_from(flow.id.circuit_id).ok()?)
+                .and_then(|name| name.clone())
+                .map(|id| (id.clone(), id))
+        })
         .unwrap_or_default();
     let asn = get_asn_name_and_country(remote_ip);
     let mut rtt_samples = flow.rtt_samples_us.clone();
@@ -1755,11 +1783,16 @@ pub fn dump_active_flows() -> BusResponse {
     // non-empty and non-zero. The kernel snapshot is retired in bridge mode.
     if crate::bridge_analytics::is_active() {
         let snapshot = crate::bridge_analytics::snapshot();
+        let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
         let result: Vec<lqos_bus::FlowbeeSummaryData> = snapshot
             .active_flows
             .iter()
             .map(|flow| {
-                flow_row_to_summary(flow, bridge_flow_rate_bytes_per_second(&snapshot, flow))
+                flow_row_to_summary(
+                    flow,
+                    bridge_flow_rate_bytes_per_second(&snapshot, flow),
+                    &slot_circuits,
+                )
             })
             .collect();
         return BusResponse::AllActiveFlows(result);
@@ -1802,6 +1835,7 @@ pub fn top_flows(n: u32, flow_type: TopFlowType) -> BusResponse {
     // rows (bytes from actual/shaped; packets/rate are not on the wire).
     if crate::bridge_analytics::is_active() {
         let snapshot = crate::bridge_analytics::snapshot();
+        let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
         let mut table: Vec<&analytics_ipc::FlowRow> = snapshot.active_flows.iter().collect();
         let limit = n as usize;
         let key = |flow: &analytics_ipc::FlowRow| -> u64 {
@@ -1836,7 +1870,11 @@ pub fn top_flows(n: u32, flow_type: TopFlowType) -> BusResponse {
         let result = table
             .iter()
             .map(|flow| {
-                flow_row_to_summary(flow, bridge_flow_rate_bytes_per_second(&snapshot, flow))
+                flow_row_to_summary(
+                    flow,
+                    bridge_flow_rate_bytes_per_second(&snapshot, flow),
+                    &slot_circuits,
+                )
             })
             .collect();
         return BusResponse::TopFlows(result);
@@ -1868,12 +1906,17 @@ pub fn flows_by_ip(ip: &str) -> BusResponse {
         // rows by subscriber IP, with the DELIVERED per-flow rate.
         if crate::bridge_analytics::is_active() {
             let snapshot = crate::bridge_analytics::snapshot();
+            let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
             let matching_flows: Vec<lqos_bus::FlowbeeSummaryData> = snapshot
                 .active_flows
                 .iter()
                 .filter(|flow| flow.id.subscriber_ip == ip)
                 .map(|flow| {
-                    flow_row_to_summary(flow, bridge_flow_rate_bytes_per_second(&snapshot, flow))
+                    flow_row_to_summary(
+                    flow,
+                    bridge_flow_rate_bytes_per_second(&snapshot, flow),
+                    &slot_circuits,
+                )
                 })
                 .collect();
             return BusResponse::FlowsByIp(matching_flows);
@@ -2240,7 +2283,7 @@ mod compatibility_tests {
             ..analytics_ipc::FlowRow::default()
         };
         // `.65`: pass a DELIVERED bytes/second rate; the summary reports bits/s.
-        let summary = super::flow_row_to_summary(&flow, DownUpOrder::new(1_000, 250));
+        let summary = super::flow_row_to_summary(&flow, DownUpOrder::new(1_000, 250), &[]);
         assert_eq!(summary.remote_ip, "203.0.113.9");
         assert_eq!(summary.local_ip, "192.0.2.10");
         assert_eq!(summary.src_port, 1234);
@@ -2261,6 +2304,26 @@ mod compatibility_tests {
             summary.ip_protocol,
             lqos_bus::FlowbeeProtocol::TCP
         ));
+    }
+
+    /// `lqos-74t.219` follow-up: a tunnel-only flow (no catalog IP) still
+    /// carries its circuit id/name from the bridge slot table.
+    #[test]
+    fn flow_row_to_summary_uses_the_slot_for_tunnel_circuits() {
+        let flow = analytics_ipc::FlowRow {
+            id: analytics_ipc::FlowId {
+                circuit_id: 1,
+                subscriber_ip: "203.0.113.9".parse().expect("test IP should parse"),
+                remote_ip: "198.51.100.20".parse().expect("test IP should parse"),
+                protocol: 6,
+                ..analytics_ipc::FlowId::default()
+            },
+            ..analytics_ipc::FlowRow::default()
+        };
+        let slots = [None, Some("unit-1000".to_string())];
+        let summary = super::flow_row_to_summary(&flow, DownUpOrder::zeroed(), &slots);
+        assert_eq!(summary.circuit_id, "unit-1000");
+        assert_eq!(summary.circuit_name, "unit-1000");
     }
 
     /// `.65` Overview widgets: the per-flow DELIVERED rate reader keys off the
@@ -3135,5 +3198,55 @@ mod bridge_ranking_tests {
                 "old and new bridge row builders diverged for {ip}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod site_utilization_denominator_tests {
+    use crate::bridge_analytics::circuit_heatmap::{
+        HeatmapMinute, RETENTION_MINUTES, blocks_from_minutes,
+    };
+
+    fn minute_with_mbps(down_mbps: f32, up_mbps: f32) -> Vec<HeatmapMinute> {
+        let down_bytes = (f64::from(down_mbps) * 1_000_000.0 / 8.0) as u64;
+        let up_bytes = (f64::from(up_mbps) * 1_000_000.0 / 8.0) as u64;
+        vec![HeatmapMinute {
+            sampled_intervals: 1,
+            down_bytes,
+            up_bytes,
+            ..HeatmapMinute::default()
+        }]
+    }
+
+    /// lqos-74t.217: 209.77 Mbps against the node's 175 Mbps effective max is
+    /// ~119.9% (the UI clamps only the colour); against the old ~9704 Mbps
+    /// member-plan sum it was 2.16%.
+    #[test]
+    fn jackrabbit_effective_max_is_the_heatmap_denominator() {
+        let effective = (175.0_f32, 175.0_f32);
+        let blocks = blocks_from_minutes(
+            &minute_with_mbps(209.77, 0.0),
+            effective.0,
+            effective.1,
+        );
+        let percent = blocks.download[RETENTION_MINUTES - 1].expect("populated minute");
+        assert!(
+            (percent - 119.87).abs() < 0.05,
+            "expected ~119.9% against the 175 Mbps effective max, got {percent}%"
+        );
+        assert!(percent > 100.0, "raw values above 100% are intentionally kept");
+
+        let old_plan_sum = (9_704.0_f32, 9_704.0_f32);
+        let old_blocks = blocks_from_minutes(
+            &minute_with_mbps(209.77, 0.0),
+            old_plan_sum.0,
+            old_plan_sum.1,
+        );
+        let old_percent =
+            old_blocks.download[RETENTION_MINUTES - 1].expect("populated minute");
+        assert!(
+            (old_percent - 2.16).abs() < 0.05,
+            "the plan-sum denominator must reproduce the old 2.16%, got {old_percent}%"
+        );
     }
 }

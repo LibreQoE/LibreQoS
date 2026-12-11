@@ -258,16 +258,29 @@ pub(crate) fn load_dynamic_circuits_from_disk(config: &Config) -> Result<Vec<Dyn
 /// therefore refused until a load succeeds; the error names the file, because
 /// the operator has to repair it.
 ///
+/// A DISABLED feature is refused for a different reason and with a distinct
+/// message: nothing failed and there is nothing to repair, but this process
+/// started with the feature off, so it holds no membership and a write would
+/// rewrite the store from the empty snapshot. The flag is recorded once at
+/// startup while the rest of the process re-reads config, so the message names
+/// the restart instead of claiming the feature is off right now.
+///
 /// Side effects: none (reads process state).
 pub(crate) fn require_store_membership(config: &Config) -> Result<()> {
-    if crate::state::dynamic_store_membership() == crate::state::DynamicStoreMembership::Failed {
-        let path = dynamic_circuits_path(config);
-        return Err(anyhow!(
-            "refusing to write dynamic-circuit membership: this process could not load {} and does not hold the full membership, so the write would drop the circuits it never read",
-            path.display()
-        ));
+    match crate::state::dynamic_store_membership() {
+        crate::state::DynamicStoreMembership::Failed => {
+            let path = dynamic_circuits_path(config);
+            Err(anyhow!(
+                "refusing to write dynamic-circuit membership: this process could not load {} and does not hold the full membership, so the write would drop the circuits it never read",
+                path.display()
+            ))
+        }
+        crate::state::DynamicStoreMembership::Disabled => Err(anyhow!(
+            "refusing to write dynamic-circuit membership: this process started with dynamic circuits disabled in config, so it holds no membership and the write would rewrite the store from its empty snapshot, and any circuit rows the live read side has already published stay on the bridge until the restart — restart lqosd to re-enable membership writes and retire the rows it has published"
+        )),
+        crate::state::DynamicStoreMembership::Unknown
+        | crate::state::DynamicStoreMembership::Loaded => Ok(()),
     }
-    Ok(())
 }
 
 /// Whether the maintenance tick should checkpoint liveness at all (REV-C1(a)).

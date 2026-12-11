@@ -284,10 +284,20 @@ impl CircuitHeatmapAccumulator {
 
     /// One poll tick. `hosts` are the wire's CUMULATIVE host rows; `resolve`
     /// joins a subscriber IP to its product circuit id (the same catalog join
-    /// the live readers use). Returns nothing: increment 2 publishes the view.
-    pub fn fold_tick<F>(&mut self, captured_at_millis: u64, hosts: &[HostRow], resolve: F)
-    where
+    /// the live readers use). `resolve_slot` is the `lqos-74t.219` fallback for
+    /// tunnel-only circuits, whose host rows have no catalog IP: it maps the
+    /// bridge classifier slot (`HostId.circuit_id`) through the broker's
+    /// consistency-gated slot->circuit table. IP resolution keeps precedence.
+    /// Returns nothing: increment 2 publishes the view.
+    pub fn fold_tick<F, G>(
+        &mut self,
+        captured_at_millis: u64,
+        hosts: &[HostRow],
+        resolve: F,
+        resolve_slot: G,
+    ) where
         F: Fn(&IpAddr) -> Option<String>,
+        G: Fn(u64) -> Option<String>,
     {
         let elapsed_ok = self
             .last_captured_millis
@@ -295,7 +305,7 @@ impl CircuitHeatmapAccumulator {
         self.last_captured_millis = Some(captured_at_millis);
         let bucket = captured_at_millis.saturating_sub(captured_at_millis % MINUTE_MILLIS);
 
-        let raw = aggregate_hosts(hosts, resolve);
+        let raw = aggregate_hosts(hosts, resolve, resolve_slot);
         let mut fresh_seeds: FxHashMap<String, RawCounters> = FxHashMap::default();
         for (circuit_id, per_circuit) in raw {
             let PerCircuit {
@@ -486,15 +496,22 @@ struct PerCircuit {
     samples: CircuitRttSamples,
 }
 
-fn aggregate_hosts<F>(hosts: &[HostRow], resolve: F) -> FxHashMap<String, PerCircuit>
+fn aggregate_hosts<F, G>(
+    hosts: &[HostRow],
+    resolve: F,
+    resolve_slot: G,
+) -> FxHashMap<String, PerCircuit>
 where
     F: Fn(&IpAddr) -> Option<String>,
+    G: Fn(u64) -> Option<String>,
 {
     let mut by_circuit: FxHashMap<String, RawCounters> = FxHashMap::default();
     let mut rtt_down: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     let mut rtt_up: FxHashMap<String, Vec<u32>> = FxHashMap::default();
     for row in hosts {
-        let Some(circuit_id) = resolve(&row.id.subscriber_ip) else {
+        let Some(circuit_id) =
+            resolve(&row.id.subscriber_ip).or_else(|| resolve_slot(row.id.circuit_id))
+        else {
             continue;
         };
         let entry = by_circuit.entry(circuit_id.clone()).or_default();
@@ -677,14 +694,67 @@ mod tests {
         Some("c1".to_string())
     }
 
+    /// The slot fallback is inert for the IP-resolvable tests (`lqos-74t.219`).
+    fn no_slots(_slot: u64) -> Option<String> {
+        None
+    }
+
+    fn host_on_slot(slot: u64, ip: &str, down: u64, up: u64) -> HostRow {
+        let mut row = host(ip, down, up);
+        row.id.circuit_id = slot;
+        row
+    }
+
+    /// `lqos-74t.219` follow-up: a tunnel-only circuit has no catalog IP, so
+    /// its host rows join through the bridge slot table. The first poll seeds
+    /// only; the next measured interval creates the circuit row.
+    #[test]
+    fn slot_mapped_tunnel_host_joins_after_a_measured_interval() {
+        let mut acc = CircuitHeatmapAccumulator::new();
+        let slot = |candidate: u64| (candidate == 42).then(|| "unit-1000".to_string());
+        acc.fold_tick(
+            0,
+            &[host_on_slot(42, "203.0.113.9", 1_000, 100)],
+            |_| None,
+            &slot,
+        );
+        assert!(
+            acc.publish().by_circuit.is_empty(),
+            "the first poll seeds only"
+        );
+        acc.fold_tick(
+            1_000,
+            &[host_on_slot(42, "203.0.113.9", 5_000, 200)],
+            |_| None,
+            &slot,
+        );
+        assert!(
+            acc.publish().by_circuit.contains_key("unit-1000"),
+            "the tunnel circuit joins by slot"
+        );
+    }
+
+    /// IP resolution keeps precedence: the slot resolver must not run.
+    #[test]
+    fn ip_resolution_takes_precedence_over_the_slot_fallback() {
+        let mut acc = CircuitHeatmapAccumulator::new();
+        acc.fold_tick(0, &[host("192.0.2.10", 1_000, 100)], resolve_one, |_| {
+            panic!("the slot resolver must not run when the IP resolves")
+        });
+        acc.fold_tick(1_000, &[host("192.0.2.10", 2_000, 200)], resolve_one, |_| {
+            panic!("the slot resolver must not run when the IP resolves")
+        });
+        assert!(acc.publish().by_circuit.contains_key("c1"));
+    }
+
     /// Oracle 1: bucket conservation is internal and truncation-independent —
     /// Σ(bucket bytes) equals Σ(folded interval deltas).
     #[test]
     fn bucket_bytes_conserve_the_folded_deltas() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 100)], resolve_one);
-        acc.fold_tick(1_000, &[host("100.97.0.1", 1_500, 200)], resolve_one);
-        acc.fold_tick(2_000, &[host("100.97.0.1", 2_400, 500)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 100)], resolve_one, no_slots);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 1_500, 200)], resolve_one, no_slots);
+        acc.fold_tick(2_000, &[host("100.97.0.1", 2_400, 500)], resolve_one, no_slots);
 
         let minutes = acc.minute_buckets("c1");
         let down: u64 = minutes.iter().map(|minute| minute.down_bytes).sum();
@@ -699,17 +769,17 @@ mod tests {
     fn idle_rows_persist_until_retention_then_evict() {
         let mut acc = CircuitHeatmapAccumulator::new();
         // First sight seeds; no row yet (zero delta).
-        acc.fold_tick(0, &[host("100.97.0.1", 0, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 0, 0)], resolve_one, no_slots);
         assert_eq!(acc.observed_circuits(), 0, "zero-byte first sight has no row");
         // A real delta creates the row.
-        acc.fold_tick(1_000, &[host("100.97.0.1", 5_000, 0)], resolve_one);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 5_000, 0)], resolve_one, no_slots);
         assert_eq!(acc.observed_circuits(), 1);
         // Idle within retention: still present.
-        acc.fold_tick(2_000, &[host("100.97.0.1", 5_000, 0)], resolve_one);
+        acc.fold_tick(2_000, &[host("100.97.0.1", 5_000, 0)], resolve_one, no_slots);
         assert_eq!(acc.observed_circuits(), 1);
         // Idle past retention: evicted.
         let past = 1_000 + RETENTION_MILLIS + MINUTE;
-        acc.fold_tick(past, &[host("100.97.0.1", 5_000, 0)], resolve_one);
+        acc.fold_tick(past, &[host("100.97.0.1", 5_000, 0)], resolve_one, no_slots);
         assert_eq!(acc.observed_circuits(), 0, "idle > retention evicts");
     }
 
@@ -718,11 +788,11 @@ mod tests {
     #[test]
     fn recovery_is_visible_in_sampled_intervals() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one, no_slots);
         // Minute 0 fold.
-        acc.fold_tick(1_000, &[host("100.97.0.1", 2_000, 0)], resolve_one);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 2_000, 0)], resolve_one, no_slots);
         // A long outage: the next successful fold is two minutes later.
-        acc.fold_tick(2 * MINUTE + 1_000, &[host("100.97.0.1", 6_000, 0)], resolve_one);
+        acc.fold_tick(2 * MINUTE + 1_000, &[host("100.97.0.1", 6_000, 0)], resolve_one, no_slots);
 
         let minutes = acc.minute_buckets("c1");
         let outage: Vec<_> = minutes
@@ -742,10 +812,10 @@ mod tests {
     #[test]
     fn counter_reset_leaves_the_interval_unsampled() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 5_000, 0)], resolve_one);
-        acc.fold_tick(1_000, &[host("100.97.0.1", 9_000, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 5_000, 0)], resolve_one, no_slots);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 9_000, 0)], resolve_one, no_slots);
         // Reset: the counter drops.
-        acc.fold_tick(2_000, &[host("100.97.0.1", 100, 0)], resolve_one);
+        acc.fold_tick(2_000, &[host("100.97.0.1", 100, 0)], resolve_one, no_slots);
         let minutes = acc.minute_buckets("c1");
         let folded: u64 = minutes.iter().map(|minute| minute.down_bytes).sum();
         assert_eq!(folded, 4_000, "only the valid interval is folded");
@@ -756,12 +826,12 @@ mod tests {
     #[test]
     fn seed_miss_return_is_a_fresh_seed() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one);
-        acc.fold_tick(1_000, &[host("100.97.0.1", 2_000, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one, no_slots);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 2_000, 0)], resolve_one, no_slots);
         // Vanished: seed pruned.
-        acc.fold_tick(2_000, &[], resolve_one);
+        acc.fold_tick(2_000, &[], resolve_one, no_slots);
         // Returns with a large cumulative total: first interval re-seeds.
-        acc.fold_tick(3_000, &[host("100.97.0.1", 50_000, 0)], resolve_one);
+        acc.fold_tick(3_000, &[host("100.97.0.1", 50_000, 0)], resolve_one, no_slots);
         let minutes = acc.minute_buckets("c1");
         let folded: u64 = minutes.iter().map(|minute| minute.down_bytes).sum();
         assert_eq!(folded, 1_000, "the return interval contributes no fabricated bytes");
@@ -772,9 +842,9 @@ mod tests {
     #[test]
     fn blocks_publish_in_the_percent_utilization_unit() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 0, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 0, 0)], resolve_one, no_slots);
         // 100 Mbps plan; 12_500_000 bytes over one sampled second = 100%.
-        acc.fold_tick(1_000, &[host("100.97.0.1", 12_500_000, 0)], resolve_one);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 12_500_000, 0)], resolve_one, no_slots);
         let blocks = acc.blocks_for("c1", 100.0, 100.0);
         let newest = RETENTION_MINUTES - 1;
         assert_eq!(blocks.download[newest], Some(100.0));
@@ -788,12 +858,12 @@ mod tests {
     #[test]
     fn blocks_publish_per_direction_p90_in_millis() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 0, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 0, 0)], resolve_one, no_slots);
         let mut varied = host("100.97.0.1", 5_000_000, 0);
         varied.rtt_samples_us = vec![10_000, 20_000, 30_000, 40_000, 50_000];
         varied.rtt_samples_down_us = vec![10_000, 20_000, 30_000, 40_000, 50_000];
         varied.rtt_samples_up_us = vec![10_000, 20_000, 30_000, 40_000, 50_000];
-        acc.fold_tick(1_000, &[varied], resolve_one);
+        acc.fold_tick(1_000, &[varied], resolve_one, no_slots);
         let blocks = acc.blocks_for("c1", 100.0, 100.0);
         let newest = RETENTION_MINUTES - 1;
         // Nearest-rank p90 over five samples = the 5th (50 ms); p50 = 30 ms.
@@ -807,8 +877,8 @@ mod tests {
     #[test]
     fn rollup_sums_member_rows_byte_exactly() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one);
-        acc.fold_tick(1_000, &[host("100.97.0.1", 3_000, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one, no_slots);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 3_000, 0)], resolve_one, no_slots);
         let rollup = acc.rollup_minutes(["c1"]);
         let total: u64 = rollup.iter().map(|minute| minute.down_bytes).sum();
         assert_eq!(total, 2_000);
@@ -819,8 +889,8 @@ mod tests {
     #[test]
     fn published_snapshot_rolls_up_member_rows() {
         let mut acc = CircuitHeatmapAccumulator::new();
-        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one);
-        acc.fold_tick(1_000, &[host("100.97.0.1", 3_000, 0)], resolve_one);
+        acc.fold_tick(0, &[host("100.97.0.1", 1_000, 0)], resolve_one, no_slots);
+        acc.fold_tick(1_000, &[host("100.97.0.1", 3_000, 0)], resolve_one, no_slots);
         let snapshot = acc.publish();
         assert_eq!(snapshot.captured_at_millis, 1_000);
         assert!(snapshot.by_circuit.contains_key("c1"));

@@ -17,7 +17,7 @@ pub(super) fn broker_state(
     base: DataplaneTransaction,
 ) -> BrokerState {
     let mut applied = applied::AppliedState::default();
-    applied.fold_ack(base);
+    applied.fold_ack_with_desired(base, None, Vec::new());
     BrokerState {
         segment,
         applied,
@@ -53,9 +53,15 @@ pub(super) fn broker_state(
         maintenance_tz: None,
         maintenance_override_ops: None,
         deferred_maintenance: None,
+        maintenance_force_origin_unix: None,
         apply_now: false,
         break_glass_until_unix: None,
         maintenance_control_path: None,
+        // Issue #339 U3 (A2): tests pin the list instead of reading the
+        // machine's config; the round-2 producer test overrides both fields.
+        blocked_prefixes: Vec::new(),
+        block_list_source: BlockListSource::Fixed(Vec::new()),
+        block_list_load_failed: false,
     }
 }
 

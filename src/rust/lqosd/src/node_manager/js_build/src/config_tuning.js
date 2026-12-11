@@ -65,7 +65,8 @@ function updateConfig() {
         disable_offload: document.getElementById("disableOffload").value
             .split(' ')
             .map(s => s.trim())
-            .filter(s => s.length > 0)
+            .filter(s => s.length > 0),
+        virtual_lanes_enabled: document.getElementById("virtualLanesEnabled").checked,
     };
 
     // A0: the optional [tuning] worker capacity. Carry the whole tuning
@@ -180,6 +181,8 @@ renderMarkupText({
     dpdkWorkersNote: tHtml("config.tuning.dpdk.workers_note"),
     dpdkWorkerCapacityLabel: tHtml("config.tuning.dpdk.worker_capacity_label"),
     dpdkWorkerCapacityHelp: tHtml("config.tuning.dpdk.worker_capacity_help"),
+    virtualLanesEnabledLabel: tHtml("config.tuning.dpdk.virtual_lanes_label"),
+    virtualLanesEnabledHelp: tHtml("config.tuning.dpdk.virtual_lanes_help"),
     netdevSubtitle: tHtml("config.tuning.netdev.subtitle"),
     setCpuGovernorPerformanceHelp: tHtml("config.tuning.governor_help"),
     stopIrqBalanceHelp: tHtml("config.tuning.irqbalance_help"),
@@ -215,6 +218,10 @@ loadConfig(() => {
         // Optional [tuning] worker capacity (Mbps, effective); default 1125.
         document.getElementById("dpdkWorkerCapacity").value =
             readWorkerCapacityMbps(window.config) ?? 1125;
+
+        // Live fleet-wide Virtual Lanes toggle ([tuning].virtual_lanes_enabled).
+        document.getElementById("virtualLanesEnabled").checked =
+            tunables.virtual_lanes_enabled ?? false;
 
         // Add save button click handler
         document.getElementById('saveButton').addEventListener('click', () => {

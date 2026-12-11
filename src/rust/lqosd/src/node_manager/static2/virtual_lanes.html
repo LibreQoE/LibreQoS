@@ -1,0 +1,245 @@
+<div class="lqos-page lqos-vl-page">
+    <header class="lqos-page-header">
+        <div class="lqos-page-heading">
+            <h1 data-i18n="virtual_lanes.title"><i class="fa fa-road me-2 text-info"></i>Virtual Lanes</h1>
+            <p class="lqos-page-subtitle" data-i18n="virtual_lanes.subtitle">Isolates congested Wi-Fi and last-mile bottleneck flows into dedicated CAKE lanes while keeping healthy traffic on full plan speed.</p>
+        </div>
+        <div class="lqos-page-actions lqos-vl-header-controls">
+            <span id="vlModeBadge" class="lqos-chip lqos-chip--info lqos-vl-mode-pill"><span class="lqos-chip-dot" aria-hidden="true"></span><span id="vlModeBadgeText" data-i18n="virtual_lanes.mode.opt_in">Per-Circuit Opt-In</span></span>
+            <div id="vlMasterToggleWrap" class="lqos-vl-master-toggle d-none">
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" role="switch" id="vlGlobalSwitch" aria-label="Enable Virtual Lanes for all circuits" data-i18n-aria-label="virtual_lanes.control.global_toggle_aria">
+                    <label class="form-check-label small fw-semibold" for="vlGlobalSwitch" data-i18n="virtual_lanes.control.global_toggle">All Circuits</label>
+                </div>
+            </div>
+            <button type="button" id="vlOverridesChip" class="btn btn-sm btn-outline-secondary d-none"></button>
+            <button type="button" id="vlHowToBtn" class="btn btn-sm btn-outline-secondary" aria-expanded="false" aria-controls="vlHowToCard">
+                <i class="fa fa-circle-question me-1" aria-hidden="true"></i><span data-i18n="virtual_lanes.howto.toggle_btn">Rollout Guide</span>
+            </button>
+        </div>
+    </header>
+
+    <div id="vlLoadFailedAlert" class="alert alert-danger small d-none mb-3" role="alert">
+        <i class="fa fa-triangle-exclamation me-2" aria-hidden="true"></i>
+        <span data-i18n="virtual_lanes.alert.overrides_load_failed">Fail-closed protection is active because lqos_overrides.json failed to load on startup. Repair the overrides file before enabling fleet-wide Virtual Lanes.</span>
+    </div>
+    <div id="vlActionAlert" class="alert lqos-vl-action-alert small d-none mb-3" role="status" aria-live="polite">
+        <span id="vlActionAlertText"></span>
+        <button type="button" id="vlActionAlertClose" class="btn-close btn-sm" aria-label="Close" data-i18n-aria-label="common.action.close"></button>
+    </div>
+
+    <!-- Collapsible "How to Turn It On" Rollout Drawer -->
+    <section id="vlHowToCard" class="lqos-config-panel lqos-vl-howto-panel mb-3 d-none">
+        <div class="lqos-config-section">
+            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-3">
+                <div>
+                    <h2 class="h6 mb-1" data-i18n="virtual_lanes.howto.heading">Safe Rollout Guide — Zero Traffic Interruption</h2>
+                    <p class="small text-body-secondary mb-0" data-i18n="virtual_lanes.howto.lead">Virtual Lanes apply live within 1 second without reloading queues or dropping subscriber sessions.</p>
+                </div>
+                <div class="d-flex align-items-center gap-2">
+                    <a href="config_tuning.html" class="btn btn-sm btn-outline-secondary">
+                        <i class="fa fa-sliders me-1" aria-hidden="true"></i><span data-i18n="virtual_lanes.howto.tuning_link">Configuration → Tuning</span>
+                    </a>
+                    <button type="button" id="vlHowToClose" class="btn btn-sm btn-outline-secondary" aria-label="Hide instructions" data-i18n-aria-label="virtual_lanes.howto.close_aria">
+                        <i class="fa fa-xmark" aria-hidden="true"></i>
+                    </button>
+                </div>
+            </div>
+            <div class="row g-3">
+                <div class="col-md-4">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">1</span>
+                        <h3 class="h6 mb-1" data-i18n="virtual_lanes.howto.step1_title">Test on a Few Busy Circuits</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="virtual_lanes.howto.step1_body">Open the Per-Circuit Overrides tab below (or any subscriber's Circuit page) and opt in 3–5 heavy Wi-Fi or rural circuits first.</p>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">2</span>
+                        <h3 class="h6 mb-1" data-i18n="virtual_lanes.howto.step2_title">Verify Live Latency Wins</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="virtual_lanes.howto.step2_body">Watch Entry → Now ΔRTT below and inspect the Plan Lane vs. Virtual Lane flow split on an active Circuit page.</p>
+                    </div>
+                </div>
+                <div class="col-md-4">
+                    <div class="lqos-vl-step-card h-100">
+                        <span class="lqos-vl-step-num">3</span>
+                        <h3 class="h6 mb-1" data-i18n="virtual_lanes.howto.step3_title">Enable Fleet-Wide Anytime</h3>
+                        <p class="small text-body-secondary mb-0" data-i18n="virtual_lanes.howto.step3_body">Flip the All Circuits switch in the header when ready. Virtual Lanes targets residential Wi-Fi and last-mile bottlenecks—pre-exclude DIA or heavy enterprise-NAT circuits before enabling fleet-wide. Any circuit you explicitly exclude stays excluded, and AP/OLT vetoes automatically prevent false triggers.</p>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Hero 4-Card KPI Band -->
+    <section class="row g-3 mb-3" aria-label="Virtual Lanes impact summary" data-i18n-aria-label="virtual_lanes.kpi.section_aria">
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="virtual_lanes.kpi.active_lanes">Active Virtual Lanes</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="vlKpiActiveCount" class="lqos-vl-kpi-value font-monospace">0</div>
+                    <div id="vlKpiActiveShare" class="small text-body-secondary"></div>
+                </div>
+                <div id="vlKpiStatePills" class="lqos-vl-state-summary mt-2"></div>
+            </div>
+        </div>
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="virtual_lanes.kpi.latency_saved">Measured Latency Improvement</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="vlKpiLatencyPct" class="lqos-vl-kpi-value font-monospace">—</div>
+                    <div id="vlKpiLatencyDelta" class="small text-body-secondary font-monospace"></div>
+                </div>
+                <div id="vlKpiLatencyCaption" class="small text-body-secondary mt-2" data-i18n="virtual_lanes.kpi.latency_idle">Waiting for active bottleneck episodes</div>
+            </div>
+        </div>
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="virtual_lanes.kpi.protected_24h">Subscribers Protected (24h)</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="vlKpiUnique24h" class="lqos-vl-kpi-value font-monospace">0</div>
+                    <div id="vlKpiEpisodes24h" class="small text-body-secondary"></div>
+                </div>
+                <div id="vlKpiPreservedPlan" class="small text-body-secondary mt-2"></div>
+            </div>
+        </div>
+        <div class="col-sm-6 col-xl-3">
+            <div class="lqos-vl-kpi-card h-100">
+                <div class="lqos-vl-kpi-label">
+                    <span data-i18n="virtual_lanes.kpi.shared_vetoes">Shared AP / OLT Vetoes</span>
+                </div>
+                <div class="d-flex align-items-baseline gap-2">
+                    <div id="vlKpiSharedNow" class="lqos-vl-kpi-value font-monospace">0</div>
+                    <div id="vlKpiShared24h" class="small text-body-secondary"></div>
+                </div>
+                <div id="vlKpiSharedSub" class="small text-body-secondary mt-2" data-i18n="virtual_lanes.kpi.shared_explain">Prevents local shaping during shared AP or OLT congestion</div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Visual Story Row: Timeline Chart + Active Lanes by AP / Visual Explainer -->
+    <section class="row g-3 mb-3">
+        <div class="col-xl-8">
+            <div class="lqos-config-panel h-100">
+                <div class="lqos-config-section d-flex flex-column h-100">
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <div>
+                            <h2 class="h6 mb-0" data-i18n="virtual_lanes.chart.title">Fleet Protection &amp; Measured Latency Impact</h2>
+                            <div id="vlChartSubtitle" class="small text-body-secondary" data-i18n="virtual_lanes.chart.subtitle">Active virtual lanes alongside median entry peak vs. controlled ΔRTT</div>
+                        </div>
+                        <div class="btn-group btn-group-sm" role="group" aria-label="Chart time window" data-i18n-aria-label="virtual_lanes.chart.window_aria">
+                            <button type="button" class="btn btn-outline-secondary active" data-vl-window="15" data-i18n="virtual_lanes.chart.window_15m">15m</button>
+                            <button type="button" class="btn btn-outline-secondary" data-vl-window="60" data-i18n="virtual_lanes.chart.window_1h">1h</button>
+                            <button type="button" class="btn btn-outline-secondary" data-vl-window="1440" data-i18n="virtual_lanes.chart.window_24h">24h</button>
+                        </div>
+                    </div>
+                    <div class="lqos-vl-chart-legend mb-2 small">
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-vl-dot--active"></span><span data-i18n="virtual_lanes.chart.series_active">Active Lanes</span></span>
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-vl-dot--entry"></span><span data-i18n="virtual_lanes.chart.series_entry">Entry Peak ΔRTT (ms)</span></span>
+                        <span class="lqos-vl-legend-item"><span class="lqos-vl-dot lqos-vl-dot--controlled"></span><span data-i18n="virtual_lanes.chart.series_controlled">Controlled ΔRTT (ms)</span></span>
+                        <span id="vlChartHoverReadout" class="lqos-vl-chart-hover"></span>
+                    </div>
+                    <div id="vlHistoryChartWrap" class="lqos-vl-chart-wrap flex-grow-1">
+                        <div id="vlHistoryChartEmpty" class="lqos-vl-chart-empty small text-body-secondary" data-i18n="virtual_lanes.chart.empty">Collecting live 1 Hz samples…</div>
+                        <div id="vlHistoryChart"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+        <div class="col-xl-4">
+            <div class="lqos-config-panel h-100">
+                <div class="lqos-config-section d-flex flex-column h-100">
+                    <div class="d-flex align-items-center justify-content-between gap-2 mb-2">
+                        <h2 id="vlInsightTitle" class="h6 mb-0" data-i18n="virtual_lanes.insight.explainer_title">How Virtual Lanes Work</h2>
+                        <span id="vlInsightMeta" class="small text-body-secondary font-monospace d-none"></span>
+                    </div>
+                    <div id="vlInsightBody" class="flex-grow-1 d-flex flex-column justify-content-center"></div>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Tabbed Main Panel: Active Lanes & Per-Circuit Overrides -->
+    <section class="lqos-config-panel">
+        <div class="lqos-config-section">
+            <ul class="nav nav-tabs lqos-vl-tabs mb-3" role="tablist">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" id="vlTabActiveBtn" data-bs-toggle="tab" data-bs-target="#vlTabActivePane" type="button" role="tab" aria-controls="vlTabActivePane" aria-selected="true">
+                        <span data-i18n="virtual_lanes.tabs.active">Active Lanes</span>
+                        <span id="vlTabActiveBadge" class="lqos-chip lqos-chip--neutral ms-2">0</span>
+                        <span id="vlTabFlaggedBadge" class="lqos-chip lqos-chip--warning ms-1 d-none"></span>
+                    </button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="vlTabOverridesBtn" data-bs-toggle="tab" data-bs-target="#vlTabOverridesPane" type="button" role="tab" aria-controls="vlTabOverridesPane" aria-selected="false">
+                        <span data-i18n="virtual_lanes.tabs.overrides">Per-Circuit Overrides</span>
+                        <span id="vlTabOverridesBadge" class="lqos-chip lqos-chip--neutral ms-2">0</span>
+                    </button>
+                </li>
+            </ul>
+
+            <div class="tab-content">
+                <!-- Tab 1: Active Virtual Lanes -->
+                <div class="tab-pane fade show active" id="vlTabActivePane" role="tabpanel" aria-labelledby="vlTabActiveBtn">
+                    <div class="lqos-toolbar mb-3">
+                        <input id="vlActiveSearch" class="form-control lqos-toolbar-search" type="search" placeholder="Filter by subscriber, circuit ID, or parent AP…" data-i18n-placeholder="virtual_lanes.filter.search_placeholder" aria-label="Search active virtual lanes" data-i18n-aria-label="virtual_lanes.filter.search_aria">
+                        <select id="vlStateFilter" class="form-select" aria-label="Filter by lane state" data-i18n-aria-label="virtual_lanes.filter.state_aria">
+                            <option value="" data-i18n="virtual_lanes.filter.all_states">All States</option>
+                            <option value="hold" data-i18n="circuit.acm.lane.state.hold">Hold</option>
+                            <option value="probe" data-i18n="circuit.acm.lane.state.probe">Probe</option>
+                            <option value="drain" data-i18n="circuit.acm.lane.state.drain">Drain</option>
+                            <option value="entry" data-i18n="circuit.acm.lane.state.entry">Entry</option>
+                            <option value="blind_hold" data-i18n="circuit.acm.lane.state.blind_hold">Blind Hold</option>
+                            <option value="dissolving" data-i18n="circuit.acm.lane.state.dissolving">Dissolving</option>
+                        </select>
+                        <select id="vlParentFilter" class="form-select" aria-label="Filter by parent AP or site" data-i18n-aria-label="virtual_lanes.filter.parent_aria">
+                            <option value="" data-i18n="virtual_lanes.filter.all_parents">All APs / Sites</option>
+                        </select>
+                        <select id="vlSortSelect" class="form-select" aria-label="Sort active lanes" data-i18n-aria-label="virtual_lanes.filter.sort_aria">
+                            <option value="saved_desc" data-i18n="virtual_lanes.sort.saved_desc">Sort: Latency Saved</option>
+                            <option value="delta_desc" data-i18n="virtual_lanes.sort.delta_desc">Sort: Current ΔRTT</option>
+                            <option value="rate_asc" data-i18n="virtual_lanes.sort.rate_asc">Sort: Tightest Lane</option>
+                            <option value="flows_desc" data-i18n="virtual_lanes.sort.flows_desc">Sort: Most Flows</option>
+                            <option value="circuit_asc" data-i18n="virtual_lanes.sort.circuit_asc">Sort: Circuit Name</option>
+                        </select>
+                    </div>
+
+                    <div id="vlActiveTableWrap">
+                        <div class="text-body-secondary small py-3"><i class="fa fa-spinner fa-spin me-1"></i><span data-i18n="virtual_lanes.loading">Connecting to live Virtual Lanes telemetry…</span></div>
+                    </div>
+                </div>
+
+                <!-- Tab 2: Per-Circuit Overrides & Quick Opt-In -->
+                <div class="tab-pane fade" id="vlTabOverridesPane" role="tabpanel" aria-labelledby="vlTabOverridesBtn">
+                    <div id="vlOverridesReadOnlyNote" class="alert alert-secondary small py-2 px-3 mb-3 d-none" data-i18n="virtual_lanes.overrides.readonly_note">Sign in as an administrator to change fleet-wide settings or per-circuit Virtual Lanes overrides.</div>
+
+                    <div id="vlQuickOptInBox" class="lqos-vl-quick-search mb-3 d-none">
+                        <label for="vlCircuitLookupInput" class="form-label small fw-semibold mb-1" data-i18n="virtual_lanes.overrides.search_label">Find any subscriber circuit to opt in or exclude live</label>
+                        <div class="input-group input-group-sm">
+                            <span class="input-group-text"><i class="fa fa-magnifying-glass" aria-hidden="true"></i></span>
+                            <input id="vlCircuitLookupInput" class="form-control" type="search" placeholder="Type at least 3 characters (subscriber name, circuit ID, device, or IP)…" data-i18n-placeholder="virtual_lanes.overrides.search_placeholder">
+                        </div>
+                        <div id="vlCircuitLookupResults" class="mt-2 d-none"></div>
+                    </div>
+
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mb-2">
+                        <h3 class="h6 mb-0" data-i18n="virtual_lanes.overrides.table_heading">Explicit Per-Circuit Overrides</h3>
+                        <span id="vlOverridesSummaryText" class="small text-body-secondary"></span>
+                    </div>
+
+                    <div id="vlOverridesTableWrap">
+                        <div class="text-body-secondary small py-2" data-i18n="virtual_lanes.overrides.empty">No explicit per-circuit overrides configured — all circuits inherit the global default.</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </section>
+</div>
+
+<script src="virtual_lanes.js%CACHEBUSTERS%"></script>

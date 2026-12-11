@@ -44,13 +44,21 @@ test("(3) the sidebar nav-link vertical padding is tightened", async () => {
     );
 });
 
-test("(4) circuit.html puts Edit Rates in the Packet Capture row", async () => {
+test("(4) circuit.html puts Edit Rates in the Max row, removes Packet Capture, and places ACM above DNS", async () => {
     const page = await readStatic("circuit.html");
-    const cap = page.indexOf('id="captureButton"');
+    assert.equal(page.indexOf('id="captureButton"'), -1, "defunct Packet Capture container removed");
+    const maxRate = page.indexOf('id="bwMax"');
     const admin = page.indexOf('id="circuitAdminActions"');
-    assert.ok(cap !== -1 && admin !== -1 && cap < admin, "both targets present, capture first");
-    assert.ok(!page.slice(cap, admin).includes("</tr>"), "capture + admin actions share one row");
+    assert.ok(maxRate !== -1 && admin !== -1 && maxRate < admin, "Edit Rates sits after bwMax");
+    assert.ok(!page.slice(maxRate, admin).includes("</tr>"), "bwMax + admin actions share the Max row");
     assert.match(page, /id="circuitAdminActions" class="text-end/);
+    const rttToggle = page.indexOf('id="excludeRttToggle"');
+    const acmToggle = page.indexOf('id="acmToggle"');
+    const dnsRow = page.indexOf('id="dnsAdvisoryRow"');
+    assert.ok(
+        rttToggle !== -1 && acmToggle !== -1 && dnsRow !== -1 && rttToggle < acmToggle && acmToggle < dnsRow,
+        "ACM toggle row sits between RTT and DNS",
+    );
 });
 
 test("(5) the Bridge sidebar item links to bridge.html (client re-render keeps the href)", async () => {

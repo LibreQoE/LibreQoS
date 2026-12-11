@@ -44,6 +44,33 @@ fn default_dynamic_circuits_schema_version() -> u32 {
     1
 }
 
+/// Whether the store may contribute rows to this process.
+///
+/// `[dynamic_circuits] enabled = false` is the operator kill switch: the store
+/// file is left on disk untouched, but it contributes no shaping rows, no
+/// shaping source, and no in-memory snapshot. A config with no
+/// `[dynamic_circuits]` section at all keeps the historical upgrade posture, so
+/// an install upgraded from a config that predates the feature behaves exactly
+/// as before.
+///
+/// The absent-section default is deliberately ASYMMETRIC with the write side.
+/// The gates that CALL this helper are read-side: the topology fold and the
+/// `lqos_network_devices` startup reload. `live_range_rules` is a separate
+/// read-side gate over the section itself (`enabled &&
+/// enable_unknown_ip_promotion`, which also feeds `range_rules_present`): it does
+/// not call this helper and treats an absent section as empty. The write side
+/// gates on `lqosd::dynamic_circuits::dynamic_circuits_enabled()` (private to
+/// lqosd, re-read per call) and on `should_checkpoint_liveness`, which keep
+/// `is_some_and(|cfg| cfg.enabled)` and so read an absent section as "writes are
+/// dead". Reading a store an upgraded install already has is the pre-feature
+/// behaviour; writing one the operator never turned on is not.
+pub fn dynamic_circuits_store_live(config: &Config) -> bool {
+    config
+        .dynamic_circuits
+        .as_ref()
+        .is_none_or(|cfg| cfg.enabled)
+}
+
 /// One dynamic circuit: a shaped-device-like row plus its liveness stamp.
 ///
 /// `shaped.parent_node` may carry the RESERVED root sentinel `"Root"` with no

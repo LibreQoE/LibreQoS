@@ -31,7 +31,7 @@ test("topology source selector is the one authority", async () => {
     assert.match(topology, /config\.common\.topology_source\.from_drop/);
     assert.match(catalog["config.common.topology_source.from_drop"], /read-only because subscribers and topology come from LibreQoS network/);
     assert.match(helper, /export function applyTopologySourceCheckboxState/);
-    assert.match(helper, /from "\.\/topology_source"/);
+    assert.match(helper, /from "\.\/topology_source(?:\.js)?"/);
     assert.match(page, /id="topologySource"/);
     assert.match(page, /id="topologySourceStatus"/);
     assert.match(page, /id="topologySourceConflict"/);

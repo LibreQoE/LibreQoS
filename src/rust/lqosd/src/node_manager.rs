@@ -1,7 +1,10 @@
 mod auth;
+mod constant_time;
 mod locale;
 mod setup_code;
 pub(crate) mod local_api;
+mod mcp;
+mod mcp_oauth;
 mod run;
 mod runtime_onboarding;
 mod security_headers;

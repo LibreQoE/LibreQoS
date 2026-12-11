@@ -1,3 +1,4 @@
+use crate::bridge_analytics::translate::CircuitLiveRow;
 use crate::throughput_tracker::flow_data::{
     ActiveFlowDisplayFields, ActiveFlowSnapshot, FlowProtocol, for_each_active_flow_for_circuit,
 };
@@ -36,8 +37,94 @@ pub struct CircuitSummaryData {
     pub tcp_retransmit_sample: DownUpOrder<TcpRetransmitSample>,
     pub qoo_score: Option<f32>,
     pub rtt_excluded: bool,
+    /// Global bridge ACM v2 active state (false when bridge ACM v2 is off).
+    #[serde(default)]
+    pub acm_v2_enabled: bool,
+    /// Explicit per-circuit ACM override (`Some(true)` = force on, `Some(false)` = exclude, `None` = inherit).
+    #[serde(default)]
+    pub acm_override: Option<bool>,
+    /// Effective ACM enablement on this circuit (`acm_override.unwrap_or(acm_v2_enabled)`).
+    #[serde(default)]
+    pub acm_effective_enabled: bool,
+    /// Live ACM v2 virtual lane for this circuit (if actively shaping right now).
+    #[serde(default)]
+    pub acm_virtual_lane: Option<lqos_bus::AcmVirtualLaneSample>,
+    /// Compact top active flows tagged by lane (`Plan` vs `Virtual Lane`),
+    /// capped at 16 rows (Virtual Lane flows first, then highest throughput).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lane_flows: Vec<CircuitLaneFlowRow>,
     pub active_flow_count: usize,
     pub active_asn_count: usize,
+    /// DNS resolution aggregates for this circuit from the bridge's
+    /// per-circuit DNS samples; `None` when the source has no DNS sample for
+    /// the circuit (never a zeroed latency row).
+    #[serde(default)]
+    pub dns: Option<CircuitDnsSummary>,
+}
+
+/// One answering resolver's share of a circuit's DNS samples, as served to the
+/// circuit page. `samples` descending, then `resolver_ip` ascending.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DnsResolverRow {
+    /// First-hop resolver that answered (text form, the websocket convention).
+    #[serde(default)]
+    pub resolver_ip: String,
+    /// Samples this resolver answered.
+    #[serde(default)]
+    pub samples: u64,
+    /// Upper-median resolution latency for this resolver's samples, in
+    /// microseconds.
+    #[serde(default)]
+    pub median_us: u32,
+}
+
+/// Per-circuit DNS resolution aggregates (data only; the circuit page renders
+/// them). Every field is `serde(default)` so an older or newer peer decodes.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CircuitDnsSummary {
+    /// Pooled median across every answering resolver, in nanos (the page
+    /// convention for latency); `None` without samples.
+    #[serde(default)]
+    pub p50_nanos: Option<u64>,
+    /// 50 × 10 ms bins (the wire `latency_bucket` convention); empty without
+    /// samples.
+    #[serde(default)]
+    pub histogram: Vec<u64>,
+    /// Total DNS samples pooled for the circuit (the histogram sum).
+    #[serde(default)]
+    pub samples: u64,
+    /// Top resolvers by sample count (capped server-side at 10).
+    #[serde(default)]
+    pub resolvers: Vec<DnsResolverRow>,
+}
+
+/// Maps the analytics layer's per-circuit DNS aggregates to the circuit-page
+/// payload. PURE. `None` when the row carries no DNS sample — the empty state
+/// stays `None` rather than a zeroed row.
+///
+/// Precedence: a row carries data when EITHER `dns_current_p50_nanos` or
+/// `dns_histogram` does. Producers fill the two fields together, so the `or`
+/// only matters for a partially populated row; reporting that row surfaces
+/// the inconsistency instead of silently dropping a measured p50. `samples` is
+/// the histogram sum and therefore reads 0 for a histogram-less row.
+pub(crate) fn dns_summary_from_row(row: &CircuitLiveRow) -> Option<CircuitDnsSummary> {
+    if row.dns_current_p50_nanos.is_none() && row.dns_histogram.is_empty() {
+        return None;
+    }
+    Some(CircuitDnsSummary {
+        p50_nanos: row.dns_current_p50_nanos,
+        samples: row.dns_histogram.iter().sum(),
+        histogram: row.dns_histogram.clone(),
+        resolvers: row
+            .dns_resolvers
+            .iter()
+            .map(|resolver| DnsResolverRow {
+                resolver_ip: resolver.resolver_ip.to_string(),
+                samples: resolver.samples,
+                median_us: resolver.median_us,
+            })
+            .collect(),
+    })
 }
 
 /// Server-side query for the live `Traffic Flows` table.
@@ -49,6 +136,22 @@ pub struct CircuitTrafficFlowsQuery {
     pub hide_small: bool,
     pub sort_column: String,
     pub sort_direction: String,
+}
+
+/// One live flow on a circuit tagged with whether it is isolated inside a
+/// Virtual Lane or served by the main Plan CAKE lane.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct CircuitLaneFlowRow {
+    pub virtual_lane: bool,
+    pub asn_id: u32,
+    pub asn_name: String,
+    pub protocol_name: String,
+    pub remote_ip: String,
+    pub subscriber_ip: String,
+    pub down_bps: u32,
+    pub up_bps: u32,
+    pub rtt_down_nanos: u64,
+    pub rtt_up_nanos: u64,
 }
 
 /// Compact server-side row for the live `Traffic Flows` table.
@@ -72,6 +175,8 @@ pub struct CircuitTrafficFlowRow {
     pub asn_name: String,
     pub asn_country: String,
     pub remote_ip: String,
+    #[serde(default)]
+    pub virtual_lane: bool,
     pub opacity: f64,
     pub sort_rate_bps: f64,
 }
@@ -148,6 +253,8 @@ struct CircuitFlowSnapshotRow {
     asn_country: String,
     protocol_name: String,
     remote_ip: String,
+    subscriber_ip: String,
+    virtual_lane: bool,
     down_bps: u32,
     up_bps: u32,
     bytes_sent_down: u64,
@@ -256,6 +363,8 @@ fn circuit_flow_snapshot_row_from_flow(
         asn_country: display.remote_asn_country.clone(),
         protocol_name: display.analysis.clone(),
         remote_ip: display.remote_ip.clone(),
+        subscriber_ip: String::new(),
+        virtual_lane: false,
         down_bps: display_rate.down,
         up_bps: display_rate.up,
         bytes_sent_down: flow.bytes_sent.down,
@@ -322,32 +431,66 @@ fn flow_snapshot_rows(circuit_id: &str) -> Vec<CircuitFlowSnapshotRow> {
     rows
 }
 
+/// `lqos-74t.219` fallback shared by the circuit flow readers: a catalog IP
+/// resolution wins; otherwise the bridge classifier slot maps through the
+/// broker's consistency-gated slot table. A hole/absent table returns `None`,
+/// so the row is dropped rather than mislabelled.
+fn resolve_flow_circuit(
+    device_circuit: Option<&str>,
+    slot: u64,
+    slot_circuits: &[Option<String>],
+) -> Option<String> {
+    device_circuit
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            slot_circuits
+                .get(usize::try_from(slot).ok()?)
+                .and_then(|name| name.clone())
+        })
+}
+
 /// 3a cluster-3 (rev 795 pin): the bridge active-flow rows for the circuit
 /// tabs. The subscriber IP resolves to the product circuit id via the catalog
-/// (the same IP join `join_by_circuit` performs); ASN/country/lat/lon ride the
-/// GeoTable join. The bridge wire is per-direction for BYTES; every
-/// direction-agnostic scalar fills the DOWN slot only (up honest-empty).
+/// (the same IP join `join_by_circuit` performs); tunnel-only circuits have no
+/// catalog IP, so the `lqos-74t.219` slot fallback (`FlowId.circuit_id` through
+/// the broker's consistency-gated slot table) is consulted only when IP
+/// resolution fails. ASN/country/lat/lon ride the GeoTable join. The bridge
+/// wire is per-direction for BYTES; every direction-agnostic scalar fills the
+/// DOWN slot only (up honest-empty).
 fn bridge_flow_snapshot_rows(circuit_id: &str) -> Vec<CircuitFlowSnapshotRow> {
     let snapshot = crate::bridge_analytics::snapshot();
     let requested_hash = hash_to_i64(circuit_id);
     let catalog = lqos_network_devices::network_devices_catalog();
+    let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
+    let virtual_lane_hashes = crate::bridge_analytics::acm_v2_member_hashes_for_circuit(circuit_id);
     snapshot
         .active_flows
         .iter()
         .filter_map(|flow| {
-            let (_, device) = catalog.device_longest_match_for_ip(
+            let device = catalog.device_longest_match_for_ip(
                 &lqos_utils::XdpIpAddress::from_ip(flow.id.subscriber_ip),
-            )?;
-            if hash_to_i64(&device.circuit_id) != requested_hash {
+            );
+            let device_circuit = device
+                .as_ref()
+                .map(|(_, device)| device.circuit_id.as_str());
+            let flow_circuit =
+                resolve_flow_circuit(device_circuit, flow.id.circuit_id, &slot_circuits)?;
+            if hash_to_i64(&flow_circuit) != requested_hash {
                 return None;
             }
             let class = crate::bridge_analytics::resolve_flow_class(flow.id.remote_ip);
-            let device_name = if device.device_name.trim().is_empty() {
-                "Unknown".to_string()
-            } else {
-                device.device_name.clone()
-            };
-            Some(bridge_row_from_flow(
+            let device_name = device
+                .as_ref()
+                .map(|(_, device)| {
+                    if device.device_name.trim().is_empty() {
+                        "Unknown".to_string()
+                    } else {
+                        device.device_name.clone()
+                    }
+                })
+                .unwrap_or_else(|| "Unknown".to_string());
+            let mut row = bridge_row_from_flow(
                 flow,
                 device_name,
                 &class,
@@ -356,7 +499,9 @@ fn bridge_flow_snapshot_rows(circuit_id: &str) -> Vec<CircuitFlowSnapshotRow> {
                     .flow_bytes_per_second_directional
                     .get(&flow.id)
                     .copied(),
-            ))
+            );
+            row.virtual_lane = virtual_lane_hashes.contains(&flow.id.flow_hash);
+            Some(row)
         })
         .collect()
 }
@@ -421,9 +566,12 @@ fn bridge_row_from_flow(
     } else {
         0.0
     };
-    let age_nanos = captured_at_millis
-        .saturating_sub(flow.last_seen_millis)
-        .saturating_mul(1_000_000);
+    // The bridge path returns the ACTIVE flow set: these rows are current by
+    // definition. The wire FlowRow.last_seen_millis is not populated for the
+    // tunnel/class rows (it is 0), which used to make the age huge, the opacity
+    // 0, and the Sankey's 10s window drop every row. Treat active rows as fresh.
+    let _ = captured_at_millis;
+    let age_nanos = 0;
     let asn_name = class
         .asn
         .map(crate::throughput_tracker::flow_data::get_asn_name_by_id)
@@ -442,6 +590,8 @@ fn bridge_row_from_flow(
         )
         .to_string(),
         remote_ip: flow.id.remote_ip.to_string(),
+        subscriber_ip: flow.id.subscriber_ip.to_string(),
+        virtual_lane: false,
         down_bps: down_bits.min(u32::MAX as u64) as u32,
         up_bps: up_bits.min(u32::MAX as u64) as u32,
         bytes_sent_down: down_bytes,
@@ -615,6 +765,7 @@ pub fn circuit_traffic_flows_page(query: &CircuitTrafficFlowsQuery) -> CircuitTr
             asn_name: row.asn_name,
             asn_country: row.asn_country,
             remote_ip: row.remote_ip,
+            virtual_lane: row.virtual_lane,
             opacity: row.opacity,
             sort_rate_bps: row.sort_rate_bps,
         })
@@ -625,6 +776,34 @@ pub fn circuit_traffic_flows_page(query: &CircuitTrafficFlowsQuery) -> CircuitTr
         total_rows,
         rows: paged,
     }
+}
+
+/// Returns up to 16 live flows for `circuit_id` tagged by lane (`Virtual Lane`
+/// members pinned first, then highest throughput) for the Queue Stats Virtual
+/// Lanes panel.
+pub fn circuit_lane_flows(circuit_id: &str) -> Vec<CircuitLaneFlowRow> {
+    const MAX_LANE_FLOWS: usize = 16;
+    let mut rows = flow_snapshot_rows(circuit_id);
+    rows.sort_by(|a, b| {
+        b.virtual_lane
+            .cmp(&a.virtual_lane)
+            .then_with(|| b.sort_rate_bps.total_cmp(&a.sort_rate_bps))
+    });
+    rows.into_iter()
+        .take(MAX_LANE_FLOWS)
+        .map(|row| CircuitLaneFlowRow {
+            virtual_lane: row.virtual_lane,
+            asn_id: row.asn_id,
+            asn_name: row.asn_name,
+            protocol_name: row.protocol_name,
+            remote_ip: row.remote_ip,
+            subscriber_ip: row.subscriber_ip,
+            down_bps: row.down_bps,
+            up_bps: row.up_bps,
+            rtt_down_nanos: row.rtt_down_nanos,
+            rtt_up_nanos: row.rtt_up_nanos,
+        })
+        .collect()
 }
 
 pub fn circuit_top_asns_data(query: &CircuitTopAsnsQuery) -> CircuitTopAsnsData {
@@ -783,7 +962,7 @@ mod tests {
         CircuitFlowSankeyRow, CircuitTopAsnsQuery, CircuitTrafficFlowsQuery,
         circuit_flow_counts, circuit_flow_sankey_rows, circuit_flow_snapshot_row_from_flow,
         circuit_top_asns_data, circuit_traffic_flows_page, flow_snapshot_rows, median_f32,
-        median_u64,
+        median_u64, resolve_flow_circuit,
     };
     use crate::test_support::{ActiveFlowSnapshotTestContext, active_flow_entry};
     use crate::throughput_tracker::flow_data::{
@@ -803,6 +982,29 @@ mod tests {
 
         let mut even = vec![40_u64, 10, 30, 20];
         assert_eq!(median_u64(&mut even), Some(25));
+    }
+
+    #[test]
+    fn flow_slot_fallback_joins_only_when_ip_fails() {
+        let slots = vec![None, None, Some("unit-1000".to_string())];
+        // IP resolution wins, even when a slot is present.
+        assert_eq!(
+            resolve_flow_circuit(Some("circuit-a"), 2, &slots),
+            Some("circuit-a".to_string())
+        );
+        // A tunnel-only row (no catalog IP) joins through the slot.
+        assert_eq!(
+            resolve_flow_circuit(None, 2, &slots),
+            Some("unit-1000".to_string())
+        );
+        // A blank catalog id counts as unresolved.
+        assert_eq!(
+            resolve_flow_circuit(Some("  "), 2, &slots),
+            Some("unit-1000".to_string())
+        );
+        // A hole/reserved slot or an absent table drops the row.
+        assert_eq!(resolve_flow_circuit(None, 7, &slots), None);
+        assert_eq!(resolve_flow_circuit(None, 2, &[]), None);
     }
 
     #[test]
@@ -1267,5 +1469,136 @@ mod bridge_active_flow_tests {
         assert_eq!(row.retransmit_down_pct, 0.0);
         assert_eq!(row.asn_id, 0);
         assert!(row.asn_name.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dns_summary_tests {
+    use super::*;
+    use crate::bridge_analytics::translate::{CircuitLiveRow, DnsResolverStat};
+    use std::net::IpAddr;
+
+    fn resolver(ip: &str) -> IpAddr {
+        ip.parse().expect("valid resolver ip")
+    }
+
+    fn row_with_dns() -> CircuitLiveRow {
+        let mut histogram = vec![0u64; 50];
+        histogram[1] = 2;
+        histogram[4] = 1;
+        CircuitLiveRow {
+            dns_current_p50_nanos: Some(25_000_000),
+            dns_histogram: histogram,
+            dns_resolvers: vec![
+                DnsResolverStat {
+                    resolver_ip: resolver("8.8.8.8"),
+                    samples: 2,
+                    median_us: 12_000,
+                },
+                DnsResolverStat {
+                    resolver_ip: resolver("1.1.1.1"),
+                    samples: 1,
+                    median_us: 51_000,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    fn circuit_summary(dns: Option<CircuitDnsSummary>) -> CircuitSummaryData {
+        CircuitSummaryData {
+            circuit_id: "circuit-42".to_string(),
+            bytes_per_second: DownUpOrder {
+                down: 1_000,
+                up: 500,
+            },
+            actual_bytes_per_second: DownUpOrder {
+                down: 1_200,
+                up: 600,
+            },
+            rtt_current_p50_nanos: DownUpOrder {
+                down: Some(2_000_000),
+                up: Some(2_000_000),
+            },
+            subscriber_rtt_nanos: Some(2_000_000),
+            internet_rtt_nanos: Some(2_000_000),
+            full_rtt_nanos: Some(4_000_000),
+            tcp_retransmit_sample: DownUpOrder {
+                down: TcpRetransmitSample::new(1, 100),
+                up: TcpRetransmitSample::new(1, 100),
+            },
+            qoo_score: None,
+            rtt_excluded: false,
+            acm_v2_enabled: false,
+            acm_override: None,
+            acm_effective_enabled: false,
+            acm_virtual_lane: None,
+            lane_flows: Vec::new(),
+            active_flow_count: 3,
+            active_asn_count: 0,
+            dns,
+        }
+    }
+
+    #[test]
+    fn empty_row_maps_to_no_dns_row() {
+        assert_eq!(dns_summary_from_row(&CircuitLiveRow::default()), None);
+    }
+
+    /// REV-T2: the p50 and the histogram are separate fields, so either one
+    /// means "has data". A histogram-less row keeps its p50 instead of being
+    /// silently mapped to `None`; `samples` stays the histogram sum (0).
+    #[test]
+    fn p50_without_a_histogram_is_reported_not_dropped() {
+        let row = CircuitLiveRow {
+            dns_current_p50_nanos: Some(7_000_000),
+            ..Default::default()
+        };
+        let summary = dns_summary_from_row(&row).expect("either field means data");
+        assert_eq!(summary.p50_nanos, Some(7_000_000));
+        assert!(summary.histogram.is_empty());
+        assert_eq!(summary.samples, 0, "the histogram sum, unchanged");
+        assert!(summary.resolvers.is_empty());
+    }
+
+    #[test]
+    fn populated_row_maps_aggregates_and_text_resolvers() {
+        let summary = dns_summary_from_row(&row_with_dns()).expect("row has samples");
+        assert_eq!(summary.p50_nanos, Some(25_000_000));
+        assert_eq!(summary.samples, 3, "the histogram sum is the sample count");
+        assert_eq!(summary.histogram.len(), 50);
+        assert_eq!(summary.resolvers.len(), 2, "resolvers stay distinct");
+        assert_eq!(summary.resolvers[0].resolver_ip, "8.8.8.8");
+        assert_eq!(summary.resolvers[0].samples, 2);
+        assert_eq!(summary.resolvers[0].median_us, 12_000);
+        assert_eq!(summary.resolvers[1].resolver_ip, "1.1.1.1");
+        assert_eq!(summary.resolvers[1].median_us, 51_000);
+    }
+
+    #[test]
+    fn circuit_summary_round_trips_with_dns() {
+        let with_dns = circuit_summary(dns_summary_from_row(&row_with_dns()));
+        let encoded = serde_cbor::to_vec(&with_dns).expect("summary encodes");
+        let decoded: CircuitSummaryData =
+            serde_cbor::from_slice(&encoded).expect("summary decodes");
+        assert_eq!(decoded, with_dns);
+    }
+
+    #[test]
+    fn circuit_summary_decodes_when_the_dns_key_is_absent() {
+        // An older producer omits `dns` entirely; `serde(default)` keeps the
+        // payload decodable and the field reads as "no DNS data".
+        let legacy = circuit_summary(None);
+        let value = serde_cbor::value::to_value(&legacy).expect("summary to CBOR value");
+        let serde_cbor::Value::Map(mut map) = value else {
+            panic!("CircuitSummaryData encodes as a CBOR map");
+        };
+        map.remove(&serde_cbor::Value::Text("dns".to_string()));
+        let decoded: CircuitSummaryData =
+            serde_cbor::value::from_value(serde_cbor::Value::Map(map))
+                .expect("summary decodes without the dns key");
+        assert_eq!(decoded.dns, None);
+        assert_eq!(decoded.circuit_id, legacy.circuit_id);
+        assert_eq!(decoded.bytes_per_second, legacy.bytes_per_second);
     }
 }

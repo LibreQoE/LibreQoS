@@ -3,7 +3,7 @@
 // recent publish outcomes, and the reload action. No bridge restart action —
 // the control plane quarantines and converges automatically.
 import {get_ws_client} from "./pubsub/ws";
-import {formatDateTime, formatTime} from "./i18n/format.js";
+import {formatDateTime, formatNumber, formatTime} from "./i18n/format.js";
 import {t, tHtml, tn} from "./i18n/index.js";
 
 const wsClient = get_ws_client();
@@ -153,7 +153,39 @@ function renderConvergence(snapshot) {
     }
 }
 
+/**
+ * Issue #339 U4: the operator block list's traffic view, per direction.
+ *
+ * The same counters mean different things in the two postures — dropped traffic
+ * when enforcing, a would-drop shadow when observing — so the note names the
+ * posture and the table never presents a shadow count as a drop. A bridge that
+ * predates the field sends no `block_list`: it reads zero and the note says the
+ * counters are unavailable, rather than inventing a mode.
+ */
+function renderBlockList(report) {
+    const block = report?.block_list;
+    const download = block?.download || {};
+    const upload = block?.upload || {};
+    setText("bridgePageBlockDownloadPackets", formatNumber(download.packets ?? 0));
+    setText("bridgePageBlockDownloadBytes", formatNumber(download.bytes ?? 0));
+    setText("bridgePageBlockUploadPackets", formatNumber(upload.packets ?? 0));
+    setText("bridgePageBlockUploadBytes", formatNumber(upload.bytes ?? 0));
+    // translatable: false — "enforce"/"observe" are the bridge's wire tokens,
+    // compared here; the operator-facing sentences are catalog keys
+    switch (block?.mode) {
+    case "enforce":
+        setText("bridgePageBlockNote", t("bridge.page.block_mode_enforce"));
+        break;
+    case "observe":
+        setText("bridgePageBlockNote", t("bridge.page.block_mode_observe"));
+        break;
+    default:
+        setText("bridgePageBlockNote", t("bridge.page.block_mode_unknown"));
+    }
+}
+
 function renderHealth(health) {
+    renderBlockList(health?.report);
     if (!health) {
         setText("bridgePageService", t("bridge.page.not_configured"));
         setText("bridgePageServiceNote", t("bridge.page.no_bridge"));

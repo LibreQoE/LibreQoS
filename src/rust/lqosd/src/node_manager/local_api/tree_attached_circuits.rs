@@ -1,7 +1,7 @@
-use crate::node_manager::local_api::ethernet_caps::{EthernetCapBadge, ethernet_cap_badge_map};
 use crate::shaped_devices_tracker::circuit_live::fresh_circuit_live_snapshot;
 use crate::shaped_devices_tracker::effective_parent_for_circuit;
 use fxhash::{FxHashMap, FxHashSet};
+use lqos_api::api::{EthernetCapBadge, ethernet_cap_badge_map};
 use lqos_config::ShapedDevice;
 use lqos_utils::normalize_circuit_id_key;
 use lqos_utils::units::{DownUpOrder, TcpRetransmitSample};

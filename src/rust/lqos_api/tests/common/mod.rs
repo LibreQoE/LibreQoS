@@ -99,16 +99,76 @@ fn reset_shaped_devices_at(path: &Path) {
 }
 
 /// The mount's state with the daemon's handles stubbed: a fixed topology
-/// section, a fixed CPU/RAM sample and an empty circuit directory. The mount
-/// owns none of these, so a test supplies them instead of starting a sampler.
+/// section, a fixed CPU/RAM sample, an empty circuit directory and an
+/// explicitly unstarted AP-polling status. The mount owns none of these, so a
+/// test supplies them instead of starting a sampler or a poller.
 pub fn api_state() -> std::sync::Arc<lqos_api::api::ApiState> {
+    api_state_from(ap_polling_stub, empty_identify_inventory)
+}
+
+/// [`api_state`] with the AP-polling handle under the test's control.
+///
+/// The daemon hands `/api/v3/ap_polling` one function that assembles its
+/// snapshot; a contract test supplies its own so each document shape is
+/// exercised without starting a poller or reading a config.
+pub fn api_state_with_ap_polling(
+    ap_polling: fn() -> lqos_api::api::ApPollingResponse,
+) -> std::sync::Arc<lqos_api::api::ApiState> {
+    api_state_from(ap_polling, empty_identify_inventory)
+}
+
+/// [`api_state`] with the `/identify` inventory under the test's control.
+///
+/// The daemon hands the mount one function that reads its catalog and the
+/// operator view; a contract test supplies its own so a ranking is exercised
+/// without a CSV, an artifact or a running node — including the failure arm a
+/// real unreadable inventory would take.
+pub fn api_state_with_identify_inventory(
+    inventory: fn() -> Result<lqos_api::api::IdentifyInventory, String>,
+) -> std::sync::Arc<lqos_api::api::ApiState> {
+    api_state_from(ap_polling_stub, inventory)
+}
+
+fn api_state_from(
+    ap_polling: fn() -> lqos_api::api::ApPollingResponse,
+    inventory: fn() -> Result<lqos_api::api::IdentifyInventory, String>,
+) -> std::sync::Arc<lqos_api::api::ApiState> {
     static TOPOLOGY: OnceLock<Option<lqos_api::api::CpuTopologySection>> = OnceLock::new();
     TOPOLOGY.get_or_init(|| {
         Some(lqos_api::api::CpuTopologySection::unavailable(
             "test_stub_topology",
         ))
     });
-    lqos_api::api::ApiState::new(&TOPOLOGY, system_usage, circuit_names)
+    lqos_api::api::ApiState::new(
+        &TOPOLOGY,
+        system_usage,
+        circuit_names,
+        ap_polling,
+        inventory,
+    )
+}
+
+/// The default identify inventory: a node whose catalog and operator view have
+/// not loaded yet.
+fn empty_identify_inventory() -> Result<lqos_api::api::IdentifyInventory, String> {
+    Ok(lqos_api::api::IdentifyInventory {
+        circuits: std::sync::Arc::new(lqos_config::ConfigShapedDevices::default()),
+        sites: Vec::new(),
+    })
+}
+
+/// The default AP-polling answer: the poller store was never installed.
+fn ap_polling_stub() -> lqos_api::api::ApPollingResponse {
+    lqos_api::api::ApPollingResponse {
+        state: "unavailable".to_string(),
+        unavailable_reasons: vec!["ap_polling_not_started".to_string()],
+        service_state: None,
+        interval_s: None,
+        failures_before_alert: None,
+        last_sweep_at: None,
+        devices: None,
+        aggregate: None,
+    }
 }
 
 fn system_usage() -> lqos_api::api::SystemUsageSnapshot {

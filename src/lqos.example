@@ -62,6 +62,26 @@ uisp_reporting_interval_seconds = 300
 ignore_subnets = ["192.168.0.0/16"]
 allow_subnets = [ "172.16.0.0/12", "10.0.0.0/8", "100.64.0.0/10"]
 
+# OAuth 2.1 authorization for the MCP endpoint at /api/v3/mcp. An MCP client
+# discovers the flow from /.well-known/oauth-protected-resource/api/v3/mcp.
+# Off unless this table is present: without it, /api/v3/mcp accepts only a local
+# API key and every /.well-known/oauth-* and /oauth/mcp/* path answers 404.
+# Tokens are held in memory, so restarting lqosd ends them and the MCP client
+# authorizes again.
+# public_url MUST be the origin your MCP client reaches this node on: scheme,
+# host and port, with no path and no trailing slash. It is the OAuth issuer and
+# the resource identifier ({public_url}/api/v3/mcp); a request's Host header is
+# never used for either. It is also what the consent form compares its origin
+# against, so it must match the address in the browser's location bar (the
+# https:// address when TLS is enabled).
+# redirect_uris are the exact callback URIs the MCP client uses. Client
+# identifiers are any non-empty string; these callbacks are the only thing a
+# client has to be configured with, and a request naming any other redirect is
+# refused.
+#[mcp_oauth]
+#public_url = "https://qos.example.com"
+#redirect_uris = ["http://127.0.0.1:7777/callback"]
+
 [flows]
 # You need to change the netflow_port, netflow_ip to your receiver (and uncomment them), and netflow_version must be either 5 (IPv4 only, faster) or 9 (IPv6 and 4, much larger packets)
 netflow_enabled = false

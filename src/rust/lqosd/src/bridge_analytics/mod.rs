@@ -46,6 +46,18 @@ pub(crate) mod lts2_flow_export;
 /// The flow-completion feed consumer (`lqos-74t.2.x`): a dedicated drain
 /// thread over the bridge's completion ring + the durable `(epoch, seq)` cursor.
 pub(crate) mod completion_consumer;
+/// Cold-path 1 Hz Virtual Lanes rolling analytics tracker (24h impact + uPlot history).
+pub mod virtual_lanes_tracker;
+/// Cold-path 1 Hz Shaping Impact rolling analytics tracker.
+pub mod impact_tracker;
+
+pub use impact_tracker::{
+    ImpactHistoryPoint, ImpactSummaryData, impact_history, impact_summary_snapshot,
+};
+pub use virtual_lanes_tracker::{
+    VirtualLaneHistoryPoint, VirtualLanesImpactSummary, VirtualLanesTrackerSnapshot,
+    virtual_lanes_history, virtual_lanes_impact_snapshot,
+};
 
 use crate::node_manager::local_api::network_tree_lite::NetworkTreeLiteNode;
 use crate::system_stats::SystemStats;
@@ -105,7 +117,7 @@ pub struct BridgeStatsSnapshot {
     /// field instead of comparing the bridge value with wall-clock time.
     /// `None` before the first successful poll (and after a cache reset).
     pub received_at: Option<std::time::Instant>,
-    /// Bridge-internal numeric ids seen this poll (diagnostics).
+    /// Bridge-internal slot-table indices seen this poll (diagnostics).
     pub host_rows: usize,
     /// Per-IP interval rates (T2a device-level join + flow counts).
     pub by_ip: FxHashMap<IpAddr, IpLiveRow>,
@@ -167,11 +179,20 @@ pub struct BridgeStatsSnapshot {
     /// non-6/17/1 transports are counted in the all-protocol pps fold but not
     /// bucketed here, so their sum is a lower bound on that fold.
     pub protocol_packets_per_second: ProtocolPacketRates,
+    /// Network-wide DNS resolution aggregates for this poll (every shaped
+    /// host row pooled): the 50 × 10 ms histogram, the sample count, the
+    /// pooled p50/p90, and the top answering resolvers. Empty/`None` on a poll
+    /// with no DNS sample — never zeroed latency.
+    pub dns: translate::NetworkDnsSummary,
 }
 
 /// Per-IP live rates for one poll interval (T2a).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct IpLiveRow {
+    /// The bridge classifier slot (`HostId.circuit_id`) for this IP row.
+    /// `lqos-74t.219` follow-up: the readers fall back to this when the
+    /// shaped-devices catalog IP lookup misses (tunnel-only circuits).
+    pub slot: u64,
     pub bytes_per_second: DownUpOrder<u64>,
     pub shaped_bytes_per_second: DownUpOrder<u64>,
     /// K2 slice 2 §7: per-direction ENQUEUED packets per second (the
@@ -344,6 +365,77 @@ fn apply_live_fields_lite(view: &TreeLiveView, idx: usize, node: &mut NetworkTre
 
 pub(crate) static CACHE: Lazy<ArcSwap<BridgeStatsSnapshot>> =
     Lazy::new(|| ArcSwap::new(Arc::new(BridgeStatsSnapshot::default())));
+
+/// Resolved global ACM v2 snapshot (active virtual lanes + shared AP/OLT nodes),
+/// stored lock-free alongside `CACHE` on every bridge poll (`None` when ACM v2 is off).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcmV2ResolvedLane {
+    pub bridge_circuit_id: u64,
+    pub circuit_id: String,
+    pub circuit_name: String,
+    pub parent_node: String,
+    pub reason: String,
+    pub lane: lqos_bus::AcmVirtualLaneSample,
+    pub member_flow_hashes: Vec<u64>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcmV2ResolvedSharedNode {
+    pub node_id: u32,
+    pub node_name: String,
+    pub signals: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcmV2ResolvedSnapshot {
+    pub enabled: bool,
+    pub tracked_dirs: u32,
+    pub monitored_circuits: usize,
+    pub shared_node_signals: u64,
+    pub active_lanes: Vec<AcmV2ResolvedLane>,
+    pub shared_nodes: Vec<AcmV2ResolvedSharedNode>,
+}
+
+pub(crate) static ACM_V2_CACHE: Lazy<ArcSwap<Option<AcmV2ResolvedSnapshot>>> =
+    Lazy::new(|| ArcSwap::new(Arc::new(None)));
+
+/// Reads the latest lock-free ACM v2 global snapshot (`None` when ACM v2 is off).
+pub fn acm_v2_snapshot() -> Arc<Option<AcmV2ResolvedSnapshot>> {
+    ACM_V2_CACHE.load_full()
+}
+
+/// Returns the current number of active Virtual Lanes from the lock-free snapshot.
+pub fn active_virtual_lanes_count() -> usize {
+    ACM_V2_CACHE
+        .load()
+        .as_ref()
+        .as_ref()
+        .map_or(0, |snap| snap.active_lanes.len())
+}
+
+/// Returns the set of active Virtual Lane `flow_hash`es for `circuit_id` (empty when no lane is active).
+pub fn acm_v2_member_hashes_for_circuit(circuit_id: &str) -> FxHashSet<u64> {
+    let snap = ACM_V2_CACHE.load();
+    let Some(ref resolved) = **snap else {
+        return FxHashSet::default();
+    };
+    let mut out = FxHashSet::default();
+    for lane in &resolved.active_lanes {
+        if lane.circuit_id == circuit_id {
+            out.extend(lane.member_flow_hashes.iter().copied());
+        }
+    }
+    out
+}
+
+/// Serializes every test that swaps the process-global [`CACHE`], across
+/// modules: the poll tests here and the snapshot-reader tests in
+/// `node_manager` / the ws tickers. Test-only; in production the poll actor is
+/// the one writer.
+#[cfg(test)]
+pub(crate) static CACHE_TEST_LOCK: Lazy<std::sync::Mutex<()>> =
+    Lazy::new(|| std::sync::Mutex::new(()));
+
 /// Set once the E2 stats actor owns the live series for this process.
 ///
 /// An `AtomicBool` rather than a `OnceLock` so the mode can be SCOPED in tests:
@@ -472,11 +564,15 @@ pub(crate) struct CircuitDeviceRates {
 
 pub(crate) fn circuit_device_delivered_rates(
     by_ip: &FxHashMap<IpAddr, IpLiveRow>,
+    by_circuit_id: &FxHashMap<String, translate::CircuitLiveRow>,
     catalog: &lqos_network_devices::NetworkDevicesCatalog,
     circuit_hash: i64,
 ) -> FxHashMap<i64, CircuitDeviceRates> {
     let mut out: FxHashMap<i64, CircuitDeviceRates> = FxHashMap::default();
     for (ip, row) in by_ip {
+        if ip.is_unspecified() {
+            continue;
+        }
         let Some((_, device)) =
             catalog.device_longest_match_for_ip(&lqos_utils::XdpIpAddress::from_ip(*ip))
         else {
@@ -491,6 +587,43 @@ pub(crate) fn circuit_device_delivered_rates(
         entry.tcp_retries += DownUpOrder::new(row.tcp_retransmits, 0);
         if let Some(nanos) = row.rtt_current_p50_nanos {
             entry.rtts.push(nanos as f32 / 1_000_000.0);
+        }
+    }
+    // Single-device IP-less (tunnel) circuits have no catalog IP to match
+    // against `by_ip`; when there is exactly one device in the circuit, its
+    // live circuit row is its exact per-device rate. Multi-device tunnel
+    // circuits stay empty rather than duplicating the aggregate.
+    if out.is_empty() {
+        let mut circuit_devices = catalog
+            .iter_all_devices()
+            .filter(|dev| dev.circuit_hash == circuit_hash);
+        if let (Some(only_device), None) = (circuit_devices.next(), circuit_devices.next())
+            && only_device.ipv4.is_empty()
+            && only_device.ipv6.is_empty()
+            && let Some(row) = by_circuit_id.get(&only_device.circuit_id)
+        {
+            let mut rtts = Vec::new();
+            if let Some(nanos) = row.rtt_current_p50_nanos.down {
+                rtts.push(nanos as f32 / 1_000_000.0);
+            }
+            if let Some(nanos) = row.rtt_current_p50_nanos.up {
+                rtts.push(nanos as f32 / 1_000_000.0);
+            }
+            out.insert(
+                only_device.device_hash,
+                CircuitDeviceRates {
+                    bytes: row.shaped_bytes_per_second,
+                    tcp_packets: DownUpOrder::new(
+                        row.tcp_retransmit_sample.down.packets.get(),
+                        row.tcp_retransmit_sample.up.packets.get(),
+                    ),
+                    tcp_retries: DownUpOrder::new(
+                        row.tcp_retransmit_sample.down.retransmits.get(),
+                        row.tcp_retransmit_sample.up.retransmits.get(),
+                    ),
+                    rtts,
+                },
+            );
         }
     }
     out
@@ -1288,6 +1421,100 @@ fn raw_queue_stale_floor_ms() -> u64 {
         .clamp(500, 60_000)
 }
 
+/// ACM Phase-0: bridge detector row -> the bus/UI view. The bridge field is
+/// additive; `None` (detector off / no telemetry) stays `None` (never zeros).
+fn acm_class(class: analytics_ipc::AcmClassification) -> lqos_bus::AcmClass {
+    use analytics_ipc::AcmClassification as From;
+    match class {
+        From::Local => lqos_bus::AcmClass::Local,
+        From::Shared => lqos_bus::AcmClass::Shared,
+        From::Ambiguous => lqos_bus::AcmClass::Ambiguous,
+        From::AppLimited => lqos_bus::AcmClass::AppLimited,
+        From::OwnQueue => lqos_bus::AcmClass::OwnQueue,
+        From::Unclassified => lqos_bus::AcmClass::Unclassified,
+    }
+}
+
+fn acm_direction(row: &analytics_ipc::AcmDirectionRow) -> lqos_bus::AcmDirectionSample {
+    lqos_bus::AcmDirectionSample {
+        class: acm_class(row.class),
+        samples: row.samples,
+        flows: row.flows,
+        inflated_flows: row.inflated_flows,
+        base_rtt_us: row.base_rtt_us,
+        p50_rtt_us: row.p50_rtt_us,
+        p90_rtt_us: row.p90_rtt_us,
+        fastest_flow_p50_us: row.fastest_flow_p50_us,
+        slowest_flow_p50_us: row.slowest_flow_p50_us,
+        fastest_flow_bps: row.fastest_flow_bps,
+        slowest_flow_bps: row.slowest_flow_bps,
+        local_sojourn_p99_us: row.local_sojourn_p99_us,
+        delivered_bytes: row.delivered_bytes,
+        offered_bytes: row.offered_bytes,
+        delivered_bps: row.delivered_bps,
+        offered_bps: row.offered_bps,
+        retransmits: row.retransmits,
+        cake_active_flows: row.cake_active_flows,
+        flow_buckets: row.flow_buckets,
+        way_directs: row.way_directs,
+        way_hits: row.way_hits,
+        way_misses: row.way_misses,
+        way_collisions: row.way_collisions,
+        leaf_memory_bytes: row.leaf_memory_bytes,
+    }
+}
+
+fn acm_virtual_lane_state(
+    state: analytics_ipc::AcmVirtualLaneState,
+) -> lqos_bus::AcmVirtualLaneState {
+    use analytics_ipc::AcmVirtualLaneState as From;
+    match state {
+        From::Entry => lqos_bus::AcmVirtualLaneState::Entry,
+        From::Drain => lqos_bus::AcmVirtualLaneState::Drain,
+        From::Hold => lqos_bus::AcmVirtualLaneState::Hold,
+        From::Probe => lqos_bus::AcmVirtualLaneState::Probe,
+        From::BlindHold => lqos_bus::AcmVirtualLaneState::BlindHold,
+        From::Dissolving => lqos_bus::AcmVirtualLaneState::Dissolving,
+    }
+}
+
+fn acm_virtual_lane(row: &analytics_ipc::AcmVirtualLaneRow) -> lqos_bus::AcmVirtualLaneSample {
+    lqos_bus::AcmVirtualLaneSample {
+        lane_epoch: row.lane_epoch,
+        state: acm_virtual_lane_state(row.state),
+        lane_rate_bps: row.lane_rate_bps,
+        plan_rate_bps: row.plan_rate_bps,
+        achieved_bps: row.achieved_bps,
+        base_rtt_us: row.base_rtt_us,
+        delta_rtt_us: row.delta_rtt_us,
+        member_flows: row.member_flows,
+        member_ipv6_hosts: row.member_ipv6_hosts,
+        queued_pkts: row.queued_pkts,
+        aqm_marks: row.aqm_marks,
+        aqm_drops: row.aqm_drops,
+        overflow_drops: row.overflow_drops,
+        deq_bytes: row.deq_bytes,
+        drain_pulses: row.drain_pulses,
+        probe_steps: row.probe_steps,
+    }
+}
+
+fn acm_circuit(row: &analytics_ipc::AcmCircuitRow) -> lqos_bus::AcmCircuitSample {
+    lqos_bus::AcmCircuitSample {
+        class: acm_class(row.class),
+        confidence: row.confidence,
+        download: acm_direction(&row.download),
+        upload: acm_direction(&row.upload),
+        virtual_lane: row.virtual_lane.as_ref().map(acm_virtual_lane),
+    }
+}
+
+/// The bus/UI view of one circuit's bridge ACM row (`None` when the detector
+/// is off or the bridge attached no row).
+pub(crate) fn acm_sample(row: &QdiscDetailRow) -> Option<lqos_bus::AcmCircuitSample> {
+    row.acm.as_deref().map(acm_circuit)
+}
+
 fn raw_queue_direction(row: &analytics_ipc::QdiscDirectionRow) -> QueueSampleDirection {
     // The bridge wire carries cumulative sent bytes only per CAKE tin; a
     // non-CAKE direction has no cumulative counters (never a fake zero).
@@ -1390,6 +1617,7 @@ pub fn raw_queue_snapshot(circuit_id: &str) -> Option<QueueStoreTransit> {
         }),
         history_len: 0,
         watch_expires_at_unix_ms: None,
+        acm: entry.row.acm.as_deref().map(acm_circuit),
     })
 }
 
@@ -1545,6 +1773,8 @@ fn refresh_queue_stats(socket: &Path) {
     slots.sort_unstable();
     let mut per_circuit: Vec<(i64, DownUpOrder<u64>, DownUpOrder<u64>)> =
         Vec::with_capacity(slots.len());
+    let mut impact_qdisc_rows: Vec<(String, analytics_ipc::QdiscDetailRow)> =
+        Vec::with_capacity(slots.len());
     let mut counts = QueueCounts::default();
     let mut failed = false;
     // §lqos-74t.8.1 LIVE-GAP localizer (env-gated, diagnostic-only): the raw
@@ -1588,13 +1818,14 @@ fn refresh_queue_stats(socket: &Path) {
                 let received_at = Instant::now();
                 let mut to_cache: Vec<(String, Arc<RawQueueEntry>)> = Vec::new();
                 for row in &reply.rows {
-                    if let Some(circuit_id) = slot_to_circuit.get(&row.slot_id)
-                        && interested.contains(circuit_id)
-                    {
-                        to_cache.push((
-                            circuit_id.clone(),
-                            raw_queue_entry(row, &reply, received_at),
-                        ));
+                    if let Some(circuit_id) = slot_to_circuit.get(&row.slot_id) {
+                        impact_qdisc_rows.push((circuit_id.clone(), row.clone()));
+                        if interested.contains(circuit_id) {
+                            to_cache.push((
+                                circuit_id.clone(),
+                                raw_queue_entry(row, &reply, received_at),
+                            ));
+                        }
                     }
                 }
                 if !to_cache.is_empty() {
@@ -1614,7 +1845,82 @@ fn refresh_queue_stats(socket: &Path) {
     let live: FxHashSet<String> = slot_to_circuit.values().cloned().collect();
     RAW_QUEUE_CACHE.lock().retain_live(&live);
     ALL_QUEUE_SUMMARY.update(per_circuit, counts);
-    set_queue_stats_stale(failed || read_empty);
+    let q_stale = failed || read_empty;
+    set_queue_stats_stale(q_stale);
+
+    // Fold 1 Hz Shaping Impact summary + history (cold path, zero hot-path overhead).
+    {
+        let now_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cfg = lqos_config::load_config().ok();
+        let observe_mode = cfg
+            .as_ref()
+            .is_some_and(|c| c.queues.queue_mode.is_observe());
+        let virtual_lanes_enabled = cfg
+            .as_ref()
+            .is_some_and(|c| c.tuning.virtual_lanes_enabled);
+        let stormguard_enabled = cfg
+            .as_ref()
+            .and_then(|c| c.stormguard.as_ref())
+            .is_some_and(|sg| sg.enabled);
+        let (eth_summary, eth_capped_ids) =
+            crate::node_manager::local_api::ethernet_caps::ethernet_caps_impact_summary();
+
+        let mut circuit_meta: FxHashMap<String, impact_tracker::CircuitMeta> = FxHashMap::default();
+        for dev in lqos_network_devices::shaped_devices_catalog().iter_devices() {
+            let plan_down_bps = (dev.download_max_mbps.max(0.0) * 1_000_000.0) as u64;
+            let eth_capped =
+                eth_capped_ids.contains(&lqos_utils::normalize_circuit_id_key(&dev.circuit_id));
+            circuit_meta
+                .entry(dev.circuit_id.clone())
+                .or_insert_with(|| impact_tracker::CircuitMeta {
+                    circuit_name: dev.circuit_name.clone(),
+                    parent_node: dev.parent_node.clone(),
+                    plan_down_bps,
+                    ethernet_capped: eth_capped,
+                });
+        }
+        for dyn_c in lqos_network_devices::dynamic_circuits_snapshot().iter() {
+            let plan_down_bps = (dyn_c.shaped.download_max_mbps.max(0.0) * 1_000_000.0) as u64;
+            let eth_capped = eth_capped_ids
+                .contains(&lqos_utils::normalize_circuit_id_key(&dyn_c.shaped.circuit_id));
+            circuit_meta
+                .entry(dyn_c.shaped.circuit_id.clone())
+                .or_insert_with(|| impact_tracker::CircuitMeta {
+                    circuit_name: dyn_c.shaped.circuit_name.clone(),
+                    parent_node: dyn_c.shaped.parent_node.clone(),
+                    plan_down_bps,
+                    ethernet_capped: eth_capped,
+                });
+        }
+
+        let qoo_snap = circuit_qoo_snapshot();
+        let acm_snap = acm_v2_snapshot();
+        let vl_snap = virtual_lanes_impact_snapshot();
+        let sg_entries = lqos_stormguard::STORMGUARD_DEBUG.lock().clone();
+        let row_refs: Vec<(String, &analytics_ipc::QdiscDetailRow)> = impact_qdisc_rows
+            .iter()
+            .map(|(cid, row)| (cid.clone(), row))
+            .collect();
+
+        impact_tracker::record_impact_tick(&impact_tracker::ImpactFoldInput {
+            now_unix_secs,
+            observe_mode,
+            stale: q_stale || snapshot.stale,
+            qdisc_rows: &row_refs,
+            bridge_snapshot: &snapshot,
+            qoo_snapshot: qoo_snap.as_deref(),
+            acm_v2_snapshot: acm_snap.as_ref().as_ref(),
+            vl_tracker: &vl_snap,
+            virtual_lanes_enabled,
+            circuit_meta: &circuit_meta,
+            stormguard_entries: &sg_entries,
+            stormguard_enabled,
+            ethernet_caps: eth_summary,
+        });
+    }
     if trace {
         let (
             raw_drop_down_delta,
@@ -1661,6 +1967,126 @@ fn refresh_queue_stats(socket: &Path) {
     }
 }
 
+static LAST_SENT_ACM_OVERRIDES: Lazy<
+    parking_lot::Mutex<Option<(bool, Vec<analytics_ipc::AcmCircuitOverrideEntry>)>>,
+> = Lazy::new(|| parking_lot::Mutex::new(None));
+
+fn resolve_acm_override_entries_with_state(
+    joined: &FxHashMap<String, CircuitLiveRow>,
+    overrides: &std::collections::BTreeMap<String, bool>,
+    load_failed: bool,
+) -> Vec<analytics_ipc::AcmCircuitOverrideEntry> {
+    let mut entries: Vec<analytics_ipc::AcmCircuitOverrideEntry> = if load_failed {
+        // Fail-closed: if `lqos_overrides.json` failed to load on startup, explicitly
+        // exclude every active bridge circuit rather than letting prior `Some(false)`
+        // exclusions silently fail open under fleet-wide mode.
+        joined
+            .values()
+            .filter_map(|row| {
+                if row.bridge_circuit_id == 0 {
+                    return None;
+                }
+                Some(analytics_ipc::AcmCircuitOverrideEntry {
+                    slot_id: row.bridge_circuit_id,
+                    enabled: false,
+                })
+            })
+            .collect()
+    } else {
+        overrides
+            .iter()
+            .filter_map(|(circuit_id, &enabled)| {
+                let row = joined.get(circuit_id)?;
+                if row.bridge_circuit_id == 0 {
+                    return None;
+                }
+                Some(analytics_ipc::AcmCircuitOverrideEntry {
+                    slot_id: row.bridge_circuit_id,
+                    enabled,
+                })
+            })
+            .collect()
+    };
+    entries.sort_unstable_by_key(|entry| entry.slot_id);
+    entries.dedup_by_key(|entry| entry.slot_id);
+    if entries.len() > analytics_ipc::MAX_ACM_OVERRIDE_ENTRIES {
+        if load_failed {
+            tracing::error!(
+                total = entries.len(),
+                cap = analytics_ipc::MAX_ACM_OVERRIDE_ENTRIES,
+                "Virtual Lanes fail-closed exclusion count exceeds IPC table capacity; repair lqos_overrides.json immediately"
+            );
+        }
+        entries.truncate(analytics_ipc::MAX_ACM_OVERRIDE_ENTRIES);
+    }
+    entries
+}
+
+fn resolve_acm_override_entries(
+    joined: &FxHashMap<String, CircuitLiveRow>,
+) -> Vec<analytics_ipc::AcmCircuitOverrideEntry> {
+    let overrides = crate::acm_overrides::all_overrides();
+    let load_failed = crate::acm_overrides::is_load_failed();
+    resolve_acm_override_entries_with_state(joined, &overrides, load_failed)
+}
+
+/// Pushes persisted per-circuit ACM v2 overrides and the live global
+/// `[tuning].virtual_lanes_enabled` flag from `lqos.conf` to the bridge over
+/// `analytics_ipc::SetAcmOverrides` whenever either changes (or on reconnect
+/// after a failed poll). Steady state with unchanged config incurs zero IPC traffic.
+fn sync_acm_overrides_to_bridge(
+    socket: &Path,
+    joined: &FxHashMap<String, CircuitLiveRow>,
+) {
+    if !is_active() {
+        return;
+    }
+    let entries = resolve_acm_override_entries(joined);
+    // Fail-closed: if `lqos_overrides.json` failed to load on boot, also force
+    // fleet-wide default to `false` so no excluded circuit can fail open.
+    let default_enabled = if crate::acm_overrides::is_load_failed() {
+        false
+    } else {
+        lqos_config::load_config()
+            .map(|c| c.tuning.virtual_lanes_enabled)
+            .unwrap_or(false)
+    };
+    {
+        let mut last = LAST_SENT_ACM_OVERRIDES.lock();
+        match last.as_ref() {
+            Some((prev_default, prev_entries))
+                if *prev_default == default_enabled && *prev_entries == entries =>
+            {
+                return;
+            }
+            None if !default_enabled && entries.is_empty() => {
+                *last = Some((false, entries));
+                return;
+            }
+            _ => {}
+        }
+    }
+    match analytics_ipc::connect_acm_overrides_with_default(
+        socket,
+        &entries,
+        Some(default_enabled),
+    ) {
+        Ok(ack) => {
+            debug!(
+                applied = ack.applied,
+                sent = entries.len(),
+                default_enabled,
+                "Synced Virtual Lanes (ACM v2) global policy and per-circuit overrides to bridge"
+            );
+            *LAST_SENT_ACM_OVERRIDES.lock() = Some((default_enabled, entries));
+        }
+        Err(error) => {
+            debug!("Failed to sync ACM v2 overrides to bridge ({error:?}); will retry");
+            *LAST_SENT_ACM_OVERRIDES.lock() = None;
+        }
+    }
+}
+
 /// K2 slice 1: the top-level counter seed for per-poll differencing.
 #[derive(Clone, Copy, Debug, Default)]
 struct TopTotals {
@@ -1694,6 +2120,11 @@ struct CircuitRateMemory {
 /// every activity window would call it freshly active. The carried row's age
 /// therefore grows by the wall time since that last fresh poll (`captured -
 /// seen_at`), which keeps it an honest AGE for as long as the row is retained.
+///
+/// DNS fields are CLEARED, not aged: a DNS sample is a per-poll instantaneous
+/// value with no timestamp of its own, so carrying it would serve a stale
+/// measurement as current. A carried row therefore reports "no DNS data" until
+/// the circuit produces a fresh row (the same honesty rule as the empty state).
 fn carry_last_good_rows(
     joined: &mut FxHashMap<String, CircuitLiveRow>,
     remembered: &FxHashMap<String, (CircuitLiveRow, u64)>,
@@ -1709,6 +2140,9 @@ fn carry_last_good_rows(
         carried_row.last_seen_nanos = carried_row
             .last_seen_nanos
             .saturating_add(idle_millis.saturating_mul(1_000_000));
+        carried_row.dns_current_p50_nanos = None;
+        carried_row.dns_histogram.clear();
+        carried_row.dns_resolvers.clear();
         joined.insert(circuit_id.clone(), carried_row);
         carried.insert(circuit_id.clone());
     }
@@ -2048,7 +2482,15 @@ fn poll_and_store_with(
             // per-circuit temporal heatmap (own differencing) and publish the
             // immutable view. The stale path below folds NOTHING (last-good
             // stays published), matching the flow-history discipline.
-            heatmap.fold_tick(captured, &next.hosts, resolve_host);
+            // `lqos-74t.219` follow-up: tunnel-only circuits have no catalog IP,
+            // so fall back to the broker's consistency-gated slot table (one
+            // snapshot per poll; IP resolution keeps precedence).
+            let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
+            heatmap.fold_tick(captured, &next.hosts, resolve_host, |slot| {
+                slot_circuits
+                    .get(usize::try_from(slot).ok()?)
+                    .and_then(|name| name.clone())
+            });
             CIRCUIT_HEATMAP.store(Arc::new(heatmap.publish()));
             // 3a group-1 increment 2: score the active flows into the
             // per-circuit QoO accumulator (shared scorer + the three gates)
@@ -2074,6 +2516,11 @@ fn poll_and_store_with(
             qoo.fold_tick(
                 &next.active_flows,
                 resolve_host,
+                |slot| {
+                    slot_circuits
+                        .get(usize::try_from(slot).ok()?)
+                        .and_then(|name| name.clone())
+                },
                 |circuit_id| circuit_ancestors_for(circuit_id, &parent_by_circuit),
                 &orphans_circuits,
                 qoo_profile.as_deref(),
@@ -2093,6 +2540,124 @@ fn poll_and_store_with(
                 lts2_flow_export::export_recent_flows(&next.recent_flows);
             }
             let active_flows = next.active_flows;
+            // The poll's network-wide DNS fold: the current poll's shaped host
+            // rows pooled — a proxy for the per-circuit rows joined above, not
+            // an identity (unresolvable subscriber IPs join no circuit;
+            // carried last-good rows carry no DNS).
+            let dns = translate::network_dns_summary(&next.hosts);
+            let acm_v2_resolved = next.acm_v2.map(|summary| {
+                let slot_to_cid: FxHashMap<u64, String> = joined
+                    .iter()
+                    .filter(|(_, row)| row.bridge_circuit_id != 0)
+                    .map(|(cid, row)| (row.bridge_circuit_id, cid.clone()))
+                    .collect();
+                let mut circuit_name_by_id: FxHashMap<String, String> = FxHashMap::default();
+                if !summary.active_lanes.is_empty() {
+                    for dev in lqos_network_devices::shaped_devices_catalog().iter_devices() {
+                        if !dev.circuit_name.is_empty() {
+                            circuit_name_by_id
+                                .entry(dev.circuit_id.clone())
+                                .or_insert_with(|| dev.circuit_name.clone());
+                        }
+                    }
+                    for dyn_c in lqos_network_devices::dynamic_circuits_snapshot().iter() {
+                        if !dyn_c.shaped.circuit_name.is_empty() {
+                            circuit_name_by_id
+                                .entry(dyn_c.shaped.circuit_id.clone())
+                                .or_insert_with(|| dyn_c.shaped.circuit_name.clone());
+                        }
+                    }
+                }
+                let mut node_name_by_id: FxHashMap<String, String> = FxHashMap::default();
+                if !summary.shared_nodes.is_empty() || !summary.active_lanes.is_empty() {
+                    lqos_network_devices::with_network_json_read(|net_json| {
+                        for node in net_json.get_nodes_when_ready().iter() {
+                            if !node.name.is_empty() {
+                                if let Some(id) = node.id.as_deref().filter(|s| !s.is_empty()) {
+                                    node_name_by_id.insert(id.to_string(), node.name.clone());
+                                }
+                            }
+                        }
+                    });
+                }
+                let live_circuits = crate::shaped_devices_tracker::CIRCUIT_LIVE_SNAPSHOT.load();
+                let active_lanes = summary
+                    .active_lanes
+                    .into_iter()
+                    .map(|entry| {
+                        let circuit_id = slot_to_cid
+                            .get(&entry.circuit_id)
+                            .cloned()
+                            .unwrap_or_else(|| format!("#{}", entry.circuit_id));
+                        let circuit_name = circuit_name_by_id
+                            .get(&circuit_id)
+                            .cloned()
+                            .or_else(|| {
+                                live_circuits
+                                    .by_circuit_id
+                                    .get(&circuit_id)
+                                    .map(|r| r.circuit_name.as_str())
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                            })
+                            .unwrap_or_else(|| circuit_id.clone());
+                        let raw_parent = parent_by_circuit
+                            .get(&circuit_id)
+                            .cloned()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(entry.parent_node);
+                        let parent_node = node_name_by_id
+                            .get(&raw_parent)
+                            .cloned()
+                            .unwrap_or(raw_parent);
+                        AcmV2ResolvedLane {
+                            bridge_circuit_id: entry.circuit_id,
+                            circuit_id,
+                            circuit_name,
+                            parent_node,
+                            reason: entry.reason,
+                            lane: acm_virtual_lane(&entry.lane),
+                            member_flow_hashes: entry.member_flow_hashes,
+                        }
+                    })
+                    .collect();
+                let shared_nodes = summary
+                    .shared_nodes
+                    .into_iter()
+                    .map(|node| {
+                        let friendly = node_name_by_id
+                            .get(&node.node_name)
+                            .cloned()
+                            .unwrap_or(node.node_name);
+                        AcmV2ResolvedSharedNode {
+                            node_id: node.node_id,
+                            node_name: friendly,
+                            signals: node.signals,
+                        }
+                    })
+                    .collect();
+                let monitored_circuits = if !joined.is_empty() {
+                    joined.len()
+                } else {
+                    lqos_network_devices::mapped_circuit_count()
+                };
+                AcmV2ResolvedSnapshot {
+                    enabled: summary.enabled,
+                    tracked_dirs: summary.tracked_dirs,
+                    monitored_circuits,
+                    shared_node_signals: summary.shared_node_signals,
+                    active_lanes,
+                    shared_nodes,
+                }
+            });
+            // Always stamp rolling Virtual Lanes history with wall-clock Unix epoch seconds
+            // (`captured_at_millis` is monotonic bridge uptime, not Unix epoch).
+            let now_unix_secs = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            virtual_lanes_tracker::record_snapshot(now_unix_secs, acm_v2_resolved.as_ref());
+            ACM_V2_CACHE.store(Arc::new(acm_v2_resolved));
             CACHE.store(Arc::new(BridgeStatsSnapshot {
                 by_circuit_id: joined.clone(),
                 last_good_circuit_ids: last_good_ids.clone(),
@@ -2113,10 +2678,12 @@ fn poll_and_store_with(
                 flow_untracked_packets: next.diagnostics.flow_untracked_packets,
                 flow_bytes_per_second_directional,
                 protocol_packets_per_second,
+                dns,
             }));
             // 3a A1: ONE bulk bridge qdisc read → the LTS `circuit_cake_*` store
             // + B2's queue counts (shared source; `queue_stats_stale` reflects it).
             refresh_queue_stats(socket);
+            sync_acm_overrides_to_bridge(socket, &joined);
             report_bridge_liveness(&joined);
             // F3-B A1 (`docs/executive_rtt_rollup_card.md` §4c): restore the
             // tracker→tree RTT accumulation (the snapshot was taken above, before
@@ -2140,6 +2707,7 @@ fn poll_and_store_with(
             mark_tree_live_view_stale();
             // 3a A1: a failed poll means the bridge qdisc source is unavailable.
             set_queue_stats_stale(true);
+            *LAST_SENT_ACM_OVERRIDES.lock() = None;
         }
     }
 }
@@ -2190,6 +2758,7 @@ fn build_by_ip_rates(
     let mut by_ip: FxHashMap<IpAddr, IpLiveRow> = FxHashMap::default();
     for (key, delta) in deltas {
         let entry = by_ip.entry(key.1).or_default();
+        entry.slot = key.0;
         entry.bytes_per_second.down += delta.bytes_per_second.down;
         entry.bytes_per_second.up += delta.bytes_per_second.up;
         entry.shaped_bytes_per_second.down += delta.shaped_bytes_per_second.down;
@@ -2850,19 +3419,35 @@ fn mark_tree_live_view_stale() {
 
 /// Joins host rows to circuit-id strings through the network-devices
 /// catalog (longest-prefix match by subscriber IP — the same join the
-/// kernel rollup performs). Unresolvable rows are skipped.
+/// kernel rollup performs). IP resolution keeps precedence.
+///
+/// `lqos-74t.219`: tunnel-only circuits have no catalog IP, so an unresolved
+/// row falls back to the broker's consistency-gated slot->circuit table. The
+/// table is snapshotted ONCE per poll (O(circuits)); the per-host-row closure
+/// never takes the broker lock. A missing table/hole returns `None` and the
+/// row is dropped (fail closed).
 fn join_with_catalog(
     next: &analytics_ipc::AnalyticsSnapshot,
     deltas: &FxHashMap<HostKey, translate::HostDelta>,
 ) -> FxHashMap<String, CircuitLiveRow> {
     let catalog = lqos_network_devices::network_devices_catalog();
-    join_by_circuit(next, deltas, |ip| {
-        let key = XdpIpAddress::from(*ip);
-        catalog
-            .device_longest_match_for_ip(&key)
-            .map(|(_, device)| device.circuit_id.as_str())
-            .filter(|id| !id.trim().is_empty())
-    })
+    let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
+    join_by_circuit(
+        next,
+        deltas,
+        |ip| {
+            let key = XdpIpAddress::from(*ip);
+            catalog
+                .device_longest_match_for_ip(&key)
+                .map(|(_, device)| device.circuit_id.as_str())
+                .filter(|id| !id.trim().is_empty())
+        },
+        |slot| {
+            slot_circuits
+                .get(usize::try_from(slot).ok()?)
+                .and_then(|name| name.as_ref().cloned())
+        },
+    )
 }
 
 #[cfg(test)]
@@ -3013,8 +3598,9 @@ mod tests {
 
     /// Serializes tests that touch the process-global bridge-analytics state
     /// (CACHE here; TREE_LIVE_VIEW + the network store in `tree_live_tests`).
-    pub(super) static TEST_LOCK: Lazy<std::sync::Mutex<()>> =
-        Lazy::new(|| std::sync::Mutex::new(()));
+    /// The same mutex as [`crate::bridge_analytics::CACHE_TEST_LOCK`], so
+    /// snapshot tests in other modules cannot race the poll tests.
+    pub(super) use crate::bridge_analytics::CACHE_TEST_LOCK as TEST_LOCK;
 
     fn host_row(circuit: u64, ip: &str, down: u64, up: u64) -> HostRow {
         HostRow {
@@ -3036,6 +3622,24 @@ mod tests {
             last_seen_millis: 0,
             ..HostRow::default()
         }
+    }
+
+    /// A [`host_row`] carrying one DNS sample: the poll fold's positive
+    /// delivery case (its DNS-free sibling above is the empty state).
+    fn host_row_with_dns(
+        circuit: u64,
+        ip: &str,
+        down: u64,
+        up: u64,
+        latency_us: u32,
+        resolver_ip: &str,
+    ) -> HostRow {
+        let mut row = host_row(circuit, ip, down, up);
+        row.dns_samples_us = vec![analytics_ipc::DnsSample {
+            latency_us,
+            resolver_ip: resolver_ip.parse().expect("test invariant"),
+        }];
+        row
     }
 
     fn snapshot_at(millis: u64, rows: Vec<HostRow>) -> AnalyticsSnapshot {
@@ -3060,12 +3664,13 @@ mod tests {
         }
     }
 
-    /// Identity join for tests: every row joins to circuit "c1".
+    /// Identity join for tests: every row joins to circuit "c1"; the slot
+    /// fallback is inert (`lqos-74t.219` added the resolver parameter).
     fn join_fixed(
         next: &AnalyticsSnapshot,
         deltas: &FxHashMap<HostKey, translate::HostDelta>,
     ) -> FxHashMap<String, CircuitLiveRow> {
-        join_by_circuit(next, deltas, |_| Some("c1"))
+        join_by_circuit(next, deltas, |_| Some("c1"), |_| None)
     }
 
     /// An analytics service on a unique temp socket serving the given
@@ -3119,7 +3724,17 @@ mod tests {
         // feeds are exhausted (collector drops) → failure path.
         let service = spawn_service(vec![
             snapshot_at(1_000, vec![host_row(1, "192.0.2.10", 1_000, 500)]),
-            snapshot_at(2_000, vec![host_row(1, "192.0.2.10", 2_000, 1_500)]),
+            snapshot_at(
+                2_000,
+                vec![host_row_with_dns(
+                    1,
+                    "192.0.2.10",
+                    2_000,
+                    1_500,
+                    12_000,
+                    "8.8.8.8",
+                )],
+            ),
         ]);
         let mut seeds = FxHashMap::default();
         let mut prev = None;
@@ -3150,6 +3765,11 @@ mod tests {
                 "first poll seeds only (no rate yet)"
             );
             assert_eq!(cache.host_rows, 1);
+            assert_eq!(
+                cache.dns,
+                translate::NetworkDnsSummary::default(),
+                "a DNS-free poll publishes the empty state, never zeros"
+            );
         }
         poll_and_store_with(
             &service.socket,
@@ -3170,6 +3790,15 @@ mod tests {
             let row = cache.by_circuit_id.get("c1").expect("circuit joined");
             assert_eq!(row.bytes_per_second.down, 1_000);
             assert_eq!(row.bytes_per_second.up, 1_000);
+            // REV-T1: the delivered network fold reflects this poll's host
+            // rows (a `NetworkDnsSummary::default()` fold, or a deleted
+            // `dns` field, fails here).
+            assert_eq!(cache.dns.samples, 1, "one sample on the polled row");
+            assert_eq!(cache.dns.histogram.len(), analytics_ipc::LATENCY_BUCKETS);
+            assert_eq!(cache.dns.histogram.iter().sum::<u64>(), 1);
+            assert_eq!(cache.dns.p50_ms, Some(12.0));
+            assert_eq!(cache.dns.resolvers.len(), 1);
+            assert_eq!(cache.dns.resolvers[0].median_us, 12_000);
         }
         // Cluster-1 increment 2: the fold populated the heatmap accumulator.
         let heatmap_before_stale = heatmap.publish();
@@ -3264,6 +3893,51 @@ mod tests {
             }
         }
         reset_cache();
+    }
+
+    /// REV-C2 (`dns-ui-A`): a carried last-good row keeps its throughput but
+    /// must NOT present the last fresh poll's DNS measurement as current —
+    /// DNS samples are per-poll instantaneous, not rates, so they are cleared
+    /// rather than aged with the row.
+    #[test]
+    fn carried_last_good_rows_clear_dns_and_keep_throughput() {
+        let captured_millis = 3_000u64;
+        let seen_at = 1_000u64;
+        let mut dns_histogram = vec![0u64; 50];
+        dns_histogram[1] = 1;
+        let remembered_row = CircuitLiveRow {
+            bytes_per_second: DownUpOrder::new(1_000, 500),
+            last_seen_nanos: 5_000,
+            dns_current_p50_nanos: Some(12_000_000),
+            dns_histogram,
+            dns_resolvers: vec![translate::DnsResolverStat {
+                resolver_ip: "8.8.8.8".parse().expect("test invariant"),
+                samples: 1,
+                median_us: 12_000,
+            }],
+            ..Default::default()
+        };
+        let mut remembered: FxHashMap<String, (CircuitLiveRow, u64)> = FxHashMap::default();
+        remembered.insert("c1".to_string(), (remembered_row, seen_at));
+        let mut joined: FxHashMap<String, CircuitLiveRow> = FxHashMap::default();
+
+        let carried = carry_last_good_rows(&mut joined, &remembered, captured_millis);
+
+        assert!(carried.contains("c1"));
+        let row = &joined["c1"];
+        assert_eq!(
+            row.bytes_per_second,
+            DownUpOrder::new(1_000, 500),
+            "the rate fields still carry"
+        );
+        assert_eq!(
+            row.last_seen_nanos,
+            5_000 + (captured_millis - seen_at) * 1_000_000,
+            "the age still grows by the idle time"
+        );
+        assert_eq!(row.dns_current_p50_nanos, None, "no stale median");
+        assert!(row.dns_histogram.is_empty(), "no stale buckets");
+        assert!(row.dns_resolvers.is_empty(), "no stale resolvers");
     }
 
     #[test]
@@ -3541,15 +4215,121 @@ mod tests {
         );
         let circuit_hash = lqos_utils::hash_to_i64("c1");
         let device_hash = lqos_utils::hash_to_i64("d1");
-        let rates = circuit_device_delivered_rates(&by_ip, &catalog, circuit_hash);
+        let rates = circuit_device_delivered_rates(
+            &by_ip,
+            &FxHashMap::default(),
+            &catalog,
+            circuit_hash,
+        );
         let entry = rates.get(&device_hash).expect("device present");
         assert_eq!(entry.bytes, DownUpOrder::new(1_000, 500));
         assert_eq!(entry.tcp_packets, DownUpOrder::new(40, 0));
         assert_eq!(entry.tcp_retries, DownUpOrder::new(2, 0));
         assert_eq!(entry.rtts, vec![2.0]);
         assert!(
-            circuit_device_delivered_rates(&by_ip, &catalog, circuit_hash + 1).is_empty(),
+            circuit_device_delivered_rates(
+                &by_ip,
+                &FxHashMap::default(),
+                &catalog,
+                circuit_hash + 1,
+            )
+            .is_empty(),
             "a different circuit hash yields nothing"
+        );
+    }
+
+    #[test]
+    fn circuit_device_delivered_rates_supports_single_device_tunnel_and_skips_multi_device() {
+        use lqos_config::{ConfigShapedDevices, ShapedDevice};
+        use lqos_network_devices::{NetworkDevicesCatalog, ShapedDevicesCatalog};
+        use lqos_utils::units::down_up_retransmit_sample;
+        use std::sync::Arc;
+
+        let single_circuit_hash = lqos_utils::hash_to_i64("unit-1000");
+        let single_device_hash = lqos_utils::hash_to_i64("unit-1000-dev");
+        let multi_circuit_hash = lqos_utils::hash_to_i64("unit-2000");
+
+        let mut shaped = ConfigShapedDevices::default();
+        shaped.replace_with_new_data(vec![
+            ShapedDevice {
+                circuit_id: "unit-1000".to_string(),
+                device_id: "unit-1000-dev".to_string(),
+                circuit_hash: single_circuit_hash,
+                device_hash: single_device_hash,
+                ..ShapedDevice::default()
+            },
+            ShapedDevice {
+                circuit_id: "unit-2000".to_string(),
+                device_id: "unit-2000-a".to_string(),
+                circuit_hash: multi_circuit_hash,
+                device_hash: lqos_utils::hash_to_i64("unit-2000-a"),
+                ..ShapedDevice::default()
+            },
+            ShapedDevice {
+                circuit_id: "unit-2000".to_string(),
+                device_id: "unit-2000-b".to_string(),
+                circuit_hash: multi_circuit_hash,
+                device_hash: lqos_utils::hash_to_i64("unit-2000-b"),
+                ..ShapedDevice::default()
+            },
+        ]);
+        let shaped_catalog = ShapedDevicesCatalog::from_shaped_devices(Arc::new(shaped));
+        let catalog = NetworkDevicesCatalog::from_snapshots(shaped_catalog, Arc::new(Vec::new()));
+
+        let mut by_ip: FxHashMap<IpAddr, IpLiveRow> = FxHashMap::default();
+        by_ip.insert(
+            "0.0.0.0".parse().expect("ip"),
+            IpLiveRow {
+                shaped_bytes_per_second: DownUpOrder::new(0, 632),
+                ..IpLiveRow::default()
+            },
+        );
+
+        let mut by_circuit_id: FxHashMap<String, translate::CircuitLiveRow> = FxHashMap::default();
+        by_circuit_id.insert(
+            "unit-1000".to_string(),
+            translate::CircuitLiveRow {
+                shaped_bytes_per_second: DownUpOrder::new(739_204, 19_425),
+                rtt_current_p50_nanos: DownUpOrder {
+                    down: Some(8_000_000),
+                    up: Some(2_000_000),
+                },
+                tcp_retransmit_sample: down_up_retransmit_sample(
+                    DownUpOrder { down: 2, up: 1 },
+                    DownUpOrder { down: 80, up: 40 },
+                ),
+                ..Default::default()
+            },
+        );
+        by_circuit_id.insert(
+            "unit-2000".to_string(),
+            translate::CircuitLiveRow {
+                shaped_bytes_per_second: DownUpOrder::new(50_000, 10_000),
+                ..Default::default()
+            },
+        );
+
+        let single = circuit_device_delivered_rates(
+            &by_ip,
+            &by_circuit_id,
+            &catalog,
+            single_circuit_hash,
+        );
+        let entry = single.get(&single_device_hash).expect("tunnel device present");
+        assert_eq!(entry.bytes, DownUpOrder::new(739_204, 19_425));
+        assert_eq!(entry.tcp_packets, DownUpOrder::new(80, 40));
+        assert_eq!(entry.tcp_retries, DownUpOrder::new(2, 1));
+        assert_eq!(entry.rtts, vec![8.0, 2.0]);
+
+        let multi = circuit_device_delivered_rates(
+            &by_ip,
+            &by_circuit_id,
+            &catalog,
+            multi_circuit_hash,
+        );
+        assert!(
+            multi.is_empty(),
+            "multi-device tunnel circuit must not fabricate per-device rates"
         );
     }
 
@@ -4110,6 +4890,9 @@ mod tree_live_tests {
             tcp_retransmit_sample: Default::default(),
             last_seen_nanos: 0,
             bridge_circuit_id: 1,
+            dns_current_p50_nanos: None,
+            dns_histogram: Vec::new(),
+            dns_resolvers: Vec::new(),
         }
     }
 
@@ -5417,6 +6200,9 @@ mod last_good_age_tests {
             },
             last_seen_nanos: age_nanos,
             bridge_circuit_id: 1,
+            dns_current_p50_nanos: None,
+            dns_histogram: Vec::new(),
+            dns_resolvers: Vec::new(),
         }
     }
 
@@ -5620,6 +6406,7 @@ mod raw_queue_tests {
             },
             upload: QdiscDirectionRow::default(),
             rtt_histogram: Default::default(),
+            acm: None,
         }
     }
 
@@ -5641,6 +6428,40 @@ mod raw_queue_tests {
         let mut cache = RAW_QUEUE_CACHE.lock();
         cache.note_interest(circuit_id);
         cache.put_entry(circuit_id, entry);
+    }
+
+    #[test]
+    fn acm_row_maps_into_the_bus_sample() {
+        use analytics_ipc::{AcmCircuitRow, AcmClassification, AcmDirectionRow};
+        let mut r = row(1_000, true);
+        r.acm = Some(Box::new(AcmCircuitRow {
+            class: AcmClassification::Local,
+            confidence: 70,
+            download: AcmDirectionRow {
+                class: AcmClassification::AppLimited,
+                samples: 24,
+                base_rtt_us: 17,
+                p50_rtt_us: 58,
+                ..Default::default()
+            },
+            upload: AcmDirectionRow {
+                class: AcmClassification::Shared,
+                ..Default::default()
+            },
+            virtual_lane: None,
+        }));
+        let mapped = acm_sample(&r).expect("acm row");
+        assert_eq!(mapped.class, lqos_bus::AcmClass::Local);
+        assert_eq!(mapped.confidence, 70);
+        assert_eq!(mapped.download.class, lqos_bus::AcmClass::AppLimited);
+        assert_eq!(mapped.upload.class, lqos_bus::AcmClass::Shared);
+        assert_eq!(mapped.download.samples, 24);
+        assert_eq!(mapped.download.base_rtt_us, 17);
+        assert_eq!(mapped.download.p50_rtt_us, 58);
+
+        // Detector off / no bridge row is None, never a fabricated default.
+        r.acm = None;
+        assert!(acm_sample(&r).is_none());
     }
 
     #[test]
@@ -5771,5 +6592,47 @@ mod raw_queue_tests {
         assert!(transit.snapshot.is_none());
         assert_eq!(transit.history_len, 0);
         assert!(transit.watch_expires_at_unix_ms.is_none());
+    }
+
+    #[test]
+    fn acm_override_resolution_fails_closed_when_load_failed() {
+        let mut joined = FxHashMap::default();
+        let mut row1 = CircuitLiveRow::default();
+        row1.bridge_circuit_id = 42;
+        let mut row2 = CircuitLiveRow::default();
+        row2.bridge_circuit_id = 99;
+        let row0 = CircuitLiveRow::default(); // slot 0 ignored
+        joined.insert("c-1".to_string(), row1);
+        joined.insert("c-2".to_string(), row2);
+        joined.insert("c-unmapped".to_string(), row0);
+
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("c-1".to_string(), true);
+
+        // Normal mode: resolves explicit overrides only.
+        let ok_entries = resolve_acm_override_entries_with_state(&joined, &overrides, false);
+        assert_eq!(
+            ok_entries,
+            vec![analytics_ipc::AcmCircuitOverrideEntry {
+                slot_id: 42,
+                enabled: true,
+            }]
+        );
+
+        // Fail-closed mode: explicitly excludes every mapped bridge circuit.
+        let fail_entries = resolve_acm_override_entries_with_state(&joined, &overrides, true);
+        assert_eq!(
+            fail_entries,
+            vec![
+                analytics_ipc::AcmCircuitOverrideEntry {
+                    slot_id: 42,
+                    enabled: false,
+                },
+                analytics_ipc::AcmCircuitOverrideEntry {
+                    slot_id: 99,
+                    enabled: false,
+                },
+            ]
+        );
     }
 }

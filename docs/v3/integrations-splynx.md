@@ -78,6 +78,30 @@ The Splynx Integration uses Basic authentication. For using this type of authent
 | Networking     | IPv6 Networks IP (Addresses) | View       |
 | Administration | Locations                    | View       |
 
+### FUP, CAP and Service Overrides
+
+LibreQoS reads the Splynx FUP compiler on every import. The compiler reports
+the current effective speed for each service after Splynx applies, in priority
+order, FUP overrides, CAP top-ups, FUP rules, and the base tariff. When that
+rate differs from the base tariff, LibreQoS uses it for the shaped circuit. A
+50% FUP therefore shapes at 50% on the next import, and the base rate returns
+automatically when Splynx resets the FUP at the start of the new period.
+
+No usage reporting from LibreQoS to Splynx is required: Splynx remains the
+source of truth for usage and FUP state.
+
+The API key must have `FUP -> Compiler -> View`. If that permission is missing,
+the import continues with base tariff rates and logs a warning; FUP will not be
+enforced until the permission is granted. The scheduler refresh interval
+controls how quickly an FUP change reaches the shaper.
+
+`FUP -> Compiler -> View` is the permission used for FUP, CAP and override
+rates; the other FUP permissions in the table are not read by the importer.
+
+If Splynx reports a service as FUP-blocked, LibreQoS currently keeps the base
+tariff rate and logs a warning. Enforce a full block in Splynx/RADIUS until
+LibreQoS has an explicit blocked-service policy.
+
 To test the Splynx Integration, use
 
 ```shell

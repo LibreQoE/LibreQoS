@@ -1,9 +1,11 @@
 index.js
+impact.js
 template.js
 login.js
 first-run.js
 setup_runtime.js
 shaped-devices.js
+virtual_lanes.js
 tree.js
 capacities.js
 poller.js

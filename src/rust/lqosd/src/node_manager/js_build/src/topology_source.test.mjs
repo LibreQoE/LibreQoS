@@ -31,20 +31,28 @@ test("the lock matrix is source-driven", () => {
     );
     assert.match(
         topologyEditorsLockMessage({ topology: { source: "libreqos_network" } }),
-        /libreqos_network\.json drop/,
+        /libreqos_network\.json/,
     );
 
     assert.equal(
         topologyEditorsLocked({ topology: { source: "shaped_devices" } }),
-        false,
+        true,
     );
-    assert.equal(
+    assert.match(
         topologyEditorsLockMessage({ topology: { source: "shaped_devices" } }),
-        "",
+        /legacy classic|read-only|migrate/i,
     );
 
     assert.equal(topologyEditorsLocked({ topology: {} }), true);
     assert.match(topologyEditorsLockMessage({ topology: {} }), /No topology source/);
+});
+
+test("the server lock field is authoritative when present", () => {
+    window.configView = { topology_editor_lock: "legacy lock" };
+    assert.equal(topologyEditorsLocked({ topology: { source: "shaped_devices" } }), true);
+    window.configView = { topology_editor_lock: "" };
+    assert.equal(topologyEditorsLocked({ topology: { source: "shaped_devices" } }), false);
+    window.configView = {};
 });
 
 test("a shaped_devices conflict re-locks the editors and is named", () => {

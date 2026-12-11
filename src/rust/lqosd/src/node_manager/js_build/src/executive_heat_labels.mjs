@@ -105,6 +105,42 @@ export function heatRowsCaption(rows) {
  * as a circuit; the word and the "latest" frame are rendered through the
  * catalog, and `beforeLatest` injects the metric word (e.g. "RTT").
  */
+/**
+ * The Executive utilization DISPLAY value: raw utilization stays uncapped in
+ * the API/sort; only this presentation formatter caps values above 100 at
+ * `100%+` so an over-capacity node is still visibly over the scale.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function formatUtilization(value) {
+    if (value === null || value === undefined || value === "") {
+        return "—";
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        return "—";
+    }
+    return num > 100 ? "100%+" : `${Math.round(num)}%`;
+}
+
+/**
+ * The raw utilization value for tooltips/aria: one decimal, no cap. Kept
+ * separate from {@link formatUtilization} so the operator can see 119.9% is
+ * over capacity while the compact display stays at `100%+`.
+ * @param {unknown} value
+ * @returns {string}
+ */
+export function formatUtilizationRaw(value) {
+    if (value === null || value === undefined || value === "") {
+        return "—";
+    }
+    const num = Number(value);
+    if (!Number.isFinite(num)) {
+        return "—";
+    }
+    return `${num.toFixed(1)}%`;
+}
+
 export function heatRowAriaLabel(label, badge, latestLabel, beforeLatest = "") {
     const metric = beforeLatest ? `${beforeLatest} ` : "";
     return t("executive.heat.aria.row", {

@@ -62,6 +62,25 @@ pub(crate) fn circuit_hash_for(subscriber_ip: IpAddr) -> i64 {
         .unwrap_or(0)
 }
 
+/// The circuit hash for a bridge flow: the catalog IP lookup first (unchanged),
+/// then the bridge classifier slot (`FlowId.circuit_id`) through the broker's
+/// applied slot->circuit table for tunnel-only circuits (no catalog IP).
+pub(crate) fn circuit_hash_for_flow(flow: &FlowRow) -> i64 {
+    let by_ip = circuit_hash_for(flow.id.subscriber_ip);
+    if by_ip != 0 {
+        return by_ip;
+    }
+    let slots = crate::bridge_broker::applied_slot_circuits_snapshot();
+    let Some(id) = usize::try_from(flow.id.circuit_id)
+        .ok()
+        .and_then(|idx| slots.get(idx))
+        .and_then(|name| name.as_deref())
+    else {
+        return 0;
+    };
+    lqos_utils::hash_to_i64(id)
+}
+
 /// The per-direction summary RTT in MICROSECONDS (the `TwoWayFlow.rtt` unit) —
 /// the median of the direction's raw samples.  `None` when the direction's ring
 /// is empty: an ABSENT leg, not a zero (`lqos-74t.2.5`); the caller then carries
@@ -125,7 +144,7 @@ fn build_flow(row: &FlowRow) -> BuiltFlow {
         boot_time_nanos_to_unix_now(row.first_seen_millis.saturating_mul(1_000_000)).unwrap_or(0);
     let end_time =
         boot_time_nanos_to_unix_now(row.last_seen_millis.saturating_mul(1_000_000)).unwrap_or(0);
-    let circuit_hash = circuit_hash_for(row.id.subscriber_ip);
+    let circuit_hash = circuit_hash_for_flow(row);
     if down == 0 || up == 0 {
         BuiltFlow::OneWay(OneWayFlow {
             start_time,

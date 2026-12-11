@@ -690,6 +690,60 @@ pub struct DataplaneTransaction {
     /// pre-§8 producer). The LKG stores the transaction, so it inherits this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub circuit_capacity: Option<usize>,
+    /// MVP inbound block list (GitHub issue #339 U1): the operator's blocked
+    /// CIDR prefixes in the LPM's NORMALIZED form — an IPv4 `/p` rides as
+    /// `(96 + p, 12×0xff ‖ 4 octets)`, an IPv6 prefix as `(p, 16 octets)`.
+    /// [`encode_blocked_prefix`] is the one encoder.
+    ///
+    /// The FULL list rides every emitting transaction (never a delta): it is a
+    /// small operator-configured set, so re-sending it keeps the receiver's
+    /// state trivially correct.
+    ///
+    /// WHO ADOPTS IT (issue #339 U1, review REV-C1 — this is a seam contract,
+    /// not a convenience): the bridge's install seam treats a VERIFIED broker
+    /// frame's list as authoritative and installs it verbatim, INCLUDING an
+    /// empty one — that is how removing the last rule clears the gate. Payloads
+    /// the bridge builds from the desired ARTIFACT itself (the cadence
+    /// change-set, the R3 rebuild) are the exception: their `blocked_prefixes`
+    /// is the empty vec the compiler emits, which is not config, so they
+    /// PRESERVE the applied base's table. A producer that stops re-sending the
+    /// list therefore freezes the receiver's table rather than clearing it.
+    ///
+    /// VERIFIED means `schema_version == PROTOCOL_VERSION` (issue #339 U3, review
+    /// REV-T1): the field is `#[serde(default)]`, so an ABSENT key decodes to the
+    /// empty vec, and honouring that would let an unverifiable producer empty an
+    /// operator's table. An absent (or declared-old) version therefore takes the
+    /// PRESERVE path as well; a declared version mismatch is rejected whole by
+    /// the control-channel fence. The wire version was bumped 6 → 7 when this
+    /// field became authoritative. The LKG fold deliberately leaves it EMPTY
+    /// (`AppliedFold`: the persisted world is a mapping fold, and the list is
+    /// never folded).
+    ///
+    /// An EMPTY list is not SERIALIZED (`skip_serializing_if`), so the pre-#339
+    /// wire/LKG shape returns byte-for-byte; authority is the DECLARED
+    /// `schema_version == PROTOCOL_VERSION`, never the key's presence.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_prefixes: Vec<(u8, [u8; 16])>,
+}
+
+/// Encodes one blocked prefix into the NORMALIZED form
+/// [`DataplaneTransaction::blocked_prefixes`] carries — the same family split
+/// the LPM table's builder reads: an IPv4 `/p` becomes `(96 + p)` over
+/// `12×0xff ‖ 4 octets` (the eBPF/normalized v4 form), an IPv6 prefix keeps its
+/// own length and octets.
+///
+/// The caller passes an already-validated prefix (network address, `/1`..=max
+/// for the family); this function does not re-validate, so a host-bits address
+/// would simply be masked by the LPM builder later.
+pub fn encode_blocked_prefix(address: std::net::IpAddr, prefix_len: u8) -> (u8, [u8; 16]) {
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            let mut octets = [0xffu8; 16];
+            octets[12..16].copy_from_slice(&v4.octets());
+            (96 + prefix_len, octets)
+        }
+        std::net::IpAddr::V6(v6) => (prefix_len, v6.octets()),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -908,6 +962,482 @@ pub fn policy3_owner_set_violation(
     None
 }
 
+/// The engine's shard-tin ceiling threshold in kbps (`shard_tin::shard_eligible`):
+/// circuits strictly above this rate are sharded across workers. Shared between
+/// broker (`maintenance.rs`) and engine (`publish_driver.rs`).
+pub const SHARD_CEILING_KBPS: u32 = 4_000_000;
+
+/// Monotonicity-only Policy-3 owner-set check: allows existing nodes to keep or
+/// shrink their descendant-owner sets (including emptying out an old parent),
+/// while forbidding any owner-set growth on existing nodes and forbidding a
+/// previously empty node from acquiring more than one owner.
+pub fn policy3_owner_set_growth_violation(
+    current: &BTreeMap<String, BTreeSet<u16>>,
+    successor: &BTreeMap<String, BTreeSet<u16>>,
+) -> Option<String> {
+    for (node, set) in successor {
+        match current.get(node) {
+            Some(prior) if set.is_subset(prior) => {}
+            Some(_) => return Some(node.clone()),
+            None if set.len() > 1 => return Some(node.clone()),
+            None => {}
+        }
+    }
+    None
+}
+
+/// Deterministic cycle-free sequential execution order for inner-node reparents
+/// `(node_id, old_parent, new_parent)`.
+///
+/// Repeatedly chooses the lexicographically first remaining move whose
+/// `new_parent` does not currently have `node_id` on its ancestor chain, updates
+/// the simulated parent map, and repeats. Returns `None` if a cycle swap prevents
+/// sequential execution without an intermediate cycle.
+pub fn order_inner_moves(
+    applied_inner_parents: &HashMap<String, String>,
+    moved_inners: &[(String, String, String)],
+) -> Option<Vec<(String, String, String)>> {
+    if moved_inners.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut remaining: Vec<(String, String, String)> = moved_inners.to_vec();
+    remaining.sort();
+    let mut live_parents = applied_inner_parents.clone();
+    let mut ordered = Vec::with_capacity(remaining.len());
+
+    let has_ancestor = |parents: &HashMap<String, String>, start: &str, target: &str| -> bool {
+        let mut cur = start;
+        for _ in 0..64 {
+            if cur == target {
+                return true;
+            }
+            match parents.get(cur) {
+                Some(next) if next.as_str() != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        false
+    };
+
+    while !remaining.is_empty() {
+        let pos = remaining
+            .iter()
+            .position(|(node, _old_parent, new_parent)| !has_ancestor(&live_parents, new_parent, node));
+        let Some(idx) = pos else {
+            return None;
+        };
+        let item = remaining.remove(idx);
+        live_parents.insert(item.0.clone(), item.2.clone());
+        ordered.push(item);
+    }
+    Some(ordered)
+}
+
+fn reparent_aqm_kind(aqm: &DataplaneLeafAqm) -> u8 {
+    match aqm {
+        DataplaneLeafAqm::None => 0,
+        DataplaneLeafAqm::FqCodel => 1,
+        DataplaneLeafAqm::Cake { .. } => 2,
+    }
+}
+
+/// Shared predicate (broker + engine) deciding whether `delta` against `applied`
+/// is a pure reparent + rate update eligible for pause-free classification
+/// (`SameOrShrinkNoMove` or `RehomeMovePlan`).
+///
+/// Takes explicit `applied_blocked_prefixes`, `delta_circuit_capacity`, and
+/// `applied_circuit_capacity` because `AppliedFold::to_transaction` leaves
+/// `blocked_prefixes` empty and `canonical_transaction` clears `circuit_capacity`.
+pub fn is_pure_reparent_and_rates(
+    delta: &DataplaneTransaction,
+    applied: &DataplaneTransaction,
+    applied_blocked_prefixes: &[(u8, [u8; 16])],
+    delta_circuit_capacity: Option<usize>,
+    applied_circuit_capacity: Option<usize>,
+) -> bool {
+    if matches!(delta.apply_mode, ApplyMode::Baseline) {
+        return false;
+    }
+    if let (Some(d), Some(a)) = (delta_circuit_capacity, applied_circuit_capacity)
+        && d > a
+    {
+        return false;
+    }
+    if delta.schema_version != applied.schema_version
+        || !delta.mapping_ops.is_empty()
+        || !delta.lpm_delta.is_empty()
+        || !delta.steering_vlans.is_empty()
+        || delta.blocked_prefixes.as_slice() != applied_blocked_prefixes
+    {
+        return false;
+    }
+
+    let applied_leaves: HashMap<&str, (&str, u8, bool, u32, u32)> = applied
+        .leaf_ops
+        .iter()
+        .filter_map(|op| match op {
+            DataplaneLeafOp::Upsert {
+                circuit_id,
+                parent_node_id,
+                download,
+                upload,
+                aqm,
+                admin_up,
+            } => Some((
+                circuit_id.as_str(),
+                (
+                    parent_node_id.as_str(),
+                    reparent_aqm_kind(aqm),
+                    *admin_up,
+                    download.ceil_kbps,
+                    upload.ceil_kbps,
+                ),
+            )),
+            _ => None,
+        })
+        .collect();
+
+    let applied_inner_parents: HashMap<String, String> = applied
+        .inner_ops
+        .iter()
+        .filter_map(|op| match op {
+            DataplaneInnerOp::Upsert {
+                node_id,
+                parent_node_id,
+                ..
+            } => Some((node_id.clone(), parent_node_id.clone())),
+            _ => None,
+        })
+        .collect();
+
+    let mut has_leaf_reparent = false;
+    for op in &delta.leaf_ops {
+        let DataplaneLeafOp::Upsert {
+            circuit_id,
+            parent_node_id,
+            download,
+            upload,
+            aqm,
+            admin_up,
+        } = op
+        else {
+            return false;
+        };
+        let Some(&(base_parent, base_aqm_kind, base_admin_up, base_dl_ceil, base_ul_ceil)) =
+            applied_leaves.get(circuit_id.as_str())
+        else {
+            return false;
+        };
+        if reparent_aqm_kind(aqm) != base_aqm_kind
+            || *admin_up != base_admin_up
+            || base_dl_ceil > SHARD_CEILING_KBPS
+            || base_ul_ceil > SHARD_CEILING_KBPS
+            || download.ceil_kbps > SHARD_CEILING_KBPS
+            || upload.ceil_kbps > SHARD_CEILING_KBPS
+        {
+            return false;
+        }
+        if parent_node_id.as_str() != base_parent {
+            has_leaf_reparent = true;
+        }
+    }
+
+    let mut moved_inners: Vec<(String, String, String)> = Vec::new();
+    let mut moved_inner_roots: BTreeSet<&str> = BTreeSet::new();
+    for op in &delta.inner_ops {
+        let DataplaneInnerOp::Upsert {
+            node_id,
+            parent_node_id,
+            ..
+        } = op
+        else {
+            return false;
+        };
+        let Some(base_parent) = applied_inner_parents.get(node_id.as_str()) else {
+            return false;
+        };
+        if parent_node_id != base_parent {
+            moved_inners.push((node_id.clone(), base_parent.clone(), parent_node_id.clone()));
+            moved_inner_roots.insert(node_id.as_str());
+        }
+    }
+
+    if !has_leaf_reparent && moved_inners.is_empty() {
+        return false;
+    }
+
+    if order_inner_moves(&applied_inner_parents, &moved_inners).is_none() {
+        return false;
+    }
+
+    // Forbid carrying any >4G (download or upload) leaf inside a moved inner subtree.
+    if !moved_inner_roots.is_empty() {
+        for &(parent, _, _, base_dl_ceil, base_ul_ceil) in applied_leaves.values() {
+            if base_dl_ceil <= SHARD_CEILING_KBPS && base_ul_ceil <= SHARD_CEILING_KBPS {
+                continue;
+            }
+            let mut cur = parent;
+            for _ in 0..64 {
+                if moved_inner_roots.contains(cur) {
+                    return false;
+                }
+                match applied_inner_parents.get(cur) {
+                    Some(next) if next.as_str() != cur => cur = next.as_str(),
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    true
+}
+
+/// Deterministic classification of a pure reparent + rates delta.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReparentPlan {
+    /// Owner sets stay equal or shrink everywhere (including emptying an old parent
+    /// or populating an empty destination with a single worker). Pause-free on the
+    /// existing lap-head incremental path without moving circuit ownership.
+    SameOrShrinkNoMove,
+    /// Re-homing `moved_circuit_ids` from worker `from` to worker `to` via a single
+    /// `MovePlan` eliminates all owner-set growth. Pause-free via `Prepare`/`Commit`.
+    RehomeMovePlan {
+        from: u16,
+        to: u16,
+        moved_circuit_ids: Vec<String>,
+    },
+    /// Cannot execute pause-free under Policy-3 monotonicity + single-`(from, to)`
+    /// `MovePlan`; caller falls back to R3 rebuild / maintenance-window hold.
+    RequiresR3(String),
+}
+
+/// Classifies a pure reparent into `SameOrShrinkNoMove`, `RehomeMovePlan`, or
+/// `RequiresR3`. Shared verbatim between broker (`maintenance.rs`) and engine
+/// (`publish_driver.rs`) so both sides always agree on whether a reparent is
+/// pause-free.
+pub fn classify_reparent_plan(
+    applied_rows: &[LeafRow],
+    applied_inner_parents: &HashMap<String, String>,
+    reparented_leaves: &HashMap<String, String>,
+    successor_inner_parents: &HashMap<String, String>,
+) -> ReparentPlan {
+    if applied_rows.iter().any(|(_, _, owner)| *owner == u16::MAX) {
+        return ReparentPlan::RequiresR3("unresolved-owner".to_string());
+    }
+
+    let current_sets = compute_owner_sets(applied_rows, applied_inner_parents);
+    let no_move_rows: Vec<LeafRow> = applied_rows
+        .iter()
+        .map(|(name, parent, owner)| match reparented_leaves.get(name) {
+            Some(new_parent) => (name.clone(), new_parent.clone(), *owner),
+            None => (name.clone(), parent.clone(), *owner),
+        })
+        .collect();
+    let no_move_sets = compute_owner_sets(&no_move_rows, successor_inner_parents);
+
+    if policy3_owner_set_growth_violation(&current_sets, &no_move_sets).is_none() {
+        return ReparentPlan::SameOrShrinkNoMove;
+    }
+
+    // Identify moved inner roots AND all their descendants in the successor tree.
+    let moved_inner_roots: BTreeSet<&str> = successor_inner_parents
+        .iter()
+        .filter_map(|(node, succ_parent)| {
+            let changed = applied_inner_parents
+                .get(node)
+                .map(String::as_str)
+                != Some(succ_parent.as_str());
+            changed.then_some(node.as_str())
+        })
+        .collect();
+
+    let mut in_moved_subtree: BTreeSet<&str> = moved_inner_roots.clone();
+    if !moved_inner_roots.is_empty() {
+        for node in successor_inner_parents.keys() {
+            let mut cur = node.as_str();
+            for _ in 0..64 {
+                if moved_inner_roots.contains(cur) {
+                    in_moved_subtree.insert(node.as_str());
+                    break;
+                }
+                match successor_inner_parents.get(cur) {
+                    Some(next) if next.as_str() != cur => cur = next.as_str(),
+                    _ => break,
+                }
+            }
+        }
+    }
+
+    // Fail-closed when a leaf is directly reparented into a moved inner subtree.
+    for new_parent in reparented_leaves.values() {
+        if in_moved_subtree.contains(new_parent.as_str()) {
+            return ReparentPlan::RequiresR3("leaf-into-moved-subtree".to_string());
+        }
+    }
+
+    // Collect affected leaves (directly reparented OR inside a moved inner subtree).
+    // Separate entries arriving at currently-empty anchors from non-empty anchors.
+    let mut empty_dest_groups: BTreeMap<&str, Vec<(&str, u16, &BTreeSet<u16>)>> = BTreeMap::new();
+    let mut rehome_candidates: Vec<(String, u16, BTreeSet<u16>)> = Vec::new();
+
+    for (name, old_parent, old_owner) in applied_rows {
+        let direct_new_parent = reparented_leaves.get(name).map(String::as_str);
+        let in_moved = in_moved_subtree.contains(old_parent.as_str());
+        if direct_new_parent.is_none() && !in_moved {
+            continue;
+        }
+
+        let anchor_above_cut: &str = if let Some(new_parent) = direct_new_parent {
+            new_parent
+        } else {
+            let mut cur = old_parent.as_str();
+            for _ in 0..64 {
+                if !in_moved_subtree.contains(cur) {
+                    break;
+                }
+                match successor_inner_parents.get(cur) {
+                    Some(next) if next.as_str() != cur => cur = next.as_str(),
+                    _ => {
+                        return ReparentPlan::RequiresR3("moved-subtree-cycle".to_string());
+                    }
+                }
+            }
+            if in_moved_subtree.contains(cur) {
+                return ReparentPlan::RequiresR3("moved-subtree-cycle".to_string());
+            }
+            cur
+        };
+
+        // Find the nearest ancestor at/above `anchor_above_cut` with a non-empty
+        // current owner set. Because `current_sets[child] ⊆ current_sets[parent]`,
+        // this nearest non-empty ancestor is the tightest allowed-owner bound.
+        let mut ancestor_allowed: Option<&BTreeSet<u16>> = None;
+        let mut cur = anchor_above_cut;
+        for _ in 0..64 {
+            if in_moved_subtree.contains(cur) {
+                return ReparentPlan::RequiresR3("ancestor-in-moved-subtree".to_string());
+            }
+            if let Some(set) = current_sets.get(cur)
+                && !set.is_empty()
+            {
+                ancestor_allowed = Some(set);
+                break;
+            }
+            match successor_inner_parents.get(cur) {
+                Some(next) if next.as_str() != cur => cur = next.as_str(),
+                _ => break,
+            }
+        }
+        let Some(ancestor_allowed) = ancestor_allowed else {
+            return ReparentPlan::RequiresR3("empty-ancestor-chain".to_string());
+        };
+
+        if current_sets.get(anchor_above_cut).is_none() {
+            empty_dest_groups
+                .entry(anchor_above_cut)
+                .or_default()
+                .push((name.as_str(), *old_owner, ancestor_allowed));
+        } else if !ancestor_allowed.contains(old_owner) {
+            rehome_candidates.push((name.clone(), *old_owner, ancestor_allowed.clone()));
+        }
+    }
+
+    for (_dest, entries) in empty_dest_groups {
+        let mut owner_counts: BTreeMap<u16, usize> = BTreeMap::new();
+        for &(_name, owner, _) in &entries {
+            *owner_counts.entry(owner).or_insert(0) += 1;
+        }
+        let ancestor_allowed = entries[0].2;
+        if owner_counts.len() > 2 {
+            return ReparentPlan::RequiresR3("empty-dest-multi-worker".to_string());
+        }
+        if owner_counts.len() == 1 {
+            let (&single_owner, _) = owner_counts.iter().next().unwrap();
+            if !ancestor_allowed.contains(&single_owner) {
+                for &(name, owner, _) in &entries {
+                    rehome_candidates.push((name.to_string(), owner, ancestor_allowed.clone()));
+                }
+            }
+        } else if owner_counts.len() == 2 {
+            let eligible: Vec<(u16, usize)> = owner_counts
+                .iter()
+                .filter(|(w, _)| ancestor_allowed.contains(w))
+                .map(|(&w, &cnt)| (w, cnt))
+                .collect();
+            if eligible.is_empty() {
+                return ReparentPlan::RequiresR3("empty-dest-no-eligible-owner".to_string());
+            }
+            let consolidation_target = eligible
+                .into_iter()
+                .max_by(|(w_a, cnt_a), (w_b, cnt_b)| cnt_a.cmp(cnt_b).then_with(|| w_b.cmp(w_a)))
+                .unwrap()
+                .0;
+            let narrowed = BTreeSet::from([consolidation_target]);
+            for &(name, owner, _) in &entries {
+                if owner != consolidation_target {
+                    rehome_candidates.push((name.to_string(), owner, narrowed.clone()));
+                }
+            }
+        }
+    }
+
+    if rehome_candidates.is_empty() {
+        return ReparentPlan::RequiresR3("no-single-move-plan".to_string());
+    }
+
+    let from = rehome_candidates[0].1;
+    if rehome_candidates.iter().any(|(_, owner, _)| *owner != from) {
+        return ReparentPlan::RequiresR3("multi-source-rehome".to_string());
+    }
+
+    let mut allowed_intersection = rehome_candidates[0].2.clone();
+    for (_, _, allowed) in &rehome_candidates[1..] {
+        allowed_intersection.retain(|w| allowed.contains(w));
+    }
+    allowed_intersection.remove(&from);
+    if allowed_intersection.is_empty() {
+        return ReparentPlan::RequiresR3("empty-target-intersection".to_string());
+    }
+
+    let mut worker_loads: HashMap<u16, usize> = HashMap::new();
+    for (_, _, owner) in applied_rows {
+        *worker_loads.entry(*owner).or_insert(0) += 1;
+    }
+    let to = *allowed_intersection
+        .iter()
+        .min_by_key(|&&w| (worker_loads.get(&w).copied().unwrap_or(0), w))
+        .unwrap();
+
+    let mut moved_circuit_ids: Vec<String> = rehome_candidates
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect();
+    moved_circuit_ids.sort();
+    moved_circuit_ids.dedup();
+    let moved_set: BTreeSet<&str> = moved_circuit_ids.iter().map(String::as_str).collect();
+
+    let rehomed_rows: Vec<LeafRow> = no_move_rows
+        .into_iter()
+        .map(|(name, parent, owner)| {
+            let new_owner = if moved_set.contains(name.as_str()) {
+                to
+            } else {
+                owner
+            };
+            (name, parent, new_owner)
+        })
+        .collect();
+    let rehomed_sets = compute_owner_sets(&rehomed_rows, successor_inner_parents);
+    match policy3_owner_set_growth_violation(&current_sets, &rehomed_sets) {
+        None => ReparentPlan::RehomeMovePlan {
+            from,
+            to,
+            moved_circuit_ids,
+        },
+        Some(node) => ReparentPlan::RequiresR3(node),
+    }
+}
+
 /// The process-env [`baseline_max_circuits_from`].
 pub fn baseline_max_circuits() -> usize {
     baseline_max_circuits_from(|key| std::env::var(key).ok())
@@ -1005,7 +1535,9 @@ mod tests {
         assert!(json.contains("\"op\":\"map_mpls\""), "{json}");
         let back: Vec<DataplaneMappingOp> = serde_json::from_str(&json).unwrap();
         assert_eq!(back, ops);
-        assert_eq!(PROTOCOL_VERSION, 6);
+        // Issue #339 U3 (review REV-C3, 2026-12-07): 6 → 7 with the block list
+        // becoming authoritative (see `wire::PROTOCOL_VERSION`).
+        assert_eq!(PROTOCOL_VERSION, 7);
     }
 
     /// Phase C S2: `steering_vlans` is advisory, serde-defaults empty, and
@@ -1047,6 +1579,72 @@ mod tests {
         assert!(json.contains("\"apply_mode\":\"baseline\""), "{json}");
         let back: DataplaneTransaction = serde_json::from_str(&json).unwrap();
         assert_eq!(back.apply_mode, ApplyMode::Baseline);
+    }
+
+    /// Issue #339 U1: `blocked_prefixes` is serde-defaulted. A legacy fixture
+    /// (no key) decodes to the EMPTY list — which is exactly why the bridge must
+    /// NOT treat that decode as config: the install seam only installs a list
+    /// from a frame that DECLARES the current `schema_version` and preserves the
+    /// applied table otherwise (issue #339 U3, review REV-T1). This test pins the
+    /// decode/round-trip only; the wire version moved 6 → 7 when the field became
+    /// authoritative and is pinned by the wire tests.
+    #[test]
+    fn blocked_prefixes_default_empty_and_round_trip() {
+        let tx: DataplaneTransaction = serde_json::from_str(
+            r#"{"generation":"g","inner_ops":[],"leaf_ops":[],"mapping_ops":[]}"#,
+        )
+        .expect("legacy fixture parses");
+        assert!(
+            tx.blocked_prefixes.is_empty(),
+            "absent key = no blocked prefixes"
+        );
+
+        let v4 = encode_blocked_prefix("203.0.113.0".parse().unwrap(), 24);
+        let v6 = encode_blocked_prefix("2001:db8::".parse().unwrap(), 32);
+        let tx = DataplaneTransaction {
+            blocked_prefixes: vec![v4, v6],
+            ..tx
+        };
+        let json = serde_json::to_string(&tx).unwrap();
+        let back: DataplaneTransaction = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, tx, "the normalized list round-trips: {json}");
+        assert_eq!(
+            back.blocked_prefixes[0],
+            (
+                120,
+                [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 203,
+                    0, 113, 0
+                ]
+            ),
+            "an IPv4 /24 rides as /120 over 12×0xff + the four octets"
+        );
+    }
+
+    /// Issue #339 U1: the ONE encoder of the wire's normalized form. IPv4 is
+    /// `96 + p` over `12×0xff ‖ 4 octets` (the same shape the LPM's mapping
+    /// rules use); IPv6 keeps its own prefix length and octets.
+    #[test]
+    fn blocked_prefix_encoding_matches_the_lpm_normal_form() {
+        assert_eq!(
+            encode_blocked_prefix("10.0.0.0".parse().unwrap(), 8),
+            (
+                104,
+                [
+                    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 10, 0,
+                    0, 0
+                ]
+            )
+        );
+        assert_eq!(
+            encode_blocked_prefix("2001:db8::".parse().unwrap(), 32),
+            (
+                32,
+                [
+                    0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                ]
+            )
+        );
     }
 
 
@@ -1189,6 +1787,7 @@ mod content_key_tests {
             schema_version: Some(2),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -1749,7 +2348,11 @@ impl AppliedFold {
             mapping_ops: self.mapping_ops.clone(),
             schema_version: self.schema_version,
         
-            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, }
+            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None,
+            // Issue #339 U1: the block list is NEVER part of the folded world —
+            // it is config-derived state, re-carried in full by every emitting
+            // transaction, so the persisted fold leaves it empty by decision.
+            blocked_prefixes: Vec::new(), }
     }
 
     /// The folded leaf op for a circuit (the dynamic-CAKE driver's
@@ -1800,6 +2403,7 @@ mod oracle1_equivalence_tests {
             lpm_delta: Vec::new(),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
     fn fold_seq(base: &DataplaneTransaction, seq: &[DataplaneTransaction]) -> DataplaneTransaction {
@@ -1968,6 +2572,7 @@ mod d1_mapping_model_tests {
             schema_version: None,
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -2198,6 +2803,7 @@ mod tunnel_prefix_op_tests {
             schema_version: None,
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -2239,5 +2845,227 @@ mod tunnel_prefix_op_tests {
         assert_eq!(left, vec![map_prefix(200, "10.1.1.0", 24, "b")]);
         fold.fold(&tx(vec![DataplaneMappingOp::Clear]));
         assert!(fold.to_transaction("t").mapping_ops.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod reparent_classifier_tests {
+    use super::*;
+
+    fn mk_tx() -> DataplaneTransaction {
+        DataplaneTransaction {
+            generation: "g".to_string(),
+            inner_ops: Vec::new(),
+            leaf_ops: Vec::new(),
+            mapping_ops: Vec::new(),
+            lpm_delta: Vec::new(),
+            steering_vlans: Vec::new(),
+            schema_version: Some(1),
+            apply_mode: ApplyMode::Incremental,
+            circuit_capacity: Some(1024),
+            blocked_prefixes: Vec::new(),
+        }
+    }
+
+    fn inner(node: &str, parent: &str) -> DataplaneInnerOp {
+        DataplaneInnerOp::Upsert {
+            node_id: node.to_string(),
+            parent_node_id: parent.to_string(),
+            download: DataplaneRatePair {
+                commit_kbps: 100_000,
+                ceil_kbps: 1_000_000,
+            },
+            upload: DataplaneRatePair {
+                commit_kbps: 100_000,
+                ceil_kbps: 1_000_000,
+            },
+        }
+    }
+
+    fn leaf(cid: &str, parent: &str, dl_ceil: u32, ul_ceil: u32) -> DataplaneLeafOp {
+        DataplaneLeafOp::Upsert {
+            circuit_id: cid.to_string(),
+            parent_node_id: parent.to_string(),
+            download: DataplaneRatePair {
+                commit_kbps: 1_000,
+                ceil_kbps: dl_ceil,
+            },
+            upload: DataplaneRatePair {
+                commit_kbps: 1_000,
+                ceil_kbps: ul_ceil,
+            },
+            aqm: DataplaneLeafAqm::Cake {
+                diffserv4: true,
+                rtt_ms: None,
+            },
+            admin_up: true,
+        }
+    }
+
+    #[test]
+    fn inner_move_to_empty_orphans_single_owner_is_same_or_shrink_no_move() {
+        // Jackrabbit Medano Heights Apt 2 -> Orphans shape (single worker in subtree).
+        let applied_inners = HashMap::from([
+            ("apt3".to_string(), "root".to_string()),
+            ("apt2".to_string(), "apt3".to_string()),
+            ("apt2_ap".to_string(), "apt2".to_string()),
+            ("orphans".to_string(), "root".to_string()),
+        ]);
+        let mut succ_inners = applied_inners.clone();
+        succ_inners.insert("apt2".to_string(), "orphans".to_string());
+        let rows = vec![
+            ("c1".to_string(), "apt2_ap".to_string(), 0),
+            ("c2".to_string(), "apt2_ap".to_string(), 0),
+            ("c3".to_string(), "apt3".to_string(), 1),
+        ];
+        assert_eq!(
+            classify_reparent_plan(&rows, &applied_inners, &HashMap::new(), &succ_inners),
+            ReparentPlan::SameOrShrinkNoMove
+        );
+    }
+
+    #[test]
+    fn inner_move_to_empty_orphans_two_workers_consolidates_via_rehome() {
+        // Medano Heights Apt 2 has leaves on w0 (3) and w1 (1) moving to empty Orphans:
+        // consolidates w1 -> w0 via single RehomeMovePlan.
+        let applied_inners = HashMap::from([
+            ("apt3".to_string(), "root".to_string()),
+            ("apt2".to_string(), "apt3".to_string()),
+            ("apt2_ap".to_string(), "apt2".to_string()),
+            ("orphans".to_string(), "root".to_string()),
+        ]);
+        let mut succ_inners = applied_inners.clone();
+        succ_inners.insert("apt2".to_string(), "orphans".to_string());
+        let rows = vec![
+            ("c1".to_string(), "apt2_ap".to_string(), 0),
+            ("c2".to_string(), "apt2_ap".to_string(), 0),
+            ("c3".to_string(), "apt2_ap".to_string(), 0),
+            ("c4".to_string(), "apt2_ap".to_string(), 1),
+            ("c5".to_string(), "apt3".to_string(), 1),
+        ];
+        assert_eq!(
+            classify_reparent_plan(&rows, &applied_inners, &HashMap::new(), &succ_inners),
+            ReparentPlan::RehomeMovePlan {
+                from: 1,
+                to: 0,
+                moved_circuit_ids: vec!["c4".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn empty_dest_single_owner_outside_ancestor_allowed_rehomes_all_entering_leaves() {
+        // Rev 4 closure #3: single-owner entering an empty child under a non-empty ancestor
+        // whose owner set does NOT contain that owner must re-home to ancestor_allowed.
+        let applied_inners = HashMap::from([
+            ("site_a".to_string(), "root".to_string()),
+            ("site_b".to_string(), "root".to_string()),
+            ("empty_ap".to_string(), "site_b".to_string()),
+        ]);
+        let rows = vec![
+            ("c1".to_string(), "site_a".to_string(), 0),
+            ("c2".to_string(), "site_b".to_string(), 1),
+        ];
+        let reparented = HashMap::from([("c1".to_string(), "empty_ap".to_string())]);
+        assert_eq!(
+            classify_reparent_plan(&rows, &applied_inners, &reparented, &applied_inners),
+            ReparentPlan::RehomeMovePlan {
+                from: 0,
+                to: 1,
+                moved_circuit_ids: vec!["c1".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn leaf_into_moved_subtree_fails_closed_to_r3() {
+        let applied_inners = HashMap::from([
+            ("site_a".to_string(), "root".to_string()),
+            ("site_b".to_string(), "root".to_string()),
+            ("sub".to_string(), "site_a".to_string()),
+        ]);
+        let mut succ_inners = applied_inners.clone();
+        succ_inners.insert("sub".to_string(), "site_b".to_string());
+        let rows = vec![
+            ("c1".to_string(), "site_a".to_string(), 0),
+            ("c2".to_string(), "site_b".to_string(), 1),
+        ];
+        let reparented = HashMap::from([("c1".to_string(), "sub".to_string())]);
+        assert!(matches!(
+            classify_reparent_plan(&rows, &applied_inners, &reparented, &succ_inners),
+            ReparentPlan::RequiresR3(reason) if reason == "leaf-into-moved-subtree"
+        ));
+    }
+
+    #[test]
+    fn order_inner_moves_orders_chain_and_rejects_swap_cycle() {
+        let applied = HashMap::from([
+            ("a".to_string(), "root".to_string()),
+            ("b".to_string(), "a".to_string()),
+        ]);
+        // Swap: a -> b, b -> root. Must move b -> root BEFORE a -> b!
+        let ordered = order_inner_moves(
+            &applied,
+            &[
+                ("a".to_string(), "root".to_string(), "b".to_string()),
+                ("b".to_string(), "a".to_string(), "root".to_string()),
+            ],
+        )
+        .expect("acyclic order exists");
+        assert_eq!(ordered[0].0, "b");
+        assert_eq!(ordered[1].0, "a");
+
+        // Pure cycle: a -> b, b -> a (when neither exits).
+        assert!(
+            order_inner_moves(
+                &applied,
+                &[
+                    ("a".to_string(), "root".to_string(), "b".to_string()),
+                    ("b".to_string(), "a".to_string(), "a".to_string()),
+                ],
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn is_pure_reparent_and_rates_guards_blocked_prefixes_and_upload_4g() {
+        let mut applied = mk_tx();
+        applied.inner_ops.push(inner("s1", "root"));
+        applied.inner_ops.push(inner("s2", "root"));
+        applied.leaf_ops.push(leaf("c1", "s1", 100_000, 100_000));
+        let blocked = vec![encode_blocked_prefix("198.51.100.0".parse().unwrap(), 24)];
+        applied.blocked_prefixes = blocked.clone();
+
+        let mut delta = mk_tx();
+        delta.leaf_ops.push(leaf("c1", "s2", 100_000, 100_000));
+        delta.blocked_prefixes = blocked;
+        // Steady blocked prefixes -> allowed.
+        assert!(is_pure_reparent_and_rates(
+            &delta,
+            &applied,
+            &applied.blocked_prefixes,
+            delta.circuit_capacity,
+            applied.circuit_capacity,
+        ));
+        // Clearing blocked prefixes -> rejected.
+        delta.blocked_prefixes.clear();
+        assert!(!is_pure_reparent_and_rates(
+            &delta,
+            &applied,
+            &applied.blocked_prefixes,
+            delta.circuit_capacity,
+            applied.circuit_capacity,
+        ));
+        // Upload >4G -> rejected.
+        delta.blocked_prefixes = applied.blocked_prefixes.clone();
+        delta.leaf_ops = vec![leaf("c1", "s2", 100_000, 5_000_000)];
+        assert!(!is_pure_reparent_and_rates(
+            &delta,
+            &applied,
+            &applied.blocked_prefixes,
+            delta.circuit_capacity,
+            applied.circuit_capacity,
+        ));
     }
 }

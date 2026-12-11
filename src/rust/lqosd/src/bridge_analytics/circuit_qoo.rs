@@ -144,15 +144,17 @@ impl CircuitQooAccumulator {
     /// resolvable parent** (which the ring fold skipped) **now scores** into the
     /// per-circuit + global pools — it contributes to no node (its
     /// `resolve_ancestors` chain is empty).
-    pub fn fold_tick<F, A>(
+    pub fn fold_tick<F, G, A>(
         &mut self,
         flows: &[FlowRow],
         resolve_host: F,
+        resolve_slot: G,
         resolve_ancestors: A,
         excluded_circuits: &FxHashSet<String>,
         profile: Option<&QooProfile>,
     ) where
         F: Fn(&IpAddr) -> Option<String>,
+        G: Fn(u64) -> Option<String>,
         A: Fn(&str) -> Vec<String>,
     {
         let Some(profile) = profile else {
@@ -165,7 +167,9 @@ impl CircuitQooAccumulator {
             if flow.id.protocol != 6 {
                 continue;
             }
-            let Some(circuit_id) = resolve_host(&flow.id.subscriber_ip) else {
+            let Some(circuit_id) = resolve_host(&flow.id.subscriber_ip)
+                .or_else(|| resolve_slot(flow.id.circuit_id))
+            else {
                 continue;
             };
             if excluded_circuits.contains(&circuit_id) {
@@ -422,8 +426,33 @@ mod tests {
         Some("c1".to_string())
     }
 
+    fn no_slots(_slot: u64) -> Option<String> {
+        None
+    }
+
     fn none_excluded() -> FxHashSet<String> {
         FxHashSet::default()
+    }
+
+    /// `lqos-74t.219` follow-up: a tunnel-only flow has no catalog IP, so it
+    /// joins its circuit through the bridge slot and still scores.
+    #[test]
+    fn slot_mapped_tunnel_flow_scores_by_circuit() {
+        let mut flow = flow_legs(&[10_000; 5], &[100_000; 5], 1_000, 1_000);
+        flow.id.circuit_id = 42;
+        let mut acc = CircuitQooAccumulator::new();
+        acc.fold_tick(
+            &[flow],
+            |_| None,
+            |slot| (slot == 42).then(|| "unit-1000".to_string()),
+            |_| vec!["site1".to_string()],
+            &none_excluded(),
+            Some(&profile_p90()),
+        );
+        assert!(
+            acc.publish().by_circuit.contains_key("unit-1000"),
+            "the tunnel circuit scores through the slot"
+        );
     }
 
     /// The retired ring-analogue pool: concat every flow's raw leg samples, compose
@@ -478,7 +507,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &flows,
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -502,7 +531,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &flows,
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -545,7 +574,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &flows,
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -572,7 +601,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &[f],
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -608,6 +637,7 @@ mod tests {
         acc.fold_tick(
             &[f1, f2],
             resolve,
+            no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -686,7 +716,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &flows,
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -717,7 +747,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &[with_rtt],
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -739,7 +769,7 @@ mod tests {
         let mut acc2 = CircuitQooAccumulator::new();
         acc2.fold_tick(
             &[no_rtt],
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -766,6 +796,7 @@ mod tests {
         acc.fold_tick(
             &[f.clone()],
             |_| Some("orphan".to_string()),
+            no_slots,
             |_| vec!["site1".to_string()],
             &excluded,
             Some(&profile_p90()),
@@ -776,6 +807,7 @@ mod tests {
         acc2.fold_tick(
             &[f],
             |_| None,
+            no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -793,7 +825,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &[flow_legs(&[10_000; 5], &[10_000; 5], 1_000, 1_000)],
-            resolve_one,
+            resolve_one, no_slots,
             |_| Vec::new(),
             &none_excluded(),
             None,
@@ -807,7 +839,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &[flow(17, 5_000_000, 5_000_000, vec![10_000; 8])],
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -826,7 +858,7 @@ mod tests {
         let mut acc = CircuitQooAccumulator::new();
         acc.fold_tick(
             &[low],
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),
@@ -856,7 +888,7 @@ mod tests {
         let mut acc2 = CircuitQooAccumulator::new();
         acc2.fold_tick(
             &[ok],
-            resolve_one,
+            resolve_one, no_slots,
             |_| vec!["site1".to_string()],
             &none_excluded(),
             Some(&profile_p90()),

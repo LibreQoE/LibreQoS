@@ -1,6 +1,7 @@
 mod last_24_hours;
 mod shaper_status;
 
+use crate::lts2_sys::control_channel::current_shaper_version;
 use crate::lts2_sys::lts2_client::{LicenseStatus, set_license_status};
 use crate::node_manager::auth::LoginResult;
 use crate::node_manager::local_api::circuit_count;
@@ -32,6 +33,10 @@ struct SignupStartRequest {
     node_id: String,
     node_name: String,
     active_circuits: usize,
+    /// Absent on builds older than capacity billing; Insight reads absence as
+    /// "before capacity billing" and hides the capacity purchase flow.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shaper_version: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -180,6 +185,7 @@ pub async fn lts_trial_start_signup_data() -> Result<String, StatusCode> {
         node_id: config.node_id.clone(),
         node_name: config.node_name.clone(),
         active_circuits: circuit_count::circuit_count_data().count,
+        shaper_version: current_shaper_version(),
     };
     debug!(
         node_id = %request.node_id,
@@ -366,10 +372,30 @@ pub fn retry_license_check_data(login: LoginResult) -> Result<LtsCapabilitiesSum
 #[cfg(test)]
 mod tests {
     use super::{
-        SignupCheckResponse, SignupCheckState, build_insight_url, classify_signup_check_response,
-        normalize_insight_base_url,
+        SignupCheckResponse, SignupCheckState, SignupStartRequest, build_insight_url,
+        classify_signup_check_response, normalize_insight_base_url,
     };
+    use crate::lts2_sys::control_channel::current_shaper_version;
+    use serde::Deserialize;
     use uuid::Uuid;
+
+    /// The pre-`shaper_version` request: what a build older than capacity
+    /// billing sends, and what every build sends when the version is unknown.
+    #[derive(Deserialize)]
+    struct LegacySignupStartRequest {
+        node_id: String,
+        node_name: String,
+        active_circuits: usize,
+    }
+
+    fn signup_start_request(shaper_version: Option<&str>) -> SignupStartRequest {
+        SignupStartRequest {
+            node_id: "node-1".to_string(),
+            node_name: "Node 1".to_string(),
+            active_circuits: 42,
+            shaper_version: shaper_version.map(str::to_string),
+        }
+    }
 
     #[test]
     fn normalize_insight_base_url_defaults_to_hosted_insight() {
@@ -437,6 +463,53 @@ mod tests {
         assert_eq!(
             classify_signup_check_response(response),
             Ok(SignupCheckState::Provisioned { account_key })
+        );
+    }
+
+    #[test]
+    fn signup_start_request_sends_the_license_shaper_version() {
+        // `current_shaper_version` is the exact value `license_message` sends
+        // in `WsMessage::License` (pinned in control_channel's tests), so the
+        // sign-up claim reports the same version as the license handshake.
+        let version = current_shaper_version().expect("a build stamp must report a version");
+        let value = serde_json::to_value(signup_start_request(Some(&version)))
+            .expect("signup start request should serialize");
+
+        assert_eq!(value["shaper_version"], version);
+    }
+
+    #[test]
+    fn signup_start_request_omits_the_version_key_when_absent() {
+        let value = serde_json::to_value(signup_start_request(None))
+            .expect("signup start request should serialize");
+        let mut keys = value
+            .as_object()
+            .expect("signup start request serializes as a JSON object")
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>();
+        keys.sort();
+
+        assert_eq!(keys, ["active_circuits", "node_id", "node_name"]);
+    }
+
+    #[test]
+    fn legacy_signup_start_request_without_a_version_still_decodes() {
+        let legacy = serde_json::json!({
+            "node_id": "node-1",
+            "node_name": "Node 1",
+            "active_circuits": 42,
+        });
+        let decoded: LegacySignupStartRequest = serde_json::from_value(legacy.clone())
+            .expect("a request without shaper_version must decode");
+
+        assert_eq!(decoded.node_id, "node-1");
+        assert_eq!(decoded.node_name, "Node 1");
+        assert_eq!(decoded.active_circuits, 42);
+        assert_eq!(
+            serde_json::to_value(signup_start_request(None)).expect("should serialize"),
+            legacy,
+            "an absent version must reproduce the legacy request body byte for byte",
         );
     }
 }

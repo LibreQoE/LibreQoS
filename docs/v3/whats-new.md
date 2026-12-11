@@ -39,6 +39,12 @@
   simple FIFO queue and switch to CAKE when they carry traffic. Capacity then
   depends on how many circuits run CAKE at once, not on the total subscriber
   count.
+- **Virtual Lanes** isolate congested subscriber-local flows (such as saturated
+  in-home 2.4 GHz Wi-Fi) into an on-demand COBALT queue without slowing wired
+  Ethernet, 5 GHz Wi-Fi, or neighboring circuits, while vetoing during shared
+  AP/OLT congestion. Per-circuit opt-in by default, with a live fleet-wide
+  switch in **Configuration → Tuning** (`[tuning] virtual_lanes_enabled`). See
+  [Virtual Lanes](virtual-lanes.md).
 - **Per-direction RTT, retransmit and packet counters are back** in flows, hosts,
   the heatmap and the live views.
 - **Unknown-IP tracking** shows traffic from hosts that match no circuit. See

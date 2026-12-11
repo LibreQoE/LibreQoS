@@ -8,7 +8,7 @@ use lqos_netplan_helper::transaction::{
     HelperPaths, PendingChildren, confirm_transaction, helper_status,
     inspect_with_paths, retry_shaping_transaction, revert_transaction, rollback_transaction,
 };
-pub use lqos_netplan_helper::{NetworkModeInspection, inspect_network_mode};
+pub use lqos_netplan_helper::NetworkModeInspection;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use tokio::sync::Mutex;

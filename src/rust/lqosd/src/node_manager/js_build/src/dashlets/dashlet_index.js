@@ -1,4 +1,5 @@
 import {t} from "../i18n/index.js";
+import {AcmV2LanesDash} from "./acm_v2_lanes_dash";
 import {ThroughputBpsDash} from "./throughput_bps_dash";
 import {ThroughputPpsDash} from "./throughput_pps_dash";
 import {ShapedUnshapedDash} from "./shaped_unshaped_dash";
@@ -6,6 +7,9 @@ import {TrackedFlowsCount} from "./tracked_flow_count_dash";
 import {ThroughputRingDash} from "./throughput_ring_dash";
 import {LiveTrafficPulseDash} from "./live_traffic_pulse_dash";
 import {RttHistoDash} from "./rtt_histo_dash";
+import {DnsLatencyDash} from "./dns_latency_dash";
+import {DnsResolversDash} from "./dns_resolvers_dash";
+import {DnsStatusDash} from "./dns_status_dash";
 import {Top10Downloaders} from "./top10_downloaders";
 import {Worst10Downloaders} from "./worst10_downloaders";
 import {Top10FlowsBytes} from "./top10flows_bytes";
@@ -61,6 +65,9 @@ export const DashletMenu = [
     { name: () => t("dashlet.name.last_5_minutes_throughput"), category: () => t("dashlet.category.throughput"), tag: "throughputRing", size: 6 },
     { name: () => t("dashlet.name.live_traffic_pulse"), category: () => t("dashlet.category.executive"), tag: "throughputRing30", size: 12 },
     { name: () => t("dashlet.name.round_trip_time_histogram"), category: () => t("dashlet.category.rtt"), tag: "rttHistogram", size: 6 },
+    { name: () => t("dashlet.name.dns_latency_histogram"), category: () => t("dashlet.category.dns"), tag: "dnsLatencyHistogram", size: 6 },
+    { name: () => t("dashlet.name.dns_resolvers"), category: () => t("dashlet.category.dns"), tag: "dnsResolvers", size: 6 },
+    { name: () => t("dashlet.name.dns_status"), category: () => t("dashlet.category.dns"), tag: "dnsStatus", size: 12 },
     { name: () => t("dashlet.name.top_10_downloaders"), category: () => t("dashlet.category.top_10"), tag: "top10downloaders", size: 6 },
     { name: () => t("dashlet.name.top_10_downloaders_visual"), category: () => t("dashlet.category.top_10"), tag: "top10downloadersV", size: 6 },
     { name: () => t("dashlet.name.top_10_uploaders"), category: () => t("dashlet.category.top_10"), tag: "top10uploaders", size: 6 },
@@ -80,6 +87,7 @@ export const DashletMenu = [
     { name: () => t("dashlet.name.network_tree_summary"), category: () => t("dashlet.category.tree"), tag: "treeSummary", size: 6 },
     { name: () => t("dashlet.name.combined_top_10_box"), category: () => t("dashlet.category.top_10"), tag: "combinedTop10", size: 6 },
     { name: () => t("dashlet.name.total_cake_stats"), category: () => t("dashlet.category.cake"), tag: "totalCakeStats", size: 3 },
+    { name: () => t("dashlet.name.acm_v2_lanes"), category: () => t("dashlet.category.queue_management"), tag: "acmV2Lanes", size: 12 },
     { name: () => t("dashlet.name.total_tcp_retransmits"), category: () => t("dashlet.category.retransmits"), tag: "totalRetransmits", size: 3 },
     { name: () => t("dashlet.name.network_tree_sankey"), category: () => t("dashlet.category.tree"), tag: "networkTreeSankey", size: 6 },
     { name: () => t("dashlet.name.round_trip_time_histogram_3d"), category: () => t("dashlet.category.rtt"), tag: "rttHistogram3D", size: 12 },
@@ -117,6 +125,9 @@ export function widgetFactory(widgetName, count) {
         case "throughputRing":  widget = new ThroughputRingDash(count); break;
         case "throughputRing30": widget = new LiveTrafficPulseDash(count); break;
         case "rttHistogram":    widget = new RttHistoDash(count); break;
+        case "dnsLatencyHistogram": widget = new DnsLatencyDash(count); break;
+        case "dnsResolvers":    widget = new DnsResolversDash(count); break;
+        case "dnsStatus":       widget = new DnsStatusDash(count); break;
         case "rttHistogram3D":    widget = new RttHisto3dDash(count); break;
         case "top10downloaders":widget = new Top10Downloaders(count); break;
         case "top10downloadersV":widget = new Top10DownloadersVisual(count); break;
@@ -137,6 +148,7 @@ export function widgetFactory(widgetName, count) {
         case "treeSummary"      : widget = new TopTreeSummary(count); break;
         case "combinedTop10"    : widget = new CombinedTopDashlet(count); break;
         case "totalCakeStats"   : widget = new QueueStatsTotalDash(count); break;
+        case "acmV2Lanes"       : widget = new AcmV2LanesDash(count); break;
         case "totalRetransmits" : widget = new TcpRetransmitsDash(count); break;
         case "networkTreeSankey": widget = new TopTreeSankey(count); break;
         case "ltsShaperStatus"  : widget = new LtsShaperStatus(count); break;

@@ -19,37 +19,40 @@ pass-through (`observe`).
 `shape`.
 
 ### Configuration
-`bridge_rs` resolves its queue mode from **`/etc/libreqos/bridge.conf`**
-(`"queue_mode": "shape" | "observe"`) or the **`LIBREQOS_DPDK_QUEUE_MODE`**
-environment variable in `/etc/libreqos/bridge.env` (the typed `bridge.conf`
-field wins when set).
+**`lqos.conf [queues] queue_mode` is the canonical operator surface.** The
+`libreqos-ports-plan.service` oneshot renders it into the managed
+`/etc/libreqos/bridge.env.d/50-ports.conf` as `LIBREQOS_DPDK_QUEUE_MODE` before
+the bridge's environment is loaded:
 
-```json
-{
-  "schema_version": 1,
-  "queue_mode": "observe"
-}
+```toml
+[queues]
+queue_mode = "observe"
 ```
 
-Or in `/etc/libreqos/bridge.env`:
+The **typed `bridge.conf.queue_mode` key is DEPRECATED**: it is still read as a
+warned fallback only when no environment value exists, and the rendered
+environment value wins. Remove it from existing `bridge.conf` files.
+
+An advanced operator may override the rendered value from a later
+`/etc/libreqos/bridge.env.d/60-*.conf` drop-in (a later `EnvironmentFile` wins):
 
 ```bash
 LIBREQOS_DPDK_QUEUE_MODE=observe
 ```
 
-Then restart the bridge manually to apply the change:
+Then restart the bridge to apply the change:
 
 ```bash
 sudo systemctl restart libreqos-bridge
 ```
 
 ```{warning}
-Setting `[queues] queue_mode` in `/etc/libreqos/lqos.conf` (or toggling **Queue
-Mode** in the WebUI) updates the control-plane config only — the control-plane
-reload path **never restarts `libreqos-bridge`** and does not write
-`bridge.conf.queue_mode` or `LIBREQOS_DPDK_QUEUE_MODE`. To actually switch the
-running bridge between `shape` and `observe`, update `bridge.conf` or
-`bridge.env` and restart `libreqos-bridge`.
+The **Queue Mode** toggle in the WebUI is status-only: it saves
+`[queues] queue_mode` to `lqos.conf` and shows configured vs running, but the
+control-plane reload path **never restarts `libreqos-bridge`** and cannot apply
+the boot-resolved mode. To actually switch the running bridge between `shape`
+and `observe`, restart `libreqos-bridge` after saving (the ports-plan oneshot
+re-renders the managed block first).
 ```
 
 ### Safe Rollout Advice & Caveats
@@ -62,6 +65,13 @@ running bridge between `shape` and `observe`, update `bridge.conf` or
   between `shape` and `observe` requires restarting `libreqos-bridge` and
   causes a brief dataplane interruption. Plan mode switches during a
   maintenance window or after draining traffic onto your bypass path.
+- **Topology/import changes also need a bridge restart in `observe`:** the
+  control-plane publisher does not emit classifier changes to a bridge running
+  `observe` (the bridge is boot-frozen by design). After an integration import
+  or topology change, restart `libreqos-bridge` to load the current classifier.
+  When the bridge detects that the current transaction is newer than its
+  applied generation, it raises the urgent
+  **`CLASSIFIER_STALE_RESTART_REQUIRED`**; restart the bridge to clear it.
 
 ### Verify
 ```bash

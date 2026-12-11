@@ -58,16 +58,21 @@ and `[queues]` bandwidth values aligned when changing link capacity.
 | Key | Purpose | Default / Notes |
 |---|---|---|
 | `default_sqm` | Default leaf SQM for circuits without `sqm_override` | `"cake diffserv4"` |
-| `queue_mode` | `"shape"` or `"observe"` (control-plane setting only) | `"shape"` — to change the running bridge, set `bridge.conf.queue_mode` or `LIBREQOS_DPDK_QUEUE_MODE` and restart `libreqos-bridge` (see [Queue modes, SQM, and CakeCore](queue-modes-and-sqm.md)) |
+| `queue_mode` | `"shape"` or `"observe"` — the canonical operator surface for the bridge | `"shape"` — `lqos_setup` renders it into the managed `50-ports.conf` as `LIBREQOS_DPDK_QUEUE_MODE`; restart `libreqos-bridge` to apply (the mode is boot-resolved). The typed `bridge.conf.queue_mode` is deprecated and loses to this value (see [Queue modes, SQM, and CakeCore](queue-modes-and-sqm.md)) |
 | `downlink_bandwidth_mbps` / `uplink_bandwidth_mbps` | Fallback root rates (also read by `ports-plan`) | Keep aligned with `[dataplane]` |
 | `generated_pn_download_mbps` / `generated_pn_upload_mbps` | Default rates for auto-generated parent nodes | Used by integrations |
-| `workers` | Optional fixed DPDK worker core count | Unset = auto-sized by `lqos_setup` before first activation |
+| `workers` | Optional fixed DPDK worker core count. Applied on the next `libreqos-bridge` restart (the ports-plan oneshot re-renders `50-ports.conf`) | Unset = auto-sized from the link/cores/NIC queues |
 | `override_available_queues` | Optional CAKE/placement queue-build count override (not NIC hardware queues) | Leave unset unless instructed |
 | `use_binpacking` | Placement packing preference | Optional |
 
 ## `[bridge]` — Two-Port and Transparent Multi-Wire Bridge (`etc/v15/bridge.rs`)
 
 For standard two-port bridges, `[bridge]` sets `to_internet` and `to_network`.
+
+| Key | Purpose | Default / Notes |
+|---|---|---|
+| `mtu` | Optional IP MTU for the DPDK dataplane ports | `1500` — valid `576..=9000`; `lqos_setup` renders it into the managed `50-ports.conf` as `LIBREQOS_DPDK_MTU`; restart `libreqos-bridge` to apply |
+
 For LAG / LACP pass-through deployments (`1..=8` transparent WAN↔LAN pairs on
 one NUMA node), define `[[bridge.wires]]` instead:
 
@@ -108,7 +113,7 @@ worker sizing, and LACP/BFD rules.
 | `[topology]` | `topology.rs` | Active topology source (`ShapedDevices` vs `LibreQoS network` vs CRM integration). |
 | `[integration_common]` + vendor blocks | `integration_common.rs`, `*_integration.rs` | Shared refresh cadence (`queue_refresh_interval_mins`) and UISP/Splynx/Sonar/Powercode/VISP/Netzur/WISPGate settings. See [Integrations](integrations.md). |
 | `[maintenance_window]` / `[ap_polling]` / `[mikrotik_ipv6]` | `maintenance_window.rs`, `ap_polling.rs`, `mikrotik_ipv6.rs` | Scheduled maintenance windows, SNMP AP capacity polling, and MikroTik IPv6 prefix sync. |
-| `[tuning]` | `tuning.rs` | Linux NIC tuning — **applies only to the management NIC**, not DPDK dataplane ports. |
+| `[tuning]` | `tuning.rs` | Linux management-NIC tuning plus `worker_capacity_mbps` and `virtual_lanes_enabled` (default `false`; live fleet-wide toggle for [Virtual Lanes](virtual-lanes.md)). |
 
 ## Retired v2 Keys and Aliases
 

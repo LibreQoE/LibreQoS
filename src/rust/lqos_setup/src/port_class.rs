@@ -87,6 +87,7 @@ caveats apply (the AF_XDP adapter is unfinished on virtio).";
 fn tier2_pmd(driver: &str) -> Option<&'static str> {
     Some(match driver {
         "ice" => "ice",
+        "iavf" => "iavf",
         "igb" => "igb",
         "e1000e" => "e1000",
         "vmxnet3" => "vmxnet3",
@@ -97,6 +98,21 @@ fn tier2_pmd(driver: &str) -> Option<&'static str> {
         "sfc" => "sfc",
         _ => return None,
     })
+}
+
+/// The DPDK PMDs actually shipped by the dataplane package. This is the same
+/// single-source file the bridge inventory and the build fail-closed on; a
+/// driver whose PMD is absent is classified (Tier 2) but must not get a
+/// managed bind plan.
+const PACKAGED_PMDS: &str =
+    include_str!("../../../../../rust/libreqos_dpdk/bridge_rs/src/dpdk_core/pmds_expected.txt");
+
+fn pmd_is_packaged(pmd: &str) -> bool {
+    PACKAGED_PMDS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .any(|line| line == pmd || line.strip_prefix("net_") == Some(pmd))
 }
 
 impl NicTier {
@@ -111,8 +127,9 @@ impl NicTier {
         }
         if let Some(pmd) = tier2_pmd(driver) {
             // Reuse the PCI derivation; the class follows the driver family.
+            // mlx4 is the ConnectX family: in-place like mlx5, never vfio.
             let class = match pmd {
-                "vmxnet3" => PortClass::Intel,
+                "mlx4" => PortClass::Mlx5,
                 _ => PortClass::Intel,
             };
             return Self::Tier2 { class, pmd };
@@ -304,6 +321,14 @@ pub fn derived_workers(link_mbps: u64, physical_cores: u32, nic_queue_count: u32
     worker_target(link_mbps).min(cores).min(queues).max(1)
 }
 
+/// The queue count written to the plan: match the worker count (the bridge's
+/// own `--rx-queues`/`--tx-queues` default), capped by the NIC/VM maximum so a
+/// stale or oversized worker override can never request more queues than the
+/// hardware supports. `queues == workers` whenever the NIC allows it.
+pub fn planned_queues(workers: u32, nic_queue_count: u32) -> u32 {
+    workers.min(nic_queue_count).max(1)
+}
+
 /// The legacy WAS-only count (`max(1, min(rate_workers(link), cores-2))`),
 /// retained for comparison/tests; [`derived_workers`] is what the writer uses.
 pub fn was_workers(link_mbps: u64, physical_cores: u32) -> u32 {
@@ -420,10 +445,54 @@ pub fn resolve_worker_source(
     (derived, WorkersSource::Derived, WorkerAdoption::None)
 }
 
+/// The bridge runtime knobs rendered into the SAME managed block as the
+/// worker/queue plan (bridge-settings ownership card, Unit 3): the queue mode
+/// from `[queues] queue_mode`, the IP MTU from `[bridge] mtu`, and any stale
+/// typed `bridge.conf` queue mode that must be warned about (it is deprecated;
+/// the rendered env value wins at boot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimePlanSettings {
+    /// `"shape"` or `"observe"` (from `lqos.conf [queues] queue_mode`).
+    pub queue_mode: &'static str,
+    /// The IP-layer MTU rendered as `LIBREQOS_DPDK_MTU`.
+    pub mtu: u16,
+    /// A stale typed `bridge.conf` `queue_mode`, when present. Never written;
+    /// only reported (the typed key is deprecated and loses to the env).
+    pub typed_bridge_queue_mode: Option<String>,
+    /// The legacy main `bridge.env` queue-mode value, read only for an explicit
+    /// migration warning when the managed block would override it.
+    pub main_env_queue_mode: Option<String>,
+    /// The legacy main `bridge.env` MTU value, read only for the warning.
+    pub main_env_mtu: Option<String>,
+}
+
+impl Default for RuntimePlanSettings {
+    fn default() -> Self {
+        Self {
+            queue_mode: "shape",
+            mtu: MTU_DEFAULT,
+            typed_bridge_queue_mode: None,
+            main_env_queue_mode: None,
+            main_env_mtu: None,
+        }
+    }
+}
+
+/// The managed-block queue-mode env key (rendered from `[queues] queue_mode`).
+pub const ENV_QUEUE_MODE: &str = "LIBREQOS_DPDK_QUEUE_MODE";
+/// The managed-block MTU env key (rendered from `[bridge] mtu`).
+pub const ENV_MTU: &str = "LIBREQOS_DPDK_MTU";
+/// The default IP MTU (mirrors `bridge_rs::config::MTU_DEFAULT`).
+pub const MTU_DEFAULT: u16 = 1500;
+/// The minimum supported IP MTU (mirrors the bridge's accepted range).
+pub const MTU_MIN: u16 = 576;
+/// The maximum supported IP MTU (mirrors `bridge_rs::config::MTU_MAX_QUALIFIED`).
+pub const MTU_MAX: u16 = 9000;
+
 /// The facts the wiring slice gathers (B.4.1): the link demand from lqos.conf's
 /// `max(downlink, uplink)` bandwidth keys, the HT-COLLAPSED physical core count,
 /// the A0 NIC/VM queue fact, and the resolved worker provenance.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PortsPlanFacts {
     /// The worker-sizing link: **`max(down, up)`**, not the sum. The 250-anchor
     /// is a per-direction rule; a 2.5G/2.5G box sizes at 2.5G. The value is also
@@ -441,6 +510,8 @@ pub struct PortsPlanFacts {
     pub worker_adoption: WorkerAdoption,
     /// `false` when the cpu topology was unreadable (the caller WARNs).
     pub topology_ok: bool,
+    /// The queue-mode / MTU runtime settings rendered into the same block.
+    pub runtime: RuntimePlanSettings,
 }
 
 /// The outcome of a plan write (what the operator should be told).
@@ -454,16 +525,61 @@ pub struct ManagedPlanOutcome {
     pub source: WorkersSource,
 }
 
-/// The HT-COLLAPSED physical core count from sysfs (one per `topology/core_id`
-/// per socket). The rule must never see a LOGICAL count.
-pub fn physical_core_count_at(cpu_root: &Path) -> (u32, bool) {
+/// Parse the lowest CPU ID from a Linux sysfs CPU list such as `"0,36"`,
+/// `"0-1"`, or `"0,18,36,54"`. Returns `None` on empty or malformed input so
+/// callers fall back cleanly to `(physical_package_id, core_id)`.
+fn parse_cpu_list_min(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut min_cpu: Option<u32> = None;
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let lo = if let Some((a, b)) = part.split_once('-') {
+            let a = a.trim().parse::<u32>().ok()?;
+            let b = b.trim().parse::<u32>().ok()?;
+            if a > b {
+                return None;
+            }
+            a
+        } else {
+            part.parse::<u32>().ok()?
+        };
+        min_cpu = Some(min_cpu.map_or(lo, |cur| cur.min(lo)));
+    }
+    min_cpu
+}
+
+/// True unless `<cpu_dir>/online` explicitly reads `"0"`. On Linux `cpu0`
+/// typically has no `online` file and synthetic test fixtures omit it; both
+/// count as online.
+fn cpu_is_online(cpu_dir: &Path) -> bool {
+    match std::fs::read_to_string(cpu_dir.join("online")) {
+        Ok(val) => val.trim() != "0",
+        Err(_) => true,
+    }
+}
+
+/// Key identifying a single physical core in sysfs: prefers the lowest CPU ID
+/// in `topology/thread_siblings_list` (handles HT/SMT and multi-die/VM
+/// topologies where `core_id` can repeat), falling back to
+/// `(physical_package_id, core_id)` when `thread_siblings_list` is absent.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PhysicalCoreKey {
+    SiblingMin(u32),
+    PackageCore(String, String),
+}
+
+fn count_physical_cores_in(cpu_root: &Path, numa_node: Option<u32>) -> Option<(u32, bool)> {
     use std::collections::BTreeSet;
-    // Key by (physical_package_id, core_id): core_id alone is PER-PACKAGE, so a
-    // 2x8-core box would collapse to 8. Returns (count, topology_ok): a MISSING
-    // topology dir must WARN, never silently under-derive to 1.
-    let mut cores: BTreeSet<(String, String)> = BTreeSet::new();
+    let node_entry = numa_node.map(|n| format!("node{n}"));
+    let mut cores: BTreeSet<PhysicalCoreKey> = BTreeSet::new();
     let mut topology_ok = false;
-    let mut any_cpu = false;
+    let mut matched_logical: u32 = 0;
     if let Ok(entries) = std::fs::read_dir(cpu_root) {
         for e in entries.flatten() {
             let name = e.file_name();
@@ -472,46 +588,106 @@ pub fn physical_core_count_at(cpu_root: &Path) -> (u32, bool) {
             if tail.is_empty() || !tail.chars().all(|c| c.is_ascii_digit()) {
                 continue;
             }
-            any_cpu = true;
-            let topo = e.path().join("topology");
+            let cpu_path = e.path();
+            if !cpu_is_online(&cpu_path) {
+                continue;
+            }
+            if let Some(ref node_name) = node_entry
+                && !cpu_path.join(node_name).is_dir()
+            {
+                continue;
+            }
+            matched_logical = matched_logical.saturating_add(1);
+            let topo = cpu_path.join("topology");
             if !topo.exists() {
                 continue;
             }
             topology_ok = true;
+            if let Ok(siblings) = std::fs::read_to_string(topo.join("thread_siblings_list"))
+                && let Some(min_cpu) = parse_cpu_list_min(&siblings)
+            {
+                cores.insert(PhysicalCoreKey::SiblingMin(min_cpu));
+                continue;
+            }
             let read = |f: &str| {
                 std::fs::read_to_string(topo.join(f))
                     .ok()
                     .map(|v| v.trim().to_string())
                     .unwrap_or_default()
             };
-            cores.insert((read("physical_package_id"), read("core_id")));
+            cores.insert(PhysicalCoreKey::PackageCore(
+                read("physical_package_id"),
+                read("core_id"),
+            ));
         }
+    }
+    if numa_node.is_some() && matched_logical == 0 {
+        return None;
     }
     let count = if topology_ok {
         (cores.len() as u32).max(1)
     } else {
         // No topology: the logical CPU count is the honest fallback, and the
         // caller WARNS (the flag is false).
-        let logical = if any_cpu {
-            std::fs::read_dir(cpu_root)
-                .map(|d| {
-                    d.flatten()
-                        .filter(|e| {
-                            let n = e.file_name();
-                            let n = n.to_string_lossy();
-                            n.strip_prefix("cpu")
-                                .map(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit()))
-                                .unwrap_or(false)
-                        })
-                        .count() as u32
-                })
-                .unwrap_or(1)
-        } else {
-            1
-        };
-        logical.max(1)
+        matched_logical.max(1)
     };
-    (count, topology_ok)
+    Some((count, topology_ok))
+}
+
+/// The HT-COLLAPSED physical core count from sysfs (preferring
+/// `topology/thread_siblings_list`, falling back to `(physical_package_id,
+/// core_id)`). The rule must never see a LOGICAL count.
+pub fn physical_core_count_at(cpu_root: &Path) -> (u32, bool) {
+    count_physical_cores_in(cpu_root, None).unwrap_or((1, false))
+}
+
+/// Read `/sys/bus/pci/devices/<bdf>/numa_node` under `sysfs_root`. Returns
+/// `None` when the NIC reports `-1` (non-NUMA / VM) or the file is unreadable.
+pub fn pci_numa_node_at(sysfs_root: &Path, bdf: &str) -> Option<u32> {
+    let bdf = bdf.trim().to_ascii_lowercase();
+    if bdf.is_empty() {
+        return None;
+    }
+    let raw = std::fs::read_to_string(
+        sysfs_root
+            .join("bus/pci/devices")
+            .join(&bdf)
+            .join("numa_node"),
+    )
+    .ok()?;
+    let node = raw.trim().parse::<i32>().ok()?;
+    (node >= 0).then_some(node as u32)
+}
+
+/// HT-collapsed physical core count scoped to `numa_node` when `Some(n)` and
+/// matching online CPUs exist under `cpu_root`; otherwise falls back to the
+/// whole-host physical core count.
+pub fn physical_core_count_for_node_at(cpu_root: &Path, numa_node: Option<u32>) -> (u32, bool) {
+    if let Some(node) = numa_node
+        && let Some(scoped) = count_physical_cores_in(cpu_root, Some(node))
+    {
+        return scoped;
+    }
+    physical_core_count_at(cpu_root)
+}
+
+/// HT-collapsed physical core count scoped to the dataplane NIC's NUMA node
+/// (`<sysfs_root>/bus/pci/devices/<bdf>/numa_node`). On multi-socket servers
+/// where `bridge_rs` pins workers to the NIC's local NUMA node (physical cores
+/// first), scoping worker derivation to that node prevents over-sizing across
+/// remote sockets and doubling up onto HT siblings. Falls back cleanly to the
+/// whole-host count when `numa_node` is `-1`/absent or no CPUs carry `node<N>`.
+///
+/// Returns `(physical_cores, topology_ok, scoped_numa_node)`.
+pub fn physical_core_count_for_nic_at(sysfs_root: &Path, bdf: &str) -> (u32, bool, Option<u32>) {
+    let cpu_root = sysfs_root.join("devices/system/cpu");
+    if let Some(node) = pci_numa_node_at(sysfs_root, bdf)
+        && let Some((count, topo_ok)) = count_physical_cores_in(&cpu_root, Some(node))
+    {
+        return (count, topo_ok, Some(node));
+    }
+    let (count, topo_ok) = physical_core_count_at(&cpu_root);
+    (count, topo_ok, None)
 }
 
 /// The live HT-collapsed physical core count (`/sys/devices/system/cpu`).
@@ -540,6 +716,15 @@ pub fn nic_rx_queue_count(bdf: &str) -> Option<u32> {
 /// IOMMU presence (the same probe `nic_bind::decide_mode` uses). The installer
 /// must never HARDCODE this: an Intel host with no IOMMU needs VfioNoiommu, and
 /// a hardcoded `true` selects plain vfio, whose bind then fails.
+/// Minimum live RX queue count across a set of BDFs (the same rule the
+/// multi-wire renderer and the bind fact use). `None` when no listed netdev is
+/// live (already bound) or has queues.
+pub fn min_live_queue_count(bdfs: &[&str]) -> Option<u32> {
+    bdfs.iter()
+        .filter_map(|bdf| nic_rx_queue_count(bdf))
+        .min()
+}
+
 pub fn iommu_present() -> bool {
     std::fs::read_dir("/sys/kernel/iommu_groups")
         .map(|mut e| e.next().is_some())
@@ -574,8 +759,14 @@ pub struct GatherEnv {
     pub conf_path: PathBuf,
     /// The one-time worker-adoption stamp.
     pub stamp_path: PathBuf,
+    /// The typed `/etc/libreqos/bridge.conf`. READ ONLY here: used solely to
+    /// warn about a stale, deprecated `queue_mode` key (the renderer never
+    /// writes this file).
+    pub bridge_conf_path: PathBuf,
     /// Test-only physical-core override; production reads sysfs.
     pub physical_cores_override: Option<u32>,
+    /// Sysfs root (`/sys` in production; temp fixture in unit tests).
+    pub sysfs_root: PathBuf,
 }
 
 impl Default for GatherEnv {
@@ -586,7 +777,9 @@ impl Default for GatherEnv {
             state_path: PathBuf::from(crate::bootstrap::BIND_ORIGINALS_STATE),
             conf_path: PathBuf::from(lqos_config::config_path()),
             stamp_path: PathBuf::from(crate::config_migrate::WORKER_ADOPTION_STAMP),
+            bridge_conf_path: crate::bootstrap::bridge_conf_path(),
             physical_cores_override: None,
+            sysfs_root: PathBuf::from("/sys"),
         }
     }
 }
@@ -594,10 +787,11 @@ impl Default for GatherEnv {
 /// Resolve the NIC/VM queue fact without requiring a post-bind netdev.
 ///
 /// Precedence: explicit `--queues N` → persisted
-/// `LQOS_DPDK_NIC_QUEUES` (89's bind-time STATE) → the managed
-/// `LIBREQOS_DPDK_RX_QUEUES` once → live `nic_rx_queue_count`. The managed
-/// fallback is what lets the one-time W comparison run on an already-bound
-/// box, where `/sys/.../net` is gone.
+/// `LQOS_DPDK_NIC_QUEUES` (the bind-time hardware fact) → live
+/// `nic_rx_queue_count` → the managed `LIBREQOS_DPDK_RX_QUEUES` legacy input.
+/// The live check is deliberately before the managed value: on an unbound box
+/// a stale managed RX=1 must not shadow the real netdev queue count. The
+/// managed fallback is only for an already-bound box with no persisted fact.
 fn pick_queue_count(
     queue_override: Option<u32>,
     persisted: Option<u32>,
@@ -607,8 +801,8 @@ fn pick_queue_count(
     queue_override
         .filter(|q| *q > 0)
         .or(persisted.filter(|q| *q > 0))
-        .or(managed.filter(|q| *q > 0))
         .or(live.filter(|q| *q > 0))
+        .or(managed.filter(|q| *q > 0))
         .ok_or_else(|| {
             "NIC queue count undetectable (the netdev is already bound?); pass --queues N"
                 .to_string()
@@ -626,12 +820,108 @@ fn resolve_queue_count(
             &env.state_path,
             "LQOS_DPDK_NIC_QUEUES",
         )),
+        nic_rx_queue_count(wan),
         parse_positive_u32(managed_dropin_value_at(
             &env.managed_path,
             "LIBREQOS_DPDK_RX_QUEUES",
         )),
-        nic_rx_queue_count(wan),
     )
+}
+
+/// The `lqos.conf [queues] queue_mode` value as the env token the bridge parses.
+pub fn queue_mode_env_value(mode: lqos_config::QueueMode) -> &'static str {
+    if mode.is_observe() { "observe" } else { "shape" }
+}
+
+/// The IP MTU the managed block must render: `[bridge] mtu`, then the
+/// `[single_interface]` equivalent, else the 1500 default. An out-of-range value
+/// is a NAMED error (fail closed, never render an invalid `LIBREQOS_DPDK_MTU`).
+pub fn configured_bridge_mtu(cfg: &lqos_config::Config) -> Result<u16, String> {
+    let raw = cfg
+        .bridge
+        .as_ref()
+        .and_then(|bridge| bridge.mtu)
+        .or_else(|| cfg.single_interface.as_ref().and_then(|single| single.mtu));
+    match raw {
+        None => Ok(MTU_DEFAULT),
+        Some(value) => u16::try_from(value)
+            .ok()
+            .filter(|value| (MTU_MIN..=MTU_MAX).contains(value))
+            .ok_or_else(|| {
+                format!(
+                    "lqos.conf MTU {} is outside the supported {}..={}; refusing to \
+                     render an invalid {}",
+                    value, MTU_MIN, MTU_MAX, ENV_MTU
+                )
+            }),
+    }
+}
+
+/// Read a typed `bridge.conf` `queue_mode`, if the file carries one. This is a
+/// READ of the operator's typed file for the deprecation warning only; the
+/// renderer never writes `bridge.conf` (typed JSON, `deny_unknown_fields`).
+fn typed_bridge_queue_mode_at(path: &Path) -> Option<String> {
+    let body = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&body).ok()?;
+    let raw = value.get("queue_mode")?.as_str()?.trim();
+    if raw.is_empty() {
+        None
+    } else {
+        Some(raw.to_ascii_lowercase())
+    }
+}
+
+fn runtime_plan_settings(
+    cfg: &lqos_config::Config,
+    env: &GatherEnv,
+) -> Result<RuntimePlanSettings, String> {
+    Ok(RuntimePlanSettings {
+        queue_mode: queue_mode_env_value(cfg.queues.queue_mode),
+        mtu: configured_bridge_mtu(cfg)?,
+        typed_bridge_queue_mode: typed_bridge_queue_mode_at(&env.bridge_conf_path),
+        main_env_queue_mode: crate::bootstrap::bridge_env_value_main_at(
+            &env.main_env_path,
+            ENV_QUEUE_MODE,
+        )
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty()),
+        main_env_mtu: crate::bootstrap::bridge_env_value_main_at(&env.main_env_path, ENV_MTU)
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+    })
+}
+
+/// The named migration warnings for a main `bridge.env` value the generated
+/// `50-ports.conf` would override. The managed block wins by systemd ordering;
+/// this makes the override visible in the oneshot log and in the block itself.
+pub fn runtime_override_warnings(settings: &RuntimePlanSettings) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if let Some(main) = settings.main_env_queue_mode.as_deref()
+        && main != settings.queue_mode
+    {
+        warnings.push(format!(
+            "main bridge.env {ENV_QUEUE_MODE}='{main}' differs from lqos.conf              [queues] queue_mode='{}'; the generated 50-ports.conf value wins.              Move the setting to lqos.conf and remove the main-env key.",
+            settings.queue_mode
+        ));
+    }
+    if let Some(main) = settings.main_env_mtu.as_deref() {
+        let same = main.parse::<u16>().ok() == Some(settings.mtu);
+        if !same {
+            warnings.push(format!(
+                "main bridge.env {ENV_MTU}='{main}' differs from lqos.conf [bridge] mtu={}                  (or is invalid); the generated 50-ports.conf value wins. Move the setting                  to lqos.conf and remove the main-env key.",
+                settings.mtu
+            ));
+        }
+    }
+    if settings.mtu > MTU_DEFAULT {
+        warnings.push(format!(
+            "MTU {} enlarges the bridge mbuf pool (jumbo frames); ensure the packaged \
+             LIBREQOS_DPDK_HUGEPAGES_2M reservation covers it before restarting, or the \
+             bridge can fail mbuf-pool allocation and enter StartLimit.",
+            settings.mtu
+        ));
+    }
+    warnings
 }
 
 /// THE ONE FACT GATHER (the reviewer (1c)) shared by the CLI and the setup flow so
@@ -654,6 +944,7 @@ pub fn gather_facts(
         wan_bdf,
         queue_override,
         apply_adoption,
+        true,
         &GatherEnv::default(),
     )
 }
@@ -663,6 +954,7 @@ fn gather_facts_with(
     wan_bdf: &str,
     queue_override: Option<u32>,
     apply_adoption: bool,
+    read_legacy_workers: bool,
     env: &GatherEnv,
 ) -> Result<PortsPlanFacts, String> {
     // The WAN BDF is a PARAM (the reviewer final #12): the CLI passes --wan and the
@@ -686,20 +978,35 @@ fn gather_facts_with(
     };
     let (physical_cores, topology_ok) = match env.physical_cores_override {
         Some(cores) => (cores, true),
-        None => physical_core_count_at(Path::new("/sys/devices/system/cpu")),
+        None => {
+            let (cores, topo_ok, _scoped_node) =
+                physical_core_count_for_nic_at(&env.sysfs_root, &wan);
+            (cores, topo_ok)
+        }
     };
     let nic_queue_count = resolve_queue_count(&wan, queue_override, env)?;
     let derived = derived_workers(link_mbps, physical_cores, nic_queue_count);
 
     let checked = crate::config_migrate::worker_adoption_checked_at(&env.stamp_path);
-    let main_env_workers = parse_positive_u32(crate::bootstrap::bridge_env_value_main_at(
-        &env.main_env_path,
-        crate::config_migrate::ENV_WORKERS,
-    ));
-    let managed_workers = parse_positive_u32(managed_dropin_value_at(
-        &env.managed_path,
-        crate::config_migrate::ENV_WORKERS,
-    ));
+    // Legacy worker sources are ONE-TIME setup inputs only. The runtime render
+    // (`apply_adoption=false`) must not read them: a stale managed W or main-env
+    // W would otherwise freeze as an ongoing worker source (74t.160/89).
+    let main_env_workers = read_legacy_workers
+        .then(|| {
+            parse_positive_u32(crate::bootstrap::bridge_env_value_main_at(
+                &env.main_env_path,
+                crate::config_migrate::ENV_WORKERS,
+            ))
+        })
+        .flatten();
+    let managed_workers = read_legacy_workers
+        .then(|| {
+            parse_positive_u32(managed_dropin_value_at(
+                &env.managed_path,
+                crate::config_migrate::ENV_WORKERS,
+            ))
+        })
+        .flatten();
     let (workers, workers_source, mut worker_adoption) = resolve_worker_source(
         cfg.queues.workers,
         main_env_workers,
@@ -789,6 +1096,7 @@ fn gather_facts_with(
         workers_source,
         worker_adoption,
         topology_ok,
+        runtime: runtime_plan_settings(cfg, env)?,
     })
 }
 
@@ -799,6 +1107,27 @@ pub fn driver_of_bdf(bdf: &str) -> Option<String> {
         .file_name()
         .and_then(|n| n.to_str())
         .map(ToOwned::to_owned)
+}
+
+/// Resolve the pre-bind kernel driver for a BDF/role with ONE precedence used
+/// by the CLI, the bind arm, and the render arm: live netdev -> persisted
+/// per-BDF fact -> kernel driver -> role-keyed bridge.env -> state role ->
+/// explicit `LIBREQOS_SETUP_NIC_DRIVER`. Never falls back to mlx5: that made
+/// every unresolved driver look like the in-place class and write
+/// `BIND_MODE=none`.
+pub fn resolve_pre_bind_driver(bdf: &str, role: &str) -> Option<String> {
+    let role_key = if role.eq_ignore_ascii_case("WAN") {
+        "LQOS_DPDK_ORIG_WAN_DRIVER"
+    } else {
+        "LQOS_DPDK_ORIG_LAN_DRIVER"
+    };
+    driver_of_bdf(bdf)
+        .filter(|driver| !crate::nic_bind::is_dpdk_driver(driver))
+        .or_else(|| crate::bootstrap::state_original_driver_for_bdf(bdf))
+        .or_else(|| crate::nic_bind::kernel_driver_for(&crate::nic_bind::PciSysfs::system(), bdf))
+        .or_else(|| crate::bootstrap::bridge_env_value(role_key))
+        .or_else(|| crate::bootstrap::state_original_driver(role))
+        .or_else(|| crate::bootstrap::bridge_env_value("LIBREQOS_SETUP_NIC_DRIVER"))
 }
 
 /// The SETUP-FLOW plan write (`docs/zero_manual_ports_installer_card.md` B.4):
@@ -824,7 +1153,21 @@ fn plan_bdf_pair(
 pub fn write_plan_from_setup(
     cfg: &lqos_config::Config,
 ) -> Result<(ManagedPlanOutcome, String), String> {
+    write_plan_from_setup_with_options(cfg, true, true, None)
+}
+
+/// The shared setup/runtime renderer. `apply_adoption` is false for the
+/// start-time renderer: a bridge start must NEVER mutate lqos.conf or the
+/// adoption stamp. `apply_side_effects` is false there too, so the runtime
+/// writes only 50-ports.conf (not bridge.env/bridge.conf).
+fn write_plan_from_setup_with_options(
+    cfg: &lqos_config::Config,
+    apply_adoption: bool,
+    apply_side_effects: bool,
+    queue_override: Option<u32>,
+) -> Result<(ManagedPlanOutcome, String), String> {
     use crate::bootstrap::bridge_env_value;
+    let env = GatherEnv::default();
     // lqos-74t.205.1: transparent multi-wire (`[bridge] wires = [...]`).
     if cfg
         .bridge
@@ -855,36 +1198,30 @@ pub fn write_plan_from_setup(
             .map(|p| (p.wan.clone(), p.lan.clone()))
             .collect();
         // W7: derived_workers uses the MINIMUM NIC queue count across all wire ports.
-        let mut min_queues: Option<u32> = None;
-        for (wan_p, lan_p) in &pair_tuples {
-            for bdf in [wan_p.as_str(), lan_p.as_str()] {
-                if let Some(q) = nic_rx_queue_count(bdf) {
-                    min_queues = Some(min_queues.map_or(q, |m| m.min(q)));
-                }
-            }
-        }
+        let all_bdfs: Vec<&str> = pair_tuples
+            .iter()
+            .flat_map(|(wan_p, lan_p)| [wan_p.as_str(), lan_p.as_str()])
+            .collect();
+        let min_queues = min_live_queue_count(&all_bdfs);
         let wan0 = pair_tuples[0].0.clone();
-        let facts = gather_facts(cfg, &wan0, min_queues, true)?;
-        let resolve_wire_driver = |bdf: &str, role: &str| -> String {
-            let role_key = if role == "WAN" {
-                "LQOS_DPDK_ORIG_WAN_DRIVER"
-            } else {
-                "LQOS_DPDK_ORIG_LAN_DRIVER"
-            };
-            driver_of_bdf(bdf)
-                .filter(|driver| !crate::nic_bind::is_dpdk_driver(driver))
-                .or_else(|| crate::bootstrap::state_original_driver_for_bdf(bdf))
-                .or_else(|| {
-                    crate::nic_bind::kernel_driver_for(&crate::nic_bind::PciSysfs::system(), bdf)
-                })
-                .or_else(|| bridge_env_value(role_key))
-                .or_else(|| crate::bootstrap::state_original_driver(role))
-                .unwrap_or_else(|| "mlx5_core".into())
-        };
+        let facts = gather_facts_with(
+            cfg,
+            &wan0,
+            queue_override.or(min_queues),
+            apply_adoption,
+            apply_adoption,
+            &env,
+        )?;
         let mut port_drivers_owned: Vec<(String, String)> = Vec::with_capacity(pair_tuples.len() * 2);
         for (wan_p, lan_p) in &pair_tuples {
-            port_drivers_owned.push((wan_p.clone(), resolve_wire_driver(wan_p, "WAN")));
-            port_drivers_owned.push((lan_p.clone(), resolve_wire_driver(lan_p, "LAN")));
+            for (bdf, role) in [(wan_p.as_str(), "WAN"), (lan_p.as_str(), "LAN")] {
+                let driver = resolve_pre_bind_driver(bdf, role).ok_or_else(|| {
+                    format!(
+                        "cannot resolve the pre-bind driver for {role} {bdf}; pass --driver or set LIBREQOS_SETUP_NIC_DRIVER in bridge.env"
+                    )
+                })?;
+                port_drivers_owned.push((bdf.to_string(), driver));
+            }
         }
         let port_driver_refs: Vec<(&str, &str)> = port_drivers_owned
             .iter()
@@ -902,12 +1239,13 @@ pub fn write_plan_from_setup(
         };
         let mut msg = format!(
             "Multi-wire ports plan ({} wires) written to {MANAGED_DROPIN}: workers={}{} \
-             (link={}Mbps cores={} min_queues={} driver={driver})",
+             (link={}Mbps cores={} queues={} max_queues={} driver={driver})",
             pair_tuples.len(),
             out.workers,
             if out.overridden { " (override)" } else { "" },
             facts.link_mbps,
             facts.physical_cores,
+            planned_queues(out.workers, facts.nic_queue_count),
             facts.nic_queue_count
         );
         if !facts.topology_ok {
@@ -925,11 +1263,13 @@ pub fn write_plan_from_setup(
     // Reverting from multi-wire to a 2-port bridge must clear any stale
     // LQOS_DPDK_WIRE_BDFS from bridge.env and stale mode="wires" from bridge.conf
     // so bind/restore and bridge boot never act on old wire ports.
-    let _ = crate::bootstrap::clear_bridge_env_value(crate::bootstrap::ENV_WIRE_BDFS);
-    let _ = crate::bootstrap::ensure_bridge_interface_topology_at(
-        Path::new(crate::bootstrap::DEFAULT_BRIDGE_CONF_PATH),
-        cfg,
-    );
+    if apply_side_effects {
+        let _ = crate::bootstrap::clear_bridge_env_value(crate::bootstrap::ENV_WIRE_BDFS);
+        let _ = crate::bootstrap::ensure_bridge_interface_topology_at(
+            Path::new(crate::bootstrap::DEFAULT_BRIDGE_CONF_PATH),
+            cfg,
+        );
+    }
     // Card R5: the pair the operator just selected (netdevs present) wins. The
     // effective env pair is read only post-bind; reading it first let an OLD
     // `50-ports.conf` pair shadow a new selection, so a re-selection never took.
@@ -942,33 +1282,38 @@ pub fn write_plan_from_setup(
         }
     };
     let wan_bdf = wan.clone();
-    let facts = gather_facts(cfg, &wan_bdf, None, true)?;
+    let live_queues = min_live_queue_count(&[wan_bdf.as_str(), lan.as_str()]);
+    let facts = gather_facts_with(
+        cfg,
+        &wan_bdf,
+        queue_override.or(live_queues),
+        apply_adoption,
+        apply_adoption,
+        &env,
+    )?;
     // Post-bind the netdev is gone and `driver_of_bdf` reports uio/vfio. The
     // class comes from the pre-bind driver persisted beside the pair (the bind
-    // script/Rust both record it); never silently default a bound virtio to
+    // script/Rust both record it); never silently default a bound port to
     // mlx5.
-    let driver = driver_of_bdf(&wan)
-        .filter(|driver| !crate::nic_bind::is_dpdk_driver(driver))
-        // Card R4: the device's own recorded driver first; the role-keyed
-        // records go stale when WAN moves to another NIC family.
-        .or_else(|| crate::bootstrap::state_original_driver_for_bdf(&wan))
-        .or_else(|| {
-            crate::nic_bind::kernel_driver_for(&crate::nic_bind::PciSysfs::system(), &wan)
-        })
-        .or_else(|| bridge_env_value("LQOS_DPDK_ORIG_WAN_DRIVER"))
-        .or_else(|| crate::bootstrap::state_original_driver("WAN"))
-        .unwrap_or_else(|| "mlx5_core".into());
+    let driver = resolve_pre_bind_driver(&wan, "WAN").ok_or_else(|| {
+        format!(
+            "cannot resolve the pre-bind driver for WAN {wan}; pass --driver or set LIBREQOS_SETUP_NIC_DRIVER in bridge.env"
+        )
+    })?;
     let Some(plan) = plan(&driver, iommu_present()) else {
-        return Err(format!("unsupported NIC driver '{driver}' (Tier 3)"));
+        return Err(format!(
+            "no packaged DPDK plan for NIC driver '{driver}' (check pmds_expected.txt / the support matrix)"
+        ));
     };
     let out = write_managed_ports_plan_at(Path::new(MANAGED_DROPIN), &plan, &wan, &lan, &facts)
         .map_err(|e| format!("ports-plan write failed: {e}"))?;
     let mut msg = format!(
-        "Ports plan written to {MANAGED_DROPIN}: workers={}{} (link={}Mbps cores={} queues={} driver={driver})",
+        "Ports plan written to {MANAGED_DROPIN}: workers={}{} (link={}Mbps cores={} queues={} max_queues={} driver={driver})",
         out.workers,
         if out.overridden { " (override)" } else { "" },
         facts.link_mbps,
         facts.physical_cores,
+        planned_queues(out.workers, facts.nic_queue_count),
         facts.nic_queue_count
     );
     if !facts.topology_ok {
@@ -977,15 +1322,203 @@ pub fn write_plan_from_setup(
     Ok((out, msg))
 }
 
+/// Render the managed plan at bridge start (derived state).
+///
+/// Reads the CURRENT `lqos.conf`, persisted BDF/driver/queue facts, and the
+/// effective bridge env; writes only `50-ports.conf`. If the normal render
+/// fails, preserves the last-good plan and rewrites its worker/queue keys from
+/// the current `[queues] workers` (or a conservative core cap) so a transient
+/// fact/render failure can never silently collapse the bridge to one worker.
+///
+/// Returns `(outcome, message, degraded)`; `degraded` is true when the
+/// last-good/minimal fallback was used.
+pub fn render_ports_plan_from_current_facts(
+    queue_override: Option<u32>,
+) -> Result<(ManagedPlanOutcome, String, bool), String> {
+    let cfg = lqos_config::load_config().map_err(|e| format!("cannot load lqos.conf: {e}"))?;
+    if let Ok(settings) = runtime_plan_settings(&cfg, &GatherEnv::default()) {
+        for warning in runtime_override_warnings(&settings) {
+            eprintln!("ports-plan: WARNING: {warning}");
+        }
+    }
+    match write_plan_from_setup_with_options(&cfg, false, false, queue_override) {
+        Ok((out, msg)) => Ok((out, msg, false)),
+        Err(err) => {
+            let (out, msg) = write_ports_plan_fallback(&cfg, &err)?;
+            Ok((out, msg, true))
+        }
+    }
+}
+
+/// The last-good/current-workers fallback used only when the normal render
+/// fails. The runtime must not fabricate a NIC fact: the existing
+/// `50-ports.conf` must exist and supply its worker/queue keys; we only replace
+/// the worker/queue keys from the current `[queues] workers`, capped by the
+/// existing/persisted queue maximum. If no last-good plan or no worker/queue
+/// fact exists, return a named error; the wrapper then refuses a silent 1.
+fn write_ports_plan_fallback(
+    cfg: &lqos_config::Config,
+    reason: &str,
+) -> Result<(ManagedPlanOutcome, String), String> {
+    let reason = reason.replace(['\n', '\r'], " ");
+    // Take the managed-plan lock for the WHOLE fallback read/decision/write.
+    // A manual `lqos_setup ports-plan` cannot change the last-good plan between
+    // our parse and rewrite.
+    let path = Path::new(MANAGED_DROPIN);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("fallback plan dir failed: {e}"))?;
+    }
+    let _lock = lock_managed_dropin(path)
+        .map_err(|e| format!("fallback plan lock failed: {e}"))?;
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    if existing.trim().is_empty() {
+        return Err(format!(
+            "render failed ({reason}) and there is no last-good {MANAGED_DROPIN}; refusing to fabricate a queue count or silently start one worker"
+        ));
+    }
+    let existing_workers = parse_positive_u32(managed_dropin_value_at(
+        path,
+        crate::config_migrate::ENV_WORKERS,
+    ));
+    let workers = cfg
+        .queues
+        .workers
+        .filter(|w| *w > 0)
+        .or(existing_workers)
+        .ok_or_else(|| format!(
+            "render failed ({reason}) and no [queues] workers/last-good worker count exists; refusing to fabricate a worker count"
+        ))?;
+    let env = GatherEnv::default();
+    let max_queues = parse_positive_u32(crate::bootstrap::state_value_at(
+        &env.state_path,
+        "LQOS_DPDK_NIC_QUEUES",
+    ))
+    .or_else(|| {
+        parse_positive_u32(managed_dropin_value_at(
+            path,
+            "LIBREQOS_DPDK_RX_QUEUES",
+        ))
+    })
+    .ok_or_else(|| format!(
+        "render failed ({reason}) and no persisted/last-good NIC queue fact exists; refusing to fabricate a queue count"
+    ))?;
+    let queues = planned_queues(workers, max_queues);
+    // The runtime rows are still renderable when the PORT facts failed: the
+    // queue mode and MTU come straight from lqos.conf. Keep the managed file's
+    // single-owner contract (never write bridge.conf / 60-*).
+    let runtime = runtime_plan_settings(cfg, &env)?;
+    let body = set_env_key(existing, "LIBREQOS_DPDK_WORKERS", &workers.to_string());
+    let body = set_env_key(body, "LIBREQOS_DPDK_RX_QUEUES", &queues.to_string());
+    let body = set_env_key(body, "LIBREQOS_DPDK_TX_QUEUES", &queues.to_string());
+    let body = set_env_key(body, ENV_QUEUE_MODE, runtime.queue_mode);
+    let body = set_env_key(body, ENV_MTU, &runtime.mtu.to_string());
+    write_managed_dropin_unlocked(path, &body)
+        .map_err(|e| format!("fallback plan write failed: {e}"))?;
+    let message = format!(
+        "ports-plan: WARNING render failed ({reason}); kept last-good plan with current          workers={workers} queues={queues} queue_mode={} mtu={} (degraded; fix the facts and restart to repair)",
+        runtime.queue_mode, runtime.mtu
+    );
+    Ok((
+        ManagedPlanOutcome {
+            workers,
+            overridden: cfg.queues.workers.is_some_and(|w| w > 0),
+            source: if cfg.queues.workers.is_some_and(|w| w > 0) {
+                WorkersSource::Override
+            } else {
+                WorkersSource::Derived
+            },
+        },
+        message,
+    ))
+}
+
+/// Replace the last definition of `key` in an env-style file, appending when
+/// absent. Preserves every other line (including comments and operator keys).
+fn set_env_key(text: String, key: &str, value: &str) -> String {
+    let prefix = format!("{key}=");
+    let mut out = String::with_capacity(text.len() + key.len() + value.len() + 2);
+    let mut replaced = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with(&prefix) {
+            if !replaced {
+                out.push_str(&format!("{key}={value}\n"));
+                replaced = true;
+            }
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if !replaced {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
+}
+
 /// Write `content` to `path` ATOMICALLY (temp + rename) so a concurrent reader
-/// (the bridge unit's EnvironmentFile glob) never sees a partial file.
+/// (the bridge unit's EnvironmentFile glob) never sees a partial file. The
+/// managed ports plan additionally takes an exclusive lock so the runtime
+/// renderer and an explicit `lqos_setup ports-plan` cannot last-writer-win
+/// across a half-written plan. The temp name is per-process, not fixed.
 pub fn write_managed_dropin_at(path: &Path, content: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("conf.tmp");
+    let _lock = if path == Path::new(MANAGED_DROPIN) {
+        Some(lock_managed_dropin(path)?)
+    } else {
+        None
+    };
+    write_managed_dropin_unlocked(path, content)
+}
+
+/// Read-modify-write under the SAME lock as [`write_managed_dropin_at`].
+/// The fallback must not read the last-good plan outside the lock and then
+/// overwrite a newer render.
+pub fn update_managed_dropin_at<F>(path: &Path, update: F) -> std::io::Result<()>
+where
+    F: FnOnce(String) -> String,
+{
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let _lock = if path == Path::new(MANAGED_DROPIN) {
+        Some(lock_managed_dropin(path)?)
+    } else {
+        None
+    };
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let content = update(existing);
+    write_managed_dropin_unlocked(path, &content)
+}
+
+fn write_managed_dropin_unlocked(path: &Path, content: &str) -> std::io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ports-plan".to_string());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
     std::fs::write(&tmp, content)?;
     std::fs::rename(&tmp, path)
+}
+
+/// Exclusive advisory lock for the managed plan. Held for the write/rename;
+/// released when the returned file drops.
+fn lock_managed_dropin(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    let lock_path = path.with_file_name(".50-ports.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(lock_path)?;
+    // SAFETY: `file` owns a valid fd for the duration of the call and the
+    // advisory lock is released when the file is dropped/closed.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
 }
 
 /// Gather -> derive -> write the managed drop-in. The operator's explicit
@@ -1030,9 +1563,11 @@ pub fn engine_key(plan: &PortPlan) -> &'static str {
     }
 }
 
-/// The MANAGED bridge.env.d block (E2 condition 4): written by the installer,
-/// rewritten on upgrade, and OVERRIDDEN by any operator drop-in (the unit's
-/// later `EnvironmentFile=` glob wins). Contains ONLY derived keys.
+/// The MANAGED bridge runtime plan block (bridge-settings ownership card,
+/// Units 1+3): written by the installer, rewritten on upgrade, and OVERRIDDEN
+/// by any operator drop-in (the unit's later `EnvironmentFile=` glob wins).
+/// Contains ONLY derived keys — the port/queue plan plus `queue_mode` and MTU
+/// rendered from `lqos.conf`. `bridge.conf` and `60-*.conf` are never written.
 pub fn managed_env_block(
     plan: &PortPlan,
     wan_bdf: &str,
@@ -1054,6 +1589,7 @@ pub fn managed_env_block(
             workers_source: WorkersSource::Derived,
             worker_adoption: WorkerAdoption::None,
             topology_ok: true,
+            runtime: RuntimePlanSettings::default(),
         },
         workers,
     )
@@ -1090,14 +1626,17 @@ pub fn managed_env_block_with_wires(
     let mut out = String::new();
     let cfg_path = lqos_config::config_path();
     out.push_str(&format!(
-        "# Managed by lqos_setup ports-plan from {cfg_path}.\n"
+        "# Managed bridge runtime plan by lqos_setup ports-plan from {cfg_path}.\n"
     ));
     out.push_str(&format!(
         "# Do not hand-edit; regenerate with: sudo lqos_setup ports-plan \
          --wan {wan_bdf} --lan {lan_bdf}\n"
     ));
-    out.push_str("# Operator worker overrides belong in lqos.conf ([queues] workers).\n");
-    out.push_str("# Drop-ins sorted after this one still win.\n");
+    out.push_str(
+        "# Operator overrides belong in lqos.conf ([queues] workers/queue_mode, \
+         [bridge] mtu).\n",
+    );
+    out.push_str("# Drop-ins sorted after this one (60-*.conf) still win.\n");
     out.push_str(&format!("LIBREQOS_DPDK_ENGINE={}\n", engine_key(plan)));
     let eal = if pairs.len() > 1 {
         eal_args_for_wires(pairs)
@@ -1126,13 +1665,14 @@ pub fn managed_env_block_with_wires(
         "LIBREQOS_DPDK_BIND_MODE={}\n",
         bind_mode_key(plan)
     ));
-    // Worker/queue auto-derivation (WAS fold): workers from the WAS rule; the
-    // queues track the NIC/VM queue FACT (not the workers) — two quantities,
-    // two rules. Never silent: a low-band count also emits the WARN.
+    // Worker/queue rendering: queues match the worker count, capped by the
+    // NIC/VM queue FACT (the bridge's own --rx/--tx default is workers). The
+    // fact is a cap, not the default count. Never silent: a low-band count
+    // also emits the WARN.
     let link_mbps = facts.link_mbps;
     let physical_cores = facts.physical_cores;
     let nic_queue_count = facts.nic_queue_count;
-    let queues = nic_queue_count.max(1);
+    let queues = planned_queues(workers, nic_queue_count);
 
     // `lqos-74t.160`: the only new note is the one-line adoption note on a write.
     if facts.worker_adoption == WorkerAdoption::Adopted {
@@ -1196,6 +1736,36 @@ pub fn managed_env_block_with_wires(
     out.push_str(&format!("LIBREQOS_DPDK_WORKERS={workers}\n"));
     out.push_str(&format!("LIBREQOS_DPDK_RX_QUEUES={queues}\n"));
     out.push_str(&format!("LIBREQOS_DPDK_TX_QUEUES={queues}\n"));
+
+    // Unit 3: the SAME atomic block carries the boot-resolved queue mode and IP
+    // MTU, rendered from lqos.conf. `lqos.conf` is the operator surface; this
+    // managed file is derived; a later `60-*.conf` is the advanced override.
+    for warning in runtime_override_warnings(&facts.runtime) {
+        out.push_str("# WARNING: ");
+        out.push_str(&warning);
+        out.push('\n');
+    }
+    if let Some(typed) = &facts.runtime.typed_bridge_queue_mode {
+        let conflict = typed != facts.runtime.queue_mode;
+        out.push_str(&format!(
+            "# {}: the typed bridge.conf queue_mode='{typed}' is DEPRECATED and {}; \
+             the [queues] queue_mode='{}' rendered here is authoritative at bridge start. \
+             Remove queue_mode from bridge.conf.\n",
+            if conflict { "WARNING" } else { "NOTE" },
+            if conflict {
+                "CONFLICTS with lqos.conf"
+            } else {
+                "duplicates the same value"
+            },
+            facts.runtime.queue_mode
+        ));
+    }
+    out.push_str(&format!(
+        "{}={}\n",
+        ENV_QUEUE_MODE, facts.runtime.queue_mode
+    ));
+    out.push_str(&format!("{}={}\n", ENV_MTU, facts.runtime.mtu));
+
     if plan.class == PortClass::Virtio {
         out.push_str("LIBREQOS_DPDK_BIND_ID=1af4 1041\n");
     }
@@ -1307,6 +1877,7 @@ pub fn pmd_for_driver(driver: &str) -> Option<&'static str> {
         "i40e" => "i40e",
         "ixgbe" => "ixgbe",
         "ice" => "ice",
+        "iavf" => "iavf",
         "igb" => "igb",
         "e1000e" => "e1000",
         "virtio_net" | "virtio-pci" => "net_virtio",
@@ -1325,35 +1896,35 @@ pub fn pmd_for_driver(driver: &str) -> Option<&'static str> {
 /// (a hardening regression). The virtio class always uses `uio_pci_generic`
 /// (vfio-pci REFUSES on no-IOMMU VMs; the noiommu param is `vfio`'s).
 pub fn plan(driver: &str, iommu_present: bool) -> Option<PortPlan> {
-    let class = PortClass::detect(driver)?;
-    let pmd = pmd_for_driver(driver)?;
+    let (class, pmd) = match NicTier::classify(driver, true) {
+        NicTier::Tier1(class) => (class, pmd_for_driver(driver)?),
+        NicTier::Tier2 { class, pmd } => (class, pmd),
+        NicTier::Tier3 | NicTier::Refuse(_) => return None,
+    };
+    // Tier 2 is a classification, not a shipping promise: only a PMD the
+    // dataplane actually packages may receive a managed bind plan.
+    if !pmd_is_packaged(pmd) {
+        return None;
+    }
     let hugepages_2m = default_hugepages_2m();
-    Some(match class {
-        PortClass::Mlx5 => PortPlan {
-            class,
-            engine: Engine::Pci,
-            pmd,
-            bind_mode: None,
-            hugepages_2m,
-        },
-        PortClass::Intel => PortPlan {
-            class,
-            engine: Engine::Pci,
-            pmd,
-            bind_mode: Some(if iommu_present {
+    let (engine, bind_mode) = match class {
+        PortClass::Mlx5 => (Engine::Pci, None),
+        PortClass::Intel => (
+            Engine::Pci,
+            Some(if iommu_present {
                 BindMode::Vfio
             } else {
                 BindMode::VfioNoiommu
             }),
-            hugepages_2m,
-        },
-        PortClass::Virtio => PortPlan {
-            class,
-            engine: Engine::NetVirtio,
-            pmd,
-            bind_mode: Some(BindMode::Uio),
-            hugepages_2m,
-        },
+        ),
+        PortClass::Virtio => (Engine::NetVirtio, Some(BindMode::Uio)),
+    };
+    Some(PortPlan {
+        class,
+        engine,
+        pmd,
+        bind_mode,
+        hugepages_2m,
     })
 }
 
@@ -1819,12 +2390,44 @@ mod tests {
         // an mlx4 (a ConnectX) is Tier 2 but must be treated IN-PLACE, not vfio
         assert_eq!(
             NicTier::classify("mlx4_core", true).class(),
-            Some(PortClass::Intel)
+            Some(PortClass::Mlx5)
         );
         assert_eq!(tier2_bind("mlx4", true), None);
         assert_eq!(tier2_bind("bnxt", true), Some(BindMode::Vfio));
         assert_eq!(pmd_for_driver("bnxt_en"), Some("bnxt"));
         assert_eq!(pmd_for_driver("ena"), Some("ena"));
+    }
+
+    #[test]
+    fn iavf_is_tier2_intel_with_the_packaged_vf_pmd() {
+        assert_eq!(
+            NicTier::classify("iavf", true),
+            NicTier::Tier2 {
+                class: PortClass::Intel,
+                pmd: "iavf"
+            }
+        );
+        let p = plan("iavf", true).expect("iavf plan");
+        assert_eq!(p.engine, Engine::Pci);
+        assert_eq!(p.pmd, "iavf");
+        assert_eq!(p.bind_mode, Some(BindMode::Vfio));
+        assert_eq!(
+            plan("iavf", false).expect("iavf no-iommu plan").bind_mode,
+            Some(BindMode::VfioNoiommu)
+        );
+    }
+
+    #[test]
+    fn only_packaged_pmds_get_a_managed_plan() {
+        assert!(plan("ice", true).is_some());
+        assert!(plan("iavf", true).is_some());
+        assert!(plan("igb", true).is_none());
+        assert!(plan("e1000e", true).is_none());
+        assert!(plan("vmxnet3", true).is_none());
+        assert!(plan("mlx4_core", true).is_none());
+        assert!(!pmd_is_packaged("igb"));
+        assert!(pmd_is_packaged("iavf"));
+        assert!(pmd_is_packaged("ice"));
     }
 
     #[test]
@@ -1967,6 +2570,7 @@ mod tests {
             workers_source: WorkersSource::Derived,
             worker_adoption: WorkerAdoption::None,
             topology_ok: true,
+            runtime: RuntimePlanSettings::default(),
         };
         let out = write_managed_ports_plan_at(&path, &plan, "0000:01:00.0", "0000:01:00.1", &facts)
             .unwrap();
@@ -1974,7 +2578,8 @@ mod tests {
         assert!(!out.overridden);
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("LIBREQOS_DPDK_WORKERS=1"), "{body}");
-        assert!(body.contains("LIBREQOS_DPDK_RX_QUEUES=8"), "{body}");
+        // queue count matches workers when the NIC allows it
+        assert!(body.contains("LIBREQOS_DPDK_RX_QUEUES=1"), "{body}");
         assert!(body.contains("LQOS_DPDK_WAN_BDF=0000:01:00.0"), "{body}");
         // no temp file left behind (the rename consumed it)
         assert!(!path.with_extension("conf.tmp").exists());
@@ -1990,6 +2595,9 @@ mod tests {
         assert!(out2.overridden);
         let body2 = std::fs::read_to_string(&path).unwrap();
         assert!(body2.contains("LIBREQOS_DPDK_WORKERS=9"), "{body2}");
+        // the NIC's 8 queues cap the queue count; W=9 is supported with shared
+        // TX/queue ownership but the plan cannot request 9 hardware queues.
+        assert!(body2.contains("LIBREQOS_DPDK_RX_QUEUES=8"), "{body2}");
         // rewriting is idempotent (upgrade-safe)
         assert!(!body2.contains("LIBREQOS_DPDK_WORKERS=1\n"));
         let _ = std::fs::remove_dir_all(&root);
@@ -2031,8 +2639,8 @@ mod tests {
         let b = managed_env_block(&m, "0000:01:00.0", "0000:01:00.1", 10_000, 8, 8);
         // target 40, cores-2=6 binds -> 6 + the cores-cap WARNING
         assert!(b.contains("LIBREQOS_DPDK_WORKERS=6"), "{b}");
-        assert!(b.contains("LIBREQOS_DPDK_RX_QUEUES=8"), "{b}");
-        assert!(b.contains("LIBREQOS_DPDK_TX_QUEUES=8"), "{b}");
+        assert!(b.contains("LIBREQOS_DPDK_RX_QUEUES=6"), "{b}");
+        assert!(b.contains("LIBREQOS_DPDK_TX_QUEUES=6"), "{b}");
         assert!(b.contains("PHYSICAL cores"), "{b}");
         // a box whose ceiling the cores fully satisfy carries NO warning
         let ok = managed_env_block(&m, "0000:01:00.0", "0000:01:00.1", 1_000, 8, 8);
@@ -2041,7 +2649,7 @@ mod tests {
         // carries the LOUD persistent warning inside the block
         let lo = managed_env_block(&m, "0000:01:00.0", "0000:01:00.1", 10_000, 4, 8);
         assert!(lo.contains("LIBREQOS_DPDK_WORKERS=2"), "{lo}");
-        assert!(lo.contains("LIBREQOS_DPDK_RX_QUEUES=8"), "{lo}");
+        assert!(lo.contains("LIBREQOS_DPDK_RX_QUEUES=2"), "{lo}");
         assert!(lo.contains("# WARNING"), "{lo}");
         // and a 1G box does NOT (W=1 is its correct count)
         let small = managed_env_block(&m, "0000:01:00.0", "0000:01:00.1", 1_000, 8, 8);
@@ -2376,7 +2984,26 @@ mod tests {
     }
 
     #[test]
-    fn bound_queue_fact_prefers_persisted_then_managed_then_live() {
+    fn fallback_rewrite_preserves_hardware_keys_and_replaces_workers_queues() {
+        let before = "# Managed\n\
+                      LIBREQOS_DPDK_EAL_ARGS=-d /usr/libexec/libreqos/pmds -a 0000:00:12.0\n\
+                      LIBREQOS_DPDK_BIND_MODE=none\n\
+                      LIBREQOS_DPDK_WORKERS=1\n\
+                      LIBREQOS_DPDK_RX_QUEUES=1\n\
+                      LIBREQOS_DPDK_TX_QUEUES=1\n";
+        let after = set_env_key(before.to_string(), "LIBREQOS_DPDK_WORKERS", "5");
+        let after = set_env_key(after, "LIBREQOS_DPDK_RX_QUEUES", "8");
+        let after = set_env_key(after, "LIBREQOS_DPDK_TX_QUEUES", "8");
+        assert!(after.contains("LIBREQOS_DPDK_EAL_ARGS=-d /usr/libexec/libreqos/pmds"));
+        assert!(after.contains("LIBREQOS_DPDK_BIND_MODE=none"));
+        assert!(after.contains("LIBREQOS_DPDK_WORKERS=5\n"));
+        assert!(after.contains("LIBREQOS_DPDK_RX_QUEUES=8\n"));
+        assert!(after.contains("LIBREQOS_DPDK_TX_QUEUES=8\n"));
+        assert!(!after.contains("LIBREQOS_DPDK_WORKERS=1\n"));
+    }
+
+    #[test]
+    fn queue_fact_prefers_persisted_then_live_then_managed() {
         // explicit wins
         assert_eq!(
             pick_queue_count(Some(20), Some(32), Some(8), Some(4)),
@@ -2387,7 +3014,12 @@ mod tests {
             pick_queue_count(None, Some(32), Some(8), None),
             Ok(32)
         );
-        // no STATE: the managed RX_QUEUES is the one-time fallback
+        // unbound: the live netdev fact beats a stale managed RX
+        assert_eq!(
+            pick_queue_count(None, None, Some(8), Some(4)),
+            Ok(4)
+        );
+        // no STATE/live: the managed RX_QUEUES is the legacy fallback
         assert_eq!(pick_queue_count(None, None, Some(8), None), Ok(8));
         // nothing at all is the named error, never a silent 1
         assert!(pick_queue_count(None, None, None, None).is_err());
@@ -2409,7 +3041,10 @@ mod tests {
             b.contains("sudo lqos_setup ports-plan --wan 0000:01:00.0 --lan 0000:01:00.1"),
             "{b}"
         );
-        assert!(b.contains("Managed by lqos_setup ports-plan from "), "{b}");
+        assert!(
+            b.contains("Managed bridge runtime plan by lqos_setup ports-plan from "),
+            "{b}"
+        );
         assert!(b.contains(lqos_config::config_path().as_str()), "{b}");
         assert!(!b.contains("rerun libreqos-setup"), "{b}");
     }
@@ -2460,6 +3095,7 @@ mod tests {
             workers_source: WorkersSource::Override,
             worker_adoption: WorkerAdoption::None,
             topology_ok: true,
+            runtime: RuntimePlanSettings::default(),
         };
         let ov = managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 8);
         assert!(!ov.contains("explicit operator override"), "{ov}");
@@ -2486,7 +3122,9 @@ mod tests {
             state_path: root.join("dpdk-bind-originals.env"),
             conf_path: root.join("lqos.conf"),
             stamp_path: root.join("worker-override-migrated"),
+            bridge_conf_path: root.join("bridge.conf"),
             physical_cores_override: Some(14),
+            sysfs_root: root.join("sys"),
         };
         std::fs::write(
             &env.conf_path,
@@ -2514,7 +3152,7 @@ mod tests {
     fn gather_facts_adopts_a_higher_managed_w12_once() {
         let (root, env) = gather_fixture("live-w12");
         let mut cfg = cfg_2500();
-        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, &env).unwrap();
+        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, true, &env).unwrap();
         assert_eq!(facts.workers, 12, "{facts:?}");
         assert_eq!(facts.workers_source, WorkersSource::LegacyEnv);
         assert_eq!(facts.worker_adoption, WorkerAdoption::Adopted);
@@ -2525,7 +3163,7 @@ mod tests {
 
         // second render: the config key is now the source; no re-adoption
         cfg.queues.workers = Some(12);
-        let again = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, &env).unwrap();
+        let again = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, true, &env).unwrap();
         assert_eq!(again.workers_source, WorkersSource::Override);
         assert_eq!(again.worker_adoption, WorkerAdoption::None);
         assert_eq!(
@@ -2547,7 +3185,7 @@ mod tests {
         )
         .unwrap();
         let cfg = cfg_2500();
-        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, &env).unwrap();
+        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, true, &env).unwrap();
         assert_eq!(facts.workers, 10, "{facts:?}");
         assert_eq!(facts.workers_source, WorkersSource::Derived);
         assert_eq!(facts.worker_adoption, WorkerAdoption::IgnoredLower);
@@ -2558,10 +3196,26 @@ mod tests {
     }
 
     #[test]
+    fn runtime_render_ignores_stale_managed_and_main_env_workers() {
+        let (root, env) = gather_fixture("runtime-worker-source");
+        std::fs::write(&env.main_env_path, "LIBREQOS_DPDK_WORKERS=8\n").unwrap();
+        let cfg = cfg_2500();
+        // apply_adoption=false (runtime), read_legacy_workers=false: the stale
+        // managed W12 and main-env W8 must not become an ongoing source.
+        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, false, &env).unwrap();
+        assert_eq!(facts.workers, 10, "{facts:?}");
+        assert_eq!(facts.workers_source, WorkersSource::Derived);
+        assert_eq!(facts.worker_adoption, WorkerAdoption::None);
+        assert!(!std::fs::read_to_string(&env.conf_path).unwrap().contains("workers ="));
+        assert!(!env.stamp_path.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn gather_facts_dry_run_does_not_write_the_config_or_stamp() {
         let (root, env) = gather_fixture("dry-run");
         let cfg = cfg_2500();
-        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, &env).unwrap();
+        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, true, &env).unwrap();
         assert_eq!(facts.workers, 12);
         assert_eq!(facts.workers_source, WorkersSource::LegacyEnv);
         // dry-run must not claim the adoption/write
@@ -2579,7 +3233,7 @@ mod tests {
             let mut cfg = cfg_2500();
             cfg.queues.downlink_bandwidth_mbps = down;
             cfg.queues.uplink_bandwidth_mbps = up;
-            let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, &env).unwrap();
+            let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, true, &env).unwrap();
             assert_eq!(facts.link_mbps, 2_500, "down={down} up={up}");
             assert_eq!(facts.workers, 10, "down={down} up={up}");
         }
@@ -2591,7 +3245,7 @@ mod tests {
         let (root, env) = gather_fixture("main-w4");
         std::fs::write(&env.main_env_path, "LIBREQOS_DPDK_WORKERS=4\n").unwrap();
         let cfg = cfg_2500();
-        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, &env).unwrap();
+        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), true, true, &env).unwrap();
         assert_eq!(facts.workers, 10, "{facts:?}");
         assert_eq!(facts.workers_source, WorkersSource::Derived);
         assert_eq!(facts.worker_adoption, WorkerAdoption::IgnoredLower);
@@ -2631,6 +3285,7 @@ mod tests {
             workers_source: WorkersSource::LegacyEnv,
             worker_adoption: WorkerAdoption::Adopted,
             topology_ok: true,
+            runtime: RuntimePlanSettings::default(),
         };
         let b = managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 12);
         assert!(b.contains("# NOTE: adopted legacy W=12 into [queues] workers."), "{b}");
@@ -2655,7 +3310,7 @@ mod tests {
         let mut cfg = cfg_2500();
         cfg.queues.downlink_bandwidth_mbps = 1_000.0;
         cfg.queues.uplink_bandwidth_mbps = 2_500.0;
-        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, &env).unwrap();
+        let facts = gather_facts_with(&cfg, "0000:01:00.0", Some(32), false, true, &env).unwrap();
         assert_eq!(facts.link_mbps, 2_500);
         assert!(low_worker_warning(facts.link_mbps, 2).is_some());
         assert!(low_worker_warning(1_000, 2).is_none());
@@ -2673,6 +3328,7 @@ mod tests {
             workers_source: WorkersSource::Derived,
             worker_adoption: WorkerAdoption::None,
             topology_ok: true,
+            runtime: RuntimePlanSettings::default(),
         };
         let single_legacy =
             managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 8);
@@ -2747,4 +3403,339 @@ mod tests {
         assert!(mixed_err.contains("incompatible NIC bind classes"), "{mixed_err}");
     }
 
+    fn runtime_facts(name: &str, runtime: RuntimePlanSettings) -> (PathBuf, PortsPlanFacts) {
+        let root = std::env::temp_dir().join(format!(
+            "lqos-runtime-{name}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        (
+            root,
+            PortsPlanFacts {
+                link_mbps: 10_000,
+                physical_cores: 16,
+                nic_queue_count: 16,
+                workers: 8,
+                workers_source: WorkersSource::Derived,
+                worker_adoption: WorkerAdoption::None,
+                topology_ok: true,
+                runtime,
+            },
+        )
+    }
+
+    #[test]
+    fn managed_block_defaults_to_shape_and_1500_when_unset() {
+        // The identity default: an unset queue_mode / MTU changes nothing.
+        let m = plan("mlx5_core", true).unwrap();
+        let b = managed_env_block(&m, "0000:01:00.0", "0000:01:00.1", 10_000, 8, 8);
+        assert!(b.contains("LIBREQOS_DPDK_QUEUE_MODE=shape\n"), "{b}");
+        assert!(b.contains("LIBREQOS_DPDK_MTU=1500\n"), "{b}");
+        assert!(!b.contains("DEPRECATED"), "{b}");
+    }
+
+    #[test]
+    fn managed_block_renders_observe_and_jumbo_mtu_in_one_atomic_block() {
+        let (root, facts) = runtime_facts(
+            "observe-9000",
+            RuntimePlanSettings {
+                queue_mode: "observe",
+                mtu: 9000,
+                typed_bridge_queue_mode: None,
+                main_env_queue_mode: None,
+                main_env_mtu: None,
+            },
+        );
+        let m = plan("mlx5_core", true).unwrap();
+        let b = managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 8);
+        assert!(b.contains("LIBREQOS_DPDK_QUEUE_MODE=observe\n"), "{b}");
+        assert!(b.contains("LIBREQOS_DPDK_MTU=9000\n"), "{b}");
+        // Same block as the derived port/worker plan (one managed owner).
+        assert!(b.contains("LIBREQOS_DPDK_WORKERS=8\n"), "{b}");
+        assert!(b.contains("LQOS_DPDK_WAN_BDF=0000:01:00.0\n"), "{b}");
+        // Idempotent: the same inputs render byte-identical output.
+        let again = managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 8);
+        assert_eq!(b, again);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn runtime_settings_come_from_lqos_conf() {
+        let mut cfg = lqos_config::Config::default();
+        cfg.queues.queue_mode = lqos_config::QueueMode::Observe;
+        cfg.bridge = Some(lqos_config::BridgeConfig {
+            to_internet: "ens19".into(),
+            to_network: "ens20".into(),
+            wires: vec![],
+            mtu: Some(9000),
+        });
+        let root = std::env::temp_dir().join(format!(
+            "lqos-runtime-settings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let env = GatherEnv {
+            bridge_conf_path: root.join("bridge.conf"),
+            ..Default::default()
+        };
+        let runtime = runtime_plan_settings(&cfg, &env).unwrap();
+        assert_eq!(runtime.queue_mode, "observe");
+        assert_eq!(runtime.mtu, 9000);
+        assert!(runtime.typed_bridge_queue_mode.is_none());
+
+        // A stale typed key is READ (for the migration warning) but the
+        // lqos.conf value stays the rendered one.
+        std::fs::write(
+            &env.bridge_conf_path,
+            "{\"schema_version\":1,\"queue_mode\":\"shape\"}",
+        )
+        .unwrap();
+        let conflicted = runtime_plan_settings(&cfg, &env).unwrap();
+        assert_eq!(conflicted.queue_mode, "observe");
+        assert_eq!(conflicted.typed_bridge_queue_mode.as_deref(), Some("shape"));
+        let _ = std::fs::remove_dir_all(&root);
+
+        cfg.queues.queue_mode = lqos_config::QueueMode::Shape;
+        cfg.bridge = None;
+        let defaulted = runtime_plan_settings(&cfg, &env).unwrap();
+        assert_eq!(defaulted.queue_mode, "shape");
+        assert_eq!(defaulted.mtu, 1500);
+    }
+
+    #[test]
+    fn configured_mtu_validates_the_supported_range() {
+        let mut cfg = lqos_config::Config::default();
+        assert_eq!(configured_bridge_mtu(&cfg).unwrap(), 1500);
+        cfg.bridge = Some(lqos_config::BridgeConfig {
+            to_internet: "ens19".into(),
+            to_network: "ens20".into(),
+            wires: vec![],
+            mtu: Some(9000),
+        });
+        assert_eq!(configured_bridge_mtu(&cfg).unwrap(), 9000);
+        cfg.bridge.as_mut().unwrap().mtu = Some(575);
+        assert!(configured_bridge_mtu(&cfg).is_err());
+        cfg.bridge.as_mut().unwrap().mtu = Some(9001);
+        assert!(configured_bridge_mtu(&cfg).is_err());
+        cfg.bridge = None;
+        cfg.single_interface = Some(lqos_config::SingleInterfaceConfig {
+            interface: "eth0".into(),
+            internet_vlan: 2,
+            network_vlan: 3,
+            mtu: Some(1600),
+        });
+        assert_eq!(configured_bridge_mtu(&cfg).unwrap(), 1600);
+        cfg.single_interface.as_mut().unwrap().mtu = Some(100);
+        assert!(configured_bridge_mtu(&cfg).is_err());
+    }
+
+    #[test]
+    fn main_env_runtime_override_warns_and_jumbo_mtu_warns() {
+        let settings = RuntimePlanSettings {
+            queue_mode: "shape",
+            mtu: 9000,
+            typed_bridge_queue_mode: None,
+            main_env_queue_mode: Some("observe".into()),
+            main_env_mtu: Some("1500".into()),
+        };
+        let warnings = runtime_override_warnings(&settings);
+        assert!(warnings.iter().any(|w| w.contains("QUEUE_MODE='observe'")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("MTU='1500'")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("HUGEPAGES_2M")), "{warnings:?}");
+        // Matching main-env values are not warnings.
+        let clean = RuntimePlanSettings {
+            queue_mode: "observe",
+            mtu: 1500,
+            typed_bridge_queue_mode: None,
+            main_env_queue_mode: Some("observe".into()),
+            main_env_mtu: Some("1500".into()),
+        };
+        assert!(runtime_override_warnings(&clean).is_empty());
+    }
+
+    #[test]
+    fn stale_typed_bridge_conf_queue_mode_warns_and_the_env_value_wins() {
+        let m = plan("mlx5_core", true).unwrap();
+        let (root, facts) = runtime_facts(
+            "typed-conflict",
+            RuntimePlanSettings {
+                queue_mode: "observe",
+                mtu: 1500,
+                typed_bridge_queue_mode: Some("shape".into()),
+                main_env_queue_mode: None,
+                main_env_mtu: None,
+            },
+        );
+        let b = managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &facts, 8);
+        assert!(
+            b.contains("# WARNING: the typed bridge.conf queue_mode='shape' is DEPRECATED"),
+            "{b}"
+        );
+        assert!(b.contains("CONFLICTS with lqos.conf"), "{b}");
+        assert!(b.contains("LIBREQOS_DPDK_QUEUE_MODE=observe\n"), "{b}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // The same value: deprecated NOTE, never a WARNING, never silent.
+        let (root, same) = runtime_facts(
+            "typed-same",
+            RuntimePlanSettings {
+                queue_mode: "observe",
+                mtu: 1500,
+                typed_bridge_queue_mode: Some("observe".into()),
+                main_env_queue_mode: None,
+                main_env_mtu: None,
+            },
+        );
+        let b = managed_env_block_with_workers(&m, "0000:01:00.0", "0000:01:00.1", &same, 8);
+        assert!(b.contains("# NOTE: the typed bridge.conf queue_mode='observe'"), "{b}");
+        assert!(!b.contains("# WARNING: the typed bridge.conf queue_mode"), "{b}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn typed_bridge_queue_mode_is_ate_and_read_only() {
+        let root = std::env::temp_dir().join(format!(
+            "lqos-typed-queue-mode-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("bridge.conf");
+        let body = "{\"schema_version\":1,\"queue_mode\":\" Observe \"}";
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(
+            typed_bridge_queue_mode_at(&path),
+            Some("observe".to_string())
+        );
+        // READ ONLY: the renderer's helper never rewrites the typed file.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+        assert_eq!(
+            typed_bridge_queue_mode_at(&root.join("absent.conf")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_cpu_list_min_handles_lists_ranges_and_rejects_bad_input() {
+        assert_eq!(parse_cpu_list_min("0,36\n"), Some(0));
+        assert_eq!(parse_cpu_list_min("36,0"), Some(0));
+        assert_eq!(parse_cpu_list_min("4-5"), Some(4));
+        assert_eq!(parse_cpu_list_min("12-13,2-3"), Some(2));
+        assert_eq!(parse_cpu_list_min("7"), Some(7));
+        assert_eq!(parse_cpu_list_min(""), None);
+        assert_eq!(parse_cpu_list_min("5-2"), None);
+        assert_eq!(parse_cpu_list_min("0,abc"), None);
+    }
+
+    #[test]
+    fn physical_core_count_prefers_thread_siblings_list_over_colliding_core_ids() {
+        let root = std::env::temp_dir().join(format!(
+            "lqos-siblings-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        // Multi-die/VM fixture where physical_package_id=0 and core_id=0 repeat
+        // on distinct physical cores, while thread_siblings_list distinguishes them.
+        for (cpu, sibs) in [(0, "0,2"), (1, "1,3"), (2, "0,2"), (3, "1,3")] {
+            let topo = root.join(format!("cpu{cpu}/topology"));
+            std::fs::create_dir_all(&topo).unwrap();
+            std::fs::write(topo.join("physical_package_id"), "0\n").unwrap();
+            std::fs::write(topo.join("core_id"), "0\n").unwrap();
+            std::fs::write(topo.join("thread_siblings_list"), format!("{sibs}\n")).unwrap();
+        }
+        assert_eq!(physical_core_count_at(&root), (2, true));
+        // Offline both siblings of core 1 -> only 1 online physical core remains.
+        std::fs::write(root.join("cpu1/online"), "0\n").unwrap();
+        std::fs::write(root.join("cpu3/online"), "0\n").unwrap();
+        assert_eq!(physical_core_count_at(&root), (1, true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn physical_core_count_scopes_to_nic_numa_node_and_sizes_workers_locally() {
+        let root = std::env::temp_dir().join(format!(
+            "lqos-nic-numa-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let sys = root.join("sys");
+        let cpu_root = sys.join("devices/system/cpu");
+        // Dual-socket 2x18C/72T Xeon layout (alternating even=node0, odd=node1,
+        // HT siblings separated by +36).
+        for cpu in 0..72u32 {
+            let dir = cpu_root.join(format!("cpu{cpu}"));
+            let topo = dir.join("topology");
+            std::fs::create_dir_all(&topo).unwrap();
+            let node = cpu % 2;
+            std::fs::create_dir_all(dir.join(format!("node{node}"))).unwrap();
+            let base = cpu % 36;
+            let sib = base + 36;
+            std::fs::write(topo.join("physical_package_id"), format!("{node}\n")).unwrap();
+            std::fs::write(topo.join("core_id"), format!("{}\n", base / 2)).unwrap();
+            std::fs::write(
+                topo.join("thread_siblings_list"),
+                format!("{base},{sib}\n"),
+            )
+            .unwrap();
+        }
+        // NIC on NUMA node 0 -> 18 local physical cores (not 36 across both sockets).
+        let nic0 = sys.join("bus/pci/devices/0000:18:00.0");
+        std::fs::create_dir_all(&nic0).unwrap();
+        std::fs::write(nic0.join("numa_node"), "0\n").unwrap();
+        assert_eq!(
+            physical_core_count_for_nic_at(&sys, "0000:18:00.0"),
+            (18, true, Some(0))
+        );
+        // NIC on NUMA node 1 (uppercase BDF normalized to lowercase sysfs entry) -> 18 local physical cores.
+        let nic1 = sys.join("bus/pci/devices/0000:af:00.0");
+        std::fs::create_dir_all(&nic1).unwrap();
+        std::fs::write(nic1.join("numa_node"), "1\n").unwrap();
+        assert_eq!(
+            physical_core_count_for_nic_at(&sys, "0000:AF:00.0"),
+            (18, true, Some(1))
+        );
+        // VM / non-NUMA NIC reporting -1 -> falls back cleanly to whole-host 36.
+        let nic_vm = sys.join("bus/pci/devices/0000:00:05.0");
+        std::fs::create_dir_all(&nic_vm).unwrap();
+        std::fs::write(nic_vm.join("numa_node"), "-1\n").unwrap();
+        assert_eq!(
+            physical_core_count_for_nic_at(&sys, "0000:00:05.0"),
+            (36, true, None)
+        );
+        // NIC on a NUMA node with no matching online CPUs -> falls back to whole host.
+        let nic_ghost = sys.join("bus/pci/devices/0000:d8:00.0");
+        std::fs::create_dir_all(&nic_ghost).unwrap();
+        std::fs::write(nic_ghost.join("numa_node"), "3\n").unwrap();
+        assert_eq!(
+            physical_core_count_for_nic_at(&sys, "0000:d8:00.0"),
+            (36, true, None)
+        );
+
+        // End-to-end gather_facts_with on 100G link with 30 NIC queues:
+        // node-0 physical cores = 18 -> reserve 2 -> workers = 16 (never spills
+        // onto HT siblings or remote NUMA node 1).
+        let env = GatherEnv {
+            main_env_path: root.join("bridge.env"),
+            managed_path: root.join("50-ports.conf"),
+            state_path: root.join("dpdk-bind-originals.env"),
+            conf_path: root.join("lqos.conf"),
+            stamp_path: root.join("worker-override-migrated"),
+            bridge_conf_path: root.join("bridge.conf"),
+            physical_cores_override: None,
+            sysfs_root: sys,
+        };
+        std::fs::write(&env.main_env_path, "").unwrap();
+        let mut cfg = lqos_config::Config::default();
+        cfg.queues.downlink_bandwidth_mbps = 100_000.0;
+        cfg.queues.uplink_bandwidth_mbps = 100_000.0;
+        cfg.queues.workers = None;
+        let facts = gather_facts_with(&cfg, "0000:18:00.0", Some(30), false, false, &env).unwrap();
+        assert_eq!(facts.physical_cores, 18);
+        assert_eq!(facts.workers, 16);
+        assert!(facts.topology_ok);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

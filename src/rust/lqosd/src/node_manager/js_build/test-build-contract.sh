@@ -46,6 +46,10 @@ for artifact in "${OUT_DIR}"/*.js.map; do
 done
 
 mapfile -t served_pages < <(sed -n 's/^[[:space:]]*"\([A-Za-z0-9_.-]\+\.html\)",$/\1/p' "${STATIC_PAGES_RS}")
+declare -A served_set=()
+for page in "${served_pages[@]}"; do
+  served_set["${page}"]=1
+done
 
 for page in "${served_pages[@]}"; do
   [[ -f "${STATIC_DIR}/${page}" ]] || fail "Page is served by static_pages.rs but missing from static2: ${page}"
@@ -61,7 +65,7 @@ for html_path in "${STATIC_DIR}"/*.html; do
   [[ -e "${html_path}" ]] || continue
   page="$(basename "${html_path}")"
   [[ -n "${directly_handled_html[${page}]:-}" ]] && continue
-  if ! printf '%s\n' "${served_pages[@]}" | grep -qx -- "${page}"; then
+  if [[ -z "${served_set[${page}]:-}" ]]; then
     fail "HTML page is present in static2 but not in the authenticated static_pages.rs route list: ${page}"
   fi
 done
@@ -178,6 +182,13 @@ fi
 # The extractor is the coverage gate for the catalogs: a typo'd or dead key has
 # to fail here, not only when someone remembers to run it by hand.
 if command -v node >/dev/null 2>&1 && ! node "${SCRIPT_DIR}/i18n/extract.mjs" --check; then
+  errors=$((errors + 1))
+fi
+
+# The settings search index is generated from the pages and the catalogs. A
+# stale checked-in artefact is a search that quietly misses a page, so it is
+# checked (never regenerated here: regenerating would hide the stale commit).
+if command -v node >/dev/null 2>&1 && ! node "${SCRIPT_DIR}/config_index.mjs" --check; then
   errors=$((errors + 1))
 fi
 

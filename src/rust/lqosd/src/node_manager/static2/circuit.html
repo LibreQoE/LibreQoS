@@ -12,21 +12,24 @@
                     <tr>
                         <td class="table-label-cell" data-i18n="circuit.rate.max">Max</td>
                         <td class="table-value-cell">
-                            <span class="lqos-inline-value-badge">
-                                <span id="bwMax" class="lqos-inline-value-badge-text"></span>
-                                <span id="circuitOverrideBadge" class="badge rounded-pill ms-2 d-none"></span>
-                                <a
-                                    id="ethernetAdvisoryBadge"
-                                    class="badge rounded-pill text-bg-warning ms-2 d-none lqos-inline-value-badge-item"
-                                    href="#"
-                                    tabindex="0"
-                                    aria-label="Ethernet speed warning" data-i18n-aria-label="circuit.ethernet.warning_aria"
-                                    data-bs-toggle="tooltip"
-                                    data-bs-placement="top"
-                                >
-                                    <i class="fa fa-ethernet me-1"></i><span id="ethernetAdvisoryBadgeText"></span>
-                                </a>
-                            </span>
+                            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                                <span class="lqos-inline-value-badge">
+                                    <span id="bwMax" class="lqos-inline-value-badge-text"></span>
+                                    <span id="circuitOverrideBadge" class="badge rounded-pill ms-2 d-none"></span>
+                                    <a
+                                        id="ethernetAdvisoryBadge"
+                                        class="badge rounded-pill text-bg-warning ms-2 d-none lqos-inline-value-badge-item"
+                                        href="#"
+                                        tabindex="0"
+                                        aria-label="Ethernet speed warning" data-i18n-aria-label="circuit.ethernet.warning_aria"
+                                        data-bs-toggle="tooltip"
+                                        data-bs-placement="top"
+                                    >
+                                        <i class="fa fa-ethernet me-1"></i><span id="ethernetAdvisoryBadgeText"></span>
+                                    </a>
+                                </span>
+                                <div id="circuitAdminActions" class="text-end ms-auto"></div>
+                            </div>
                         </td>
                     </tr>
                     <tr>
@@ -36,7 +39,7 @@
                     <tr>
                         <td class="table-label-cell">RTT</td>
                         <td class="table-value-cell">
-                            <div class="form-check form-switch mb-0">
+                            <div class="form-check form-switch mb-0 lqos-circuit-toggle">
                                 <input class="form-check-input" type="checkbox" id="excludeRttToggle">
                                 <label class="form-check-label" for="excludeRttToggle" data-i18n="circuit.rtt.exclude">
                                     Exclude
@@ -53,12 +56,50 @@
                             </div>
                         </td>
                     </tr>
+                    <tr>
+                        <td class="table-label-cell" data-i18n="circuit.acm.toggle.row_label">Virtual Lanes</td>
+                        <td class="table-value-cell">
+                            <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                                <div class="form-check form-switch mb-0 lqos-circuit-toggle">
+                                    <input class="form-check-input" type="checkbox" id="acmToggle">
+                                    <label class="form-check-label" for="acmToggle">
+                                        <span id="acmToggleLabel" data-i18n="circuit.acm.toggle.enabled">Enabled</span>
+                                        <span id="acmOverrideTag" class="small text-body-secondary ms-1 d-none"></span>
+                                        <span
+                                            class="ms-1 text-body-secondary"
+                                            role="button"
+                                            tabindex="0"
+                                            aria-label="Virtual Lanes information" data-i18n-aria-label="circuit.acm.toggle.aria"
+                                            data-bs-toggle="tooltip"
+                                            data-bs-placement="top"
+                                            title="Enable or exclude this circuit from Virtual Lanes automatic per-bottleneck Wi-Fi & last-mile latency protection." data-i18n-title="circuit.acm.toggle.title"
+                                        ><i class="fas fa-info-circle"></i></span>
+                                    </label>
+                                </div>
+                                <a
+                                    id="acmHeaderLanePill"
+                                    href="#cake"
+                                    class="badge rounded-pill text-bg-primary text-decoration-none ms-auto d-none"
+                                ></a>
+                            </div>
+                        </td>
+                    </tr>
+                    <tr id="dnsAdvisoryRow" class="d-none">
+                        <td class="table-label-cell" data-i18n="circuit.tab.dns">DNS</td>
+                        <td class="table-value-cell">
+                            <span
+                                id="dnsAdvisoryBadge"
+                                class="badge rounded-pill text-bg-secondary lqos-inline-value-badge-item"
+                                tabindex="0"
+                                aria-label="Median DNS latency" data-i18n-aria-label="circuit.dns.tooltip"
+                                data-bs-toggle="tooltip"
+                                data-bs-placement="top"
+                                title="Median DNS latency" data-i18n-title="circuit.dns.tooltip"
+                            ></span>
+                        </td>
+                    </tr>
                 </tbody>
             </table>
-            <div class="lqos-circuit-panel-actions">
-                <div id="captureButton"></div>
-                <div id="circuitAdminActions" class="text-end ms-auto"></div>
-            </div>
         </div>
     </div>
     <div class="col-12 col-lg-3">
@@ -110,6 +151,11 @@
     <li class="nav-item" role="presentation">
         <button class="nav-link" id="top-asns-tab" data-bs-toggle="tab" data-bs-target="#top-asns" type="button" role="tab" aria-controls="top-asns" aria-selected="false" data-i18n="circuit.tab.top_asns">
             <i class="fa fa-building-columns"></i> Top ASNs <span id="topAsnCount" class="badge">0</span>
+        </button>
+    </li>
+    <li class="nav-item" role="presentation">
+        <button class="nav-link" id="dns-tab" data-bs-toggle="tab" data-bs-target="#dns" type="button" role="tab" aria-controls="dns" aria-selected="false" data-i18n="circuit.tab.dns">
+            <i class="fa fa-network-wired"></i> DNS
         </button>
     </li>
     <li class="nav-item" role="presentation">
@@ -261,6 +307,23 @@
             </div>
         </section>
     </div>
+    <div class="tab-pane fade" id="dns" role="tabpanel" aria-labelledby="dns-tab">
+        <div class="row g-3">
+            <div class="col-12 col-xl-5">
+                <h6 class="text-secondary small text-uppercase" data-i18n="circuit.dns.latency">Latency</h6>
+                <div id="dnsHistogram" class="lqos-circuit-device-graph" style="height: 300px"></div>
+            </div>
+            <div class="col-12 col-xl-7">
+                <h6 class="text-secondary small text-uppercase" data-i18n="circuit.dns.servers">DNS servers in use</h6>
+                <div id="dnsResolvers">
+                    <div class="lqos-loading-block lqos-loading-block-sm">
+                        <i class="fa fa-spinner fa-spin"></i>
+                        <span data-i18n="circuit.loading.dns">Loading DNS…</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
     <div class="tab-pane fade" id="traffic" role="tabpanel" aria-labelledby="traffic-tab">
         <section class="lqos-panel">
             <div class="lqos-panel-body d-flex flex-column gap-2">
@@ -327,6 +390,42 @@
                     <span class="lqos-cake-meta-pill" data-i18n="circuit.cake.last_3_minutes">Last 3 minutes</span>
                     <span class="lqos-cake-meta-pill" data-i18n="circuit.cake.samples">1s samples</span>
                     <span class="lqos-cake-meta-pill" data-i18n="circuit.cake.synchronized_hover">Synchronized hover</span>
+                </div>
+            </div>
+            <div class="border rounded p-3 mb-3 lqos-vl-panel" id="acmPanel">
+                <div class="d-flex flex-wrap align-items-center justify-content-between gap-2">
+                    <div class="d-flex flex-wrap align-items-center gap-2">
+                        <h6 class="mb-0"><i class="fa fa-road text-info me-1"></i><span data-i18n="circuit.acm.title">Virtual Lanes</span></h6>
+                        <span id="acmClass" class="badge text-bg-secondary">-</span>
+                        <span id="acmModeBadge" class="badge text-bg-secondary d-none"></span>
+                    </div>
+                    <div id="acmLaneFilterGroup" class="btn-group btn-group-sm d-none" role="group"></div>
+                </div>
+                <div id="acmStatusSummary" class="small text-body-secondary mt-2" data-i18n="circuit.acm.unavailable">Virtual Lanes off or no sample for this circuit.</div>
+                <div id="acmUnavailable" class="d-none"></div>
+                <div id="acmBody" class="mt-3 d-none">
+                    <div id="acmVirtualLane" class="mb-3"></div>
+                    <div id="acmLaneFlowsWrap" class="mb-2"></div>
+                    <details class="lqos-vl-advanced mt-2">
+                        <summary class="small text-body-secondary" data-i18n="circuit.acm.advanced_diagnostics">Advanced Diagnostics</summary>
+                        <div class="mt-2">
+                            <div id="acmConfidence" class="small text-body-secondary mb-1"></div>
+                            <div class="table-responsive">
+                                <table class="table table-sm align-middle mb-1 small">
+                                    <thead>
+                                        <tr>
+                                            <th scope="col"></th>
+                                            <th scope="col" class="text-end" data-i18n="common.table.download">Download</th>
+                                            <th scope="col" class="text-end" data-i18n="common.table.upload">Upload</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="acmRows"></tbody>
+                                </table>
+                            </div>
+                            <div id="acmCensus" class="small text-body-secondary"></div>
+                            <div class="small text-body-secondary mt-1" data-i18n="circuit.acm.meaning">Local = a fast subset survives; shared = all sampled flows converge; ambiguous = cannot separate (includes a home router/CPU vs the access path).</div>
+                        </div>
+                    </details>
                 </div>
             </div>
             <div class="row g-3">

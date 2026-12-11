@@ -339,6 +339,28 @@ fn mapping_circuit(op: &DataplaneMappingOp) -> Option<&str> {
     }
 }
 
+/// The address of a base-mapping identity, parsed for the `Del` that retires
+/// it. The identity's string came from a `Map` row the bridge itself carried on
+/// the wire (already normalized), so a re-parse here should never fail — and it
+/// must not be SILENT if it does: dropping the `Del` would strand a phantom
+/// binding, while a plausible-looking substitute would hide the defect. It is
+/// logged and falls back to the unspecified address, which the bridge's own
+/// retire path treats as a miss, never as a live mapping.
+///
+/// ONE copy by design (review REV-D5): the rate path and the removed-circuit
+/// path emit the same `Del` identity, so they must parse it the same way.
+fn del_mapping_ip(identity_ip: &str) -> std::net::IpAddr {
+    identity_ip.parse().unwrap_or_else(|_| {
+        warn!(
+            event = "BROKER_DEL_IDENTITY_UNPARSEABLE",
+            ip = %identity_ip,
+            "a base mapping identity is not an address — emitting the Del against the \
+             unspecified address (the binding will not be retired by identity)"
+        );
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    })
+}
+
 /// T-arc §2.8: the tunnel mapping key `(VNI, VLAN)`. Phase C S2/D1: explicit
 /// arms (no `_`) so a new variant cannot be silently dropped.
 fn tunnel_identity(op: &DataplaneMappingOp) -> Option<((u32, u16), &DataplaneMappingOp)> {
@@ -439,11 +461,10 @@ pub(crate) struct DiffOutcome {
     /// engine's lone-inner-remove shape). A POLICY gap, surfaced (never silent)
     /// like `deferred_sites`.
     pub(crate) deferred_retires: Vec<String>,
-    /// `lqos-74t.54`: the ALWAYS-ON structural-remove capture — the FULL desired
-    /// removed-circuit set, the adopted slot-table length, the suffix verdict,
-    /// and the non-suffix remainder held (not emitted). The bridge's dense table
-    /// is LIFO (`placement.rs:1189-1205`): only a contiguous suffix of the slot
-    /// order is removable, tail-first.
+    /// `lqos-74t.54`: the ALWAYS-ON structural-remove capture — the FULL removed
+    /// circuit set, the adopted slot-table length, and the TAIL-CONTIGUITY verdict
+    /// with the non-suffix remainder. Diagnostic since 2026-12-10 (#1189): the
+    /// full set is emitted either way, so this only describes the set.
     pub(crate) removal_capture: crate::bridge_broker::RemovalCapture,
 }
 
@@ -508,42 +529,43 @@ pub(crate) fn compose_order(
     }
 }
 
-/// `lqos-74t.54`: split the desired removed set into the tail-contiguous,
-/// removable run and the remainder to hold.
+/// `lqos-74t.54`: classify a removed set against the adopted slot order into
+/// its TAIL-CONTIGUOUS run and its interior remainder — the DIAGNOSTIC verdict
+/// only (2026-12-10, #1189). Nothing is gated on the answer: the caller emits
+/// the FULL set either way.
 ///
-/// The bridge's dense structural table is LIFO (`placement.rs:1189-1205`): a
-/// remove is accepted only when the circuit is the current TAIL, and the table
-/// has no hole representation. A set `R` is therefore removable iff it is a
-/// contiguous SUFFIX of the adopted slot order; its members then apply in
-/// reverse order (tail-first). Any other `R` member is interior and can never
-/// apply until the structure changes — it is returned in `non_suffix` so the
-/// caller can hold + fence it instead of emitting a doomed remove.
+/// Tail-contiguity is the single property computed here: walking the adopted
+/// slot order from the tail, the removed keys form one unbroken run. It is the
+/// shape an in-place tail remove needs, NOT a guarantee that the caller's
+/// transaction applies incrementally — a multi-element run, and any mixed
+/// add+remove delta (the engine applies adds before removes,
+/// `publish_driver.rs:2904` then `:2926`), take the bridge's forced cold
+/// rebuild via its non-suffix remove detector (`SlotMismatch` → R3; see
+/// `docs/lqos_74t_54c_removednottail_rebuild_card.md`). Nothing is held: the
+/// caller emits the FULL set — this run first, then this remainder.
 ///
-/// NOTE: the engine applies ADDS before REMOVES (`publish_driver.rs:2904` then
-/// `:2926`), so a MIXED delta's base removes are not the post-add tail; the
-/// producer still emits the pre-add tail run (per the card), and the engine's
-/// distinct `RemovedNotTail` rebuild class (engine lane) owns that case.
-///
-/// Returns `(emittable, non_suffix)`, where `emittable` is in tail-first order.
-fn split_removable_removals(
+/// Returns `(suffix_removes, non_suffix)`, where `suffix_removes` is in
+/// tail-first order (the order an in-place suffix remove applies in) and
+/// `non_suffix` is in name order (the `BTreeSet` it is drawn from).
+fn classify_removal_contiguity(
     order: &[LeafKey],
     removed: &BTreeSet<LeafKey>,
 ) -> (Vec<LeafKey>, Vec<LeafKey>) {
-    let mut emittable: Vec<LeafKey> = Vec::new();
+    let mut suffix_removes: Vec<LeafKey> = Vec::new();
     for key in order.iter().rev() {
         if removed.contains(key) {
-            emittable.push(key.clone());
+            suffix_removes.push(key.clone());
         } else {
             break;
         }
     }
-    let emittable_set: BTreeSet<&LeafKey> = emittable.iter().collect();
+    let suffix_set: BTreeSet<&LeafKey> = suffix_removes.iter().collect();
     let non_suffix: Vec<LeafKey> = removed
         .iter()
-        .filter(|key| !emittable_set.contains(*key))
+        .filter(|key| !suffix_set.contains(*key))
         .cloned()
         .collect();
-    (emittable, non_suffix)
+    (suffix_removes, non_suffix)
 }
 
 
@@ -905,6 +927,10 @@ pub(crate) fn project_desired<'a>(
         lpm_delta: Vec::new(),
         apply_mode: desired.apply_mode,
         circuit_capacity: None,
+        // Issue #339 U1: the projection carries OPS only. The block list is not
+        // an op — `semantic_diff` takes the operator's list as a parameter and
+        // re-sends it in full, so a projection never has to reproduce it.
+        blocked_prefixes: Vec::new(),
     })
 }
 
@@ -966,10 +992,38 @@ pub(crate) fn duplicate_mapping_identities(
         .collect()
 }
 
+/// Issue #339 U1: the wire form of the block list an emitted transaction
+/// carries — the shared encoder, in operator order.
+///
+/// The config layer has already refused malformed and duplicate entries, so
+/// this is a pure conversion. The list is a PARAMETER, never a process-global
+/// read: `semantic_diff` must stay a pure function of its inputs (the oracle1
+/// golden and every exact-delta assertion depend on it), so the caller that
+/// owns the broker's `Config` threads the parsed list in.
+pub(crate) fn blocked_prefixes_for_wire(
+    prefixes: &[lqos_config::BlockedPrefix],
+) -> Vec<(u8, [u8; 16])> {
+    prefixes
+        .iter()
+        .map(|prefix| {
+            lqos_dataplane_types::encode_blocked_prefix(prefix.address, prefix.prefix_len)
+        })
+        .collect()
+}
+
 pub(crate) fn semantic_diff(
     desired: &DataplaneTransaction,
     base: Option<&DataplaneTransaction>,
     slot_order: Option<&[String]>,
+    blocked_prefixes: &[lqos_config::BlockedPrefix],
+    // Issue #339 U3: the block list is CONFIG that rides every emitted
+    // transaction in full, so a list that differs from the bridge's APPLIED
+    // list is a change in its own right. `true` = emit a LIST-ONLY delta (no
+    // ops: the bridge installs the table off the frame), which is the ONE way
+    // an operator's list edit — or a re-assert after a bridge restart — reaches
+    // the classifier without an unrelated world change. The caller owns the
+    // applied-list belief (`BrokerState::applied`); this function never guesses.
+    block_list_needs_publish: bool,
 ) -> DiffOutcome {
     // lqos-74t.54: the adopted bridge slot order IS walked for remove emission —
     // a structural remove is acceptable only at the dense table's tail
@@ -1157,10 +1211,7 @@ pub(crate) fn semantic_diff(
         {
             mapping_ops.push(DataplaneMappingOp::Del {
                 prefix_len: identity.0,
-                ip: identity
-                    .1
-                    .parse()
-                    .unwrap_or_else(|_| "0.0.0.0".parse().expect("fallback ip")),
+                ip: del_mapping_ip(&identity.1),
             });
         }
     }
@@ -1411,35 +1462,37 @@ pub(crate) fn semantic_diff(
     }
 
     // `lqos-74t.54`: order the structural Removes against the adopted slot
-    // order. The dense bridge table is LIFO, so only a contiguous suffix is
-    // removable, tail-first. WITHOUT a bridge slot table (an old bridge / a
-    // producer with no report) tail-ness is unknown — keep the legacy
-    // unconditional emission and rely on the engine's typed reject + hold (the
-    // named degrade). The capture is ALWAYS-ON (the full set + the table size +
-    // the verdict) so a later occurrence answers suffix-ness.
+    // order. The tail-contiguous run is emitted TAIL-FIRST (the order an
+    // in-place suffix remove applies in) and every interior member follows in
+    // name order. WITHOUT a bridge slot table (an old bridge / a producer with
+    // no report) tail-ness is unknown — the whole set is emitted in name order
+    // and the verdict is not authoritative. The capture is ALWAYS-ON (the full
+    // set + the table size + the verdict) so a later occurrence answers
+    // suffix-ness.
     //
     // PERF (load-bearing at 50k): `compose_order` walks the whole slot table, so
     // it is built ONLY when a slot table is present AND a structural remove
     // exists — the steady state (no remove) never pays for it.
-    let (removable_removes, removal_capture) = if removed_circuits.is_empty() {
+    let (suffix_removes, non_suffix_removes, removal_capture) = if removed_circuits.is_empty() {
         (
+            Vec::new(),
             Vec::new(),
             crate::bridge_broker::RemovalCapture::default(),
         )
     } else if slot_order.is_some() {
         let removal_order = compose_order(slot_order, Some(base));
-        let (emittable, non_suffix) =
-            split_removable_removals(&removal_order, &removed_circuits);
+        let (suffix_removes, non_suffix) =
+            classify_removal_contiguity(&removal_order, &removed_circuits);
         let capture = crate::bridge_broker::RemovalCapture {
             removed: removed_circuits.iter().cloned().collect(),
             slot_table_len: removal_order.len(),
             slot_order_available: true,
             suffix: non_suffix.is_empty(),
-            non_suffix,
+            non_suffix: non_suffix.clone(),
         };
-        (emittable, capture)
+        (suffix_removes, non_suffix, capture)
     } else {
-        // No slot table: tail-ness unknown ⇒ legacy unconditional emission.
+        // No slot table: tail-ness unknown ⇒ emit the whole set (name order).
         let capture = crate::bridge_broker::RemovalCapture {
             removed: removed_circuits.iter().cloned().collect(),
             slot_table_len: 0,
@@ -1447,8 +1500,21 @@ pub(crate) fn semantic_diff(
             suffix: true,
             non_suffix: Vec::new(),
         };
-        (removed_circuits.iter().cloned().collect(), capture)
+        (
+            removed_circuits.iter().cloned().collect(),
+            Vec::new(),
+            capture,
+        )
     };
+
+    // 2026-12-10 (issue #1189): the FULL removed set is emitted — the tail run
+    // as the prefix, then the interior remainder in name order. The wire order
+    // fixes only op order: the bridge re-derives its remove set from the
+    // ownership row diff and its non-suffix detector routes anything that is
+    // not a single tail remove to the forced cold rebuild. Rationale:
+    // `docs/lqos_74t_54c_removednottail_rebuild_card.md`.
+    let mut emitted_removes = suffix_removes;
+    emitted_removes.extend(non_suffix_removes);
 
     // changed existing leaf Upserts (rate) + NEW leaf Upserts + re-parent leaves
     // (a changed-parent Upsert, R-B) + the removed-circuit Removes.
@@ -1461,7 +1527,7 @@ pub(crate) fn semantic_diff(
             leaf_ops.push((*op).clone());
         }
     }
-    for key in &removable_removes {
+    for key in &emitted_removes {
         leaf_ops.push(DataplaneLeafOp::Remove {
             circuit_id: key.clone(),
         });
@@ -1471,58 +1537,88 @@ pub(crate) fn semantic_diff(
     // circuit's explicit Dels (the fold does not retire mappings on a leaf
     // Remove) + the NEW circuits' desired Maps.
     let mut mapping_ops = mapping_ops;
-    for key in &removable_removes {
+    if !emitted_removes.is_empty() {
+        // PERF: one pass per binding table with set membership (O(log R)), never
+        // a per-removed-circuit scan of every table — and no scan at all in the
+        // steady state, where nothing is removed. The per-circuit grouping keeps
+        // the wire order this block has always produced: each family's pass
+        // appends to its circuit's list, and the lists are then emitted in
+        // `emitted_removes` order, so a perf-only change cannot move the wire.
+        let emitted_circuits: BTreeSet<&str> = emitted_removes.iter().map(String::as_str).collect();
+        let mut removed_binding_dels: BTreeMap<&str, Vec<DataplaneMappingOp>> = BTreeMap::new();
         for (identity, m) in &base_mappings {
-            if let DataplaneMappingOp::Map { circuit_id, .. } = m
-                && circuit_id == key
+            if !desired_mappings.contains_key(identity)
+                && let DataplaneMappingOp::Map { circuit_id, .. } = m
+                && emitted_circuits.contains(circuit_id.as_str())
             {
-                mapping_ops.push(DataplaneMappingOp::Del {
-                    prefix_len: identity.0,
-                    ip: identity
-                        .1
-                        .parse()
-                        .unwrap_or_else(|_| "0.0.0.0".parse().expect("fallback ip")),
-                });
+                removed_binding_dels
+                    .entry(circuit_id.as_str())
+                    .or_default()
+                    .push(DataplaneMappingOp::Del {
+                        prefix_len: identity.0,
+                        ip: del_mapping_ip(&identity.1),
+                    });
             }
         }
         for (tkey, m) in &base_tunnels {
-            if let DataplaneMappingOp::MapTunnel { circuit, .. } = m
-                && circuit == key
+            if !desired_tunnels.contains_key(tkey)
+                && let DataplaneMappingOp::MapTunnel { circuit, .. } = m
+                && emitted_circuits.contains(circuit.as_str())
             {
-                mapping_ops.push(DataplaneMappingOp::DelTunnel {
-                    vni: tkey.0,
-                    vlan: tkey.1,
-                });
+                removed_binding_dels
+                    .entry(circuit.as_str())
+                    .or_default()
+                    .push(DataplaneMappingOp::DelTunnel {
+                        vni: tkey.0,
+                        vlan: tkey.1,
+                    });
             }
         }
-        for m in base_tunnel_prefixes.values() {
-            if let DataplaneMappingOp::MapTunnelPrefix {
-                vni,
-                prefix_len,
-                ip,
-                circuit,
-            } = m
-                && circuit == key
+        for (tpkey, m) in &base_tunnel_prefixes {
+            if !desired_tunnel_prefixes.contains_key(tpkey)
+                && let DataplaneMappingOp::MapTunnelPrefix {
+                    vni,
+                    prefix_len,
+                    ip,
+                    circuit,
+                } = m
+                && emitted_circuits.contains(circuit.as_str())
             {
-                mapping_ops.push(DataplaneMappingOp::DelTunnelPrefix {
-                    vni: *vni,
-                    prefix_len: *prefix_len,
-                    ip: *ip,
-                });
+                removed_binding_dels
+                    .entry(circuit.as_str())
+                    .or_default()
+                    .push(DataplaneMappingOp::DelTunnelPrefix {
+                        vni: *vni,
+                        prefix_len: *prefix_len,
+                        ip: *ip,
+                    });
             }
         }
         for (vkey, m) in &base_vlans {
-            if let DataplaneMappingOp::MapVlan { circuit, .. } = m
-                && circuit == key
+            if !desired_vlans.contains_key(vkey)
+                && let DataplaneMappingOp::MapVlan { circuit, .. } = m
+                && emitted_circuits.contains(circuit.as_str())
             {
-                mapping_ops.push(DataplaneMappingOp::DelVlan { vlan: *vkey });
+                removed_binding_dels
+                    .entry(circuit.as_str())
+                    .or_default()
+                    .push(DataplaneMappingOp::DelVlan { vlan: *vkey });
             }
         }
         for (mkey, m) in &base_mpls {
-            if let DataplaneMappingOp::MapMpls { circuit, .. } = m
-                && circuit == key
+            if !desired_mpls.contains_key(mkey)
+                && let DataplaneMappingOp::MapMpls { circuit, .. } = m
+                && emitted_circuits.contains(circuit.as_str())
             {
-                mapping_ops.push(DataplaneMappingOp::DelMpls { label: *mkey });
+                removed_binding_dels
+                    .entry(circuit.as_str())
+                    .or_default()
+                    .push(DataplaneMappingOp::DelMpls { label: *mkey });
+            }
+        }
+        for key in &emitted_removes {
+            if let Some(dels) = removed_binding_dels.get(key.as_str()) {
+                mapping_ops.extend(dels.iter().cloned());
             }
         }
     }
@@ -1562,15 +1658,22 @@ pub(crate) fn semantic_diff(
     inner_ops.extend(new_inner_ops);
 
     if inner_ops.is_empty() && leaf_ops.is_empty() && mapping_ops.is_empty() {
-        // Steady: the desired already equals the applied base (a PURE-site
-        // deferral alone leaves `deferred_sites` populated and emits nothing).
-        return DiffOutcome {
-            delta: None,
-            baseline: None,
-            deferred_sites,
-            deferred_retires,
-            removal_capture,
-        };
+        if !block_list_needs_publish {
+            // Steady: the desired already equals the applied base (a PURE-site
+            // deferral alone leaves `deferred_sites` populated and emits
+            // nothing).
+            return DiffOutcome {
+                delta: None,
+                baseline: None,
+                deferred_sites,
+                deferred_retires,
+                removal_capture,
+            };
+        }
+        // Issue #339 U3: the WORLD is steady but the operator's block list is
+        // not the bridge's applied one — emit the LIST-ONLY delta (no ops).
+        // It is a real classifier change on the bridge (the install seam
+        // builds the block table off the frame), never a no-op publish.
     }
 
     let delta = DataplaneTransaction {
@@ -1583,6 +1686,11 @@ pub(crate) fn semantic_diff(
         lpm_delta: Vec::new(),
         apply_mode: Default::default(),
         circuit_capacity: None,
+        // Issue #339 U1: the FULL configured block list rides every emitted
+        // transaction (a re-send, never a delta), so the receiver's block table
+        // is always the operator's current list. It is a caller PARAMETER: the
+        // diff never reads the process-global config (review REV-C4).
+        blocked_prefixes: blocked_prefixes_for_wire(blocked_prefixes),
     };
     // §`lqos-74t.27`: the env-gated NODE TRACE (never a hardcoded private id).
     if let Ok(trace) = std::env::var("LIBREQOS_BROKER_TRACE_NODE") {
@@ -1655,7 +1763,7 @@ mod tests {
             mapping_ops,
             schema_version: Some(2),
         
-            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, }
+            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, blocked_prefixes: Vec::new(), }
     }
 
     fn base() -> DataplaneTransaction {
@@ -1668,12 +1776,167 @@ mod tests {
         )
     }
 
+    /// Every `Del*` arm of a delta, in wire order. Every variant is named (no
+    /// `_` arm, no `matches!`), so a new `DataplaneMappingOp` variant is a
+    /// COMPILE ERROR here — it can never be silently dropped from the
+    /// assertions below.
+    fn del_ops(delta: &DataplaneTransaction) -> Vec<DataplaneMappingOp> {
+        delta
+            .mapping_ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneMappingOp::Del { .. }
+                | DataplaneMappingOp::DelTunnel { .. }
+                | DataplaneMappingOp::DelTunnelPrefix { .. }
+                | DataplaneMappingOp::DelVlan { .. }
+                | DataplaneMappingOp::DelMpls { .. } => Some(op.clone()),
+                DataplaneMappingOp::Map { .. }
+                | DataplaneMappingOp::MapTunnel { .. }
+                | DataplaneMappingOp::MapTunnelPrefix { .. }
+                | DataplaneMappingOp::MapVlan { .. }
+                | DataplaneMappingOp::MapMpls { .. }
+                | DataplaneMappingOp::Clear => None,
+            })
+            .collect()
+    }
+
+    /// The emitted leaf `Remove` circuit ids, in wire order.
+    fn removed_leaf_ids(delta: &DataplaneTransaction) -> Vec<&str> {
+        delta
+            .leaf_ops
+            .iter()
+            .filter_map(|op| match op {
+                DataplaneLeafOp::Remove { circuit_id } => Some(circuit_id.as_str()),
+                DataplaneLeafOp::Upsert { .. } | DataplaneLeafOp::Move { .. } => None,
+            })
+            .collect()
+    }
+
+    /// Every test below describes a world with NO configured block list (the
+    /// pre-#339 shape) and an applied list that MATCHES it (so the list is not a
+    /// change in its own right). The production `semantic_diff` takes the
+    /// operator's list as a PARAMETER so it can never read the process-global
+    /// config (review REV-C4); this local wrapper keeps those cases literal. A
+    /// test that needs a non-empty list calls `super::semantic_diff` directly.
+    fn semantic_diff(
+        desired: &DataplaneTransaction,
+        base: Option<&DataplaneTransaction>,
+        slot_order: Option<&[String]>,
+    ) -> DiffOutcome {
+        super::semantic_diff(desired, base, slot_order, &[], false)
+    }
+
+    /// Issue #339 U3: the SAME world under a block list the bridge does not
+    /// have — the list-only change class.
+    fn semantic_diff_with_list(
+        desired: &DataplaneTransaction,
+        base: Option<&DataplaneTransaction>,
+        blocked: &[lqos_config::BlockedPrefix],
+        needs_publish: bool,
+    ) -> DiffOutcome {
+        super::semantic_diff(desired, base, None, blocked, needs_publish)
+    }
+
+    fn configured_block_list() -> Vec<lqos_config::BlockedPrefix> {
+        vec![
+            lqos_config::BlockedPrefix {
+                address: "203.0.113.0".parse().expect("v4 network address"),
+                prefix_len: 24,
+            },
+            lqos_config::BlockedPrefix {
+                address: "2001:db8::".parse().expect("v6 network address"),
+                prefix_len: 32,
+            },
+        ]
+    }
+
     #[test]
     fn identical_content_yields_no_emission() {
         let desired = base();
         let outcome = semantic_diff(&desired, Some(&base()), None);
         assert!(outcome.deltas().is_empty());
         assert_ne!(content_key(&desired), "");
+    }
+
+    /// Issue #339 U1 (review REV-T1): the operator's block list reaches the
+    /// EMITTED transaction through the REAL delta construction, in operator
+    /// order and in the wire's normalized form — an IPv4 `/p` becomes `/96 + p`
+    /// over 12×0xff + its four octets, an IPv6 prefix keeps its own length and
+    /// octets. Driving it through `semantic_diff` is the point: the previous
+    /// test called the conversion helper directly, so dropping the field from
+    /// the emitted delta (or re-reading an empty ambient config) passed every
+    /// declared check.
+    #[test]
+    fn the_configured_block_list_rides_the_emitted_delta_normalized() {
+        let base = base();
+        let mut desired = base.clone();
+        // A rate change is enough to force one real delta.
+        if let DataplaneLeafOp::Upsert { download, .. } = &mut desired.leaf_ops[0] {
+            *download = pair(7_000, 12_000);
+        }
+        let configured = configured_block_list();
+
+        let outcome = super::semantic_diff(&desired, Some(&base), None, &configured, false);
+        let emitted = &outcome.deltas()[0];
+        assert_eq!(
+            emitted.blocked_prefixes,
+            vec![
+                (
+                    96 + 24,
+                    [
+                        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+                        203, 0, 113, 0
+                    ]
+                ),
+                (
+                    32,
+                    [
+                        0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    ]
+                ),
+            ],
+            "the emitted delta carries the FULL configured list, normalized, in operator order"
+        );
+    }
+
+    /// Issue #339 U3 (A1): a LIST-ONLY config edit is a change in its own
+    /// right. With the WORLD already steady (desired == applied) but the
+    /// operator's list differing from the bridge's applied list, the diff must
+    /// emit a LIST-ONLY delta — no ops at all — because that is the only thing
+    /// carrying the new table. The negative control is in the same test: the
+    /// same steady world with a list that needs no publish emits NOTHING (so the
+    /// change class cannot fire on a converged system).
+    #[test]
+    fn a_list_only_edit_emits_a_mappless_delta_and_a_converged_list_emits_nothing() {
+        let base = base();
+        let configured = configured_block_list();
+
+        let outcome = super::semantic_diff(&base, Some(&base), None, &configured, true);
+        let deltas = outcome.deltas();
+        assert_eq!(deltas.len(), 1, "the list-only change must emit ONE delta");
+        let emitted = &deltas[0];
+        assert!(
+            emitted.inner_ops.is_empty()
+                && emitted.leaf_ops.is_empty()
+                && emitted.mapping_ops.is_empty(),
+            "a list-only delta carries NO ops: the world did not change"
+        );
+        assert_eq!(
+            emitted.blocked_prefixes,
+            super::blocked_prefixes_for_wire(&configured),
+            "the delta carries the configured list (the bridge installs off the frame)"
+        );
+        assert!(
+            outcome.baseline.is_some(),
+            "the fold baseline still exists (the ack-fold needs a world)"
+        );
+
+        // Negative control: the SAME steady world, nothing to publish.
+        let converged = super::semantic_diff(&base, Some(&base), None, &configured, false);
+        assert!(
+            converged.deltas().is_empty(),
+            "a converged list must never re-emit (no churn)"
+        );
     }
 
     /// `.106` round-3 Pin 1(b)/Pin 3: the broker's `semantic_diff` NEVER
@@ -2284,7 +2547,7 @@ mod tests {
             ],
             schema_version: Some(2),
         
-            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, }
+            steering_vlans: Vec::new(), lpm_delta: Vec::new(), apply_mode: Default::default(), circuit_capacity: None, blocked_prefixes: Vec::new(), }
     }
 
     /// The live slot table a view's upsert SEQUENCE compiles to
@@ -2407,6 +2670,7 @@ mod tests {
             lpm_delta: Vec::new(),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -3289,6 +3553,7 @@ mod tests {
             lpm_delta: Vec::new(),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         };
         let ip_map = |ip: &str, c: &str| M::Map {
             prefix_len: 32,
@@ -3335,9 +3600,9 @@ mod tests {
     }
 
     /// `lqos-74t.54`: a remove-only delta whose removed set is a contiguous
-    /// SUFFIX of the adopted slot order emits the Removes TAIL-FIRST (the only
-    /// order the bridge's LIFO `with_circuit_removed` accepts), and the capture
-    /// records a suffix verdict.
+    /// SUFFIX of the adopted slot order emits the Removes TAIL-FIRST (the order
+    /// the splitter treats as in-place appliable) and the capture records a
+    /// suffix verdict.
     #[test]
     fn lqos74t54_remove_only_suffix_emits_tail_first() {
         let base = base(); // c1, c2 (slot order c1, c2)
@@ -3366,22 +3631,75 @@ mod tests {
         assert_eq!(outcome.removal_capture.slot_table_len, 2);
     }
 
-    /// `lqos-74t.54`: a remove-only delta whose removed set is INTERIOR (not a
-    /// suffix) emits NO doomed remove — the removable run is empty and the
-    /// remainder is held (surfaced), so the broker can fence instead of spinning.
+    /// `lqos-74t.54` + issue #1189 (2026-12-10): an INTERIOR remove is EMITTED —
+    /// its leaf `Remove` and every mapping `Del` the removed circuit owned (all
+    /// five families) — while the capture still records the diagnostic verdict
+    /// (`suffix == false`, `non_suffix == ["c2"]`). The bridge refuses it in
+    /// place and converges it through the forced cold rebuild; the producer must
+    /// not drop it (holding it desynced the world permanently).
+    ///
+    /// The fixture removes EVERY c2 binding from the desired world through
+    /// `mapping_circuit` (not just the prefix family), and gives a SURVIVOR the
+    /// same five families so "one Del per removed binding, none for a survivor"
+    /// is an exact set+count assertion rather than an existential one.
     #[test]
-    fn lqos74t54_interior_remove_is_held_not_emitted() {
+    fn lqos74t54_interior_remove_is_emitted_with_every_mapping_del() {
+        use lqos_dataplane_types::DataplaneMappingOp as M;
         let mut base = base(); // c1, c2, + c3
         base.leaf_ops.push(leaf("c3", "site-1", 6_000, 12_000));
         base.mapping_ops.push(map("100.97.0.3", "c3"));
+        // One binding per family on the REMOVED circuit (c2) ...
+        base.mapping_ops.extend([
+            M::MapTunnel {
+                vni: 7,
+                vlan: 9,
+                circuit: "c2".to_string(),
+            },
+            M::MapTunnelPrefix {
+                vni: 7,
+                prefix_len: 24,
+                ip: "10.7.0.0".parse().expect("test ip"),
+                circuit: "c2".to_string(),
+            },
+            M::MapVlan {
+                vlan: 42,
+                circuit: "c2".to_string(),
+            },
+            M::MapMpls {
+                label: 9001,
+                circuit: "c2".to_string(),
+            },
+        ]);
+        // ... and the same five families on a SURVIVOR (c3).
+        base.mapping_ops.extend([
+            M::MapTunnel {
+                vni: 8,
+                vlan: 10,
+                circuit: "c3".to_string(),
+            },
+            M::MapTunnelPrefix {
+                vni: 8,
+                prefix_len: 24,
+                ip: "10.8.0.0".parse().expect("test ip"),
+                circuit: "c3".to_string(),
+            },
+            M::MapVlan {
+                vlan: 43,
+                circuit: "c3".to_string(),
+            },
+            M::MapMpls {
+                label: 9002,
+                circuit: "c3".to_string(),
+            },
+        ]);
         let mut desired = base.clone();
-        // Remove the INTERIOR c2 while c3 survives.
+        // Remove the INTERIOR c2 — every binding it owned, in every family.
         desired
             .leaf_ops
             .retain(|op| !matches!(op, DataplaneLeafOp::Upsert { circuit_id, .. } if circuit_id == "c2"));
         desired
             .mapping_ops
-            .retain(|op| !matches!(op, DataplaneMappingOp::Map { circuit_id, .. } if circuit_id == "c2"));
+            .retain(|op| mapping_circuit(op) != Some("c2"));
         let order = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
         let outcome = semantic_diff(&desired, Some(&base), Some(&order));
         assert!(
@@ -3390,23 +3708,259 @@ mod tests {
         );
         assert!(!outcome.removal_capture.suffix, "c2 is interior, not a suffix");
         assert_eq!(outcome.removal_capture.non_suffix, vec!["c2".to_string()]);
-        // No doomed remove (nor its half-applied mapping Del) may be emitted.
-        if let Some(delta) = &outcome.delta {
-            assert!(
-                !delta.leaf_ops.iter().any(|op| matches!(
-                    op,
-                    DataplaneLeafOp::Remove { circuit_id } if circuit_id == "c2"
-                )),
-                "an interior remove must NOT be emitted"
+
+        let delta = outcome.delta.as_ref().expect("the remove must emit");
+        assert_eq!(
+            removed_leaf_ids(delta),
+            vec!["c2"],
+            "exactly the interior remove — no other leaf op is emitted"
+        );
+        // EXACT set+count: one Del per family c2 owned, in family order, and
+        // NOTHING for the survivor's bindings (an extra Del breaks equality).
+        let dels = del_ops(delta);
+        assert_eq!(
+            dels,
+            vec![
+                M::Del {
+                    prefix_len: 32,
+                    ip: "100.97.0.2".parse().expect("test ip"),
+                },
+                M::DelTunnel { vni: 7, vlan: 9 },
+                M::DelTunnelPrefix {
+                    vni: 7,
+                    prefix_len: 24,
+                    ip: "10.7.0.0".parse().expect("test ip"),
+                },
+                M::DelVlan { vlan: 42 },
+                M::DelMpls { label: 9001 },
+            ],
+            "the removed circuit's Dels are exactly its own five bindings"
+        );
+    }
+
+    /// Issue #1189 (REV-T2, round 2): a removed circuit that owns TWO bindings
+    /// in one family gets a `Del` for BOTH, and a survivor that owns two
+    /// bindings in the same family gets none. The five-family fixture above
+    /// gives each circuit exactly ONE binding per family, so an emission bug
+    /// that retired only the first binding it met (`find`/`get` where the scan
+    /// is needed) would still pass it; this fixture makes the multiplicity
+    /// observable.
+    ///
+    /// The two families chosen are the ones the block reaches by IDENTITY
+    /// rather than by a single key: the global v4 prefix table (two `/32`s) and
+    /// the VNI-scoped prefix table (two `vxlan+ip` rows inside VNI 7).
+    #[test]
+    fn lqos74t54_removed_circuit_with_two_bindings_dels_both() {
+        use lqos_dataplane_types::DataplaneMappingOp as M;
+        let mut base = base(); // c1 + c2 (the interior circuit to remove)
+        base.leaf_ops.push(leaf("c3", "site-1", 6_000, 12_000));
+        base.mapping_ops.extend([
+            // The REMOVED circuit: two v4 prefixes and two vxlan+ip rows.
+            map("100.97.2.2", "c2"),
+            M::MapTunnelPrefix {
+                vni: 7,
+                prefix_len: 24,
+                ip: "10.7.0.0".parse().expect("test ip"),
+                circuit: "c2".to_string(),
+            },
+            M::MapTunnelPrefix {
+                vni: 7,
+                prefix_len: 24,
+                ip: "10.7.1.0".parse().expect("test ip"),
+                circuit: "c2".to_string(),
+            },
+            // The SURVIVOR: the same two families, two bindings each.
+            map("100.97.0.3", "c3"),
+            map("100.97.3.3", "c3"),
+            M::MapTunnelPrefix {
+                vni: 8,
+                prefix_len: 24,
+                ip: "10.8.0.0".parse().expect("test ip"),
+                circuit: "c3".to_string(),
+            },
+            M::MapTunnelPrefix {
+                vni: 8,
+                prefix_len: 24,
+                ip: "10.8.1.0".parse().expect("test ip"),
+                circuit: "c3".to_string(),
+            },
+        ]);
+        let mut desired = base.clone();
+        desired.leaf_ops.retain(
+            |op| !matches!(op, DataplaneLeafOp::Upsert { circuit_id, .. } if circuit_id == "c2"),
+        );
+        desired
+            .mapping_ops
+            .retain(|op| mapping_circuit(op) != Some("c2"));
+        let order = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
+        let outcome = semantic_diff(&desired, Some(&base), Some(&order));
+        assert!(
+            !outcome.removal_capture.suffix,
+            "c2 is interior, not a suffix"
+        );
+        assert_eq!(outcome.removal_capture.non_suffix, vec!["c2".to_string()]);
+
+        let delta = outcome.delta.as_ref().expect("the remove must emit");
+        assert_eq!(
+            removed_leaf_ids(delta),
+            vec!["c2"],
+            "exactly the interior remove"
+        );
+        let dels = del_ops(delta);
+        assert_eq!(
+            dels,
+            vec![
+                M::Del {
+                    prefix_len: 32,
+                    ip: "100.97.0.2".parse().expect("test ip"),
+                },
+                M::Del {
+                    prefix_len: 32,
+                    ip: "100.97.2.2".parse().expect("test ip"),
+                },
+                M::DelTunnelPrefix {
+                    vni: 7,
+                    prefix_len: 24,
+                    ip: "10.7.0.0".parse().expect("test ip"),
+                },
+                M::DelTunnelPrefix {
+                    vni: 7,
+                    prefix_len: 24,
+                    ip: "10.7.1.0".parse().expect("test ip"),
+                },
+            ],
+            "BOTH of the removed circuit's bindings in each family are Del'd — and \
+             nothing else is"
+        );
+    }
+
+    /// Issue #1189 (REV-T2): the emitted leaf-remove ORDER is exact for the two
+    /// shapes the splitter produces — the tail run first (tail-first), then the
+    /// interior remainder in name order. `[c1,c2,c3,c4]` with `{c2,c4}` removed
+    /// emits `[c4,c2]`; `{c1,c3}` (no tail run) emits `[c1,c3]`.
+    #[test]
+    fn lqos74t54_leaf_remove_wire_order_is_exact() {
+        let leaves: Vec<DataplaneLeafOp> = ["c1", "c2", "c3", "c4"]
+            .iter()
+            .map(|cid| leaf(cid, "site-1", 5_000, 12_000))
+            .collect();
+        let base = tx(
+            leaves,
+            ["c1", "c2", "c3", "c4"]
+                .iter()
+                .enumerate()
+                .map(|(i, cid)| map(&format!("100.97.0.{}", i + 1), cid))
+                .collect(),
+        );
+        let order: Vec<String> = ["c1", "c2", "c3", "c4"]
+            .iter()
+            .map(|c| c.to_string())
+            .collect();
+        let remove = |removed: &[&str]| {
+            let mut desired = base.clone();
+            desired.leaf_ops.retain(|op| {
+                !matches!(op, DataplaneLeafOp::Upsert { circuit_id, .. }
+                    if removed.contains(&circuit_id.as_str()))
+            });
+            desired
+                .mapping_ops
+                .retain(|op| !mapping_circuit(op).is_some_and(|cid| removed.contains(&cid)));
+            semantic_diff(&desired, Some(&base), Some(&order))
+        };
+
+        let tail_and_interior = remove(&["c2", "c4"]);
+        assert_eq!(
+            tail_and_interior.removal_capture.non_suffix,
+            vec!["c2".to_string()]
+        );
+        assert_eq!(
+            removed_leaf_ids(tail_and_interior.delta.as_ref().expect("delta")),
+            vec!["c4", "c2"],
+            "the tail run leads (tail-first), the interior remainder follows"
+        );
+
+        let interior_pair = remove(&["c1", "c3"]);
+        assert_eq!(
+            interior_pair.removal_capture.non_suffix,
+            vec!["c1".to_string(), "c3".to_string()]
+        );
+        assert_eq!(
+            removed_leaf_ids(interior_pair.delta.as_ref().expect("delta")),
+            vec!["c1", "c3"],
+            "no tail run ⇒ name order"
+        );
+    }
+
+    /// Issue #1189 (2026-12-10), the REPRODUCED sequence: an interior remove
+    /// (c2, with c3 surviving) followed by a tail remove (c3). The first delta
+    /// carries c2; the second — diffed against the same pre-remove applied base
+    /// (a report lag, or the pre-fix drop) — must carry BOTH removes and BOTH
+    /// mapping Dels. Before the fix the interior member was dropped from every
+    /// delta, so the circuit stayed live in the bridge forever.
+    #[test]
+    fn lqos74t54_interior_then_tail_remove_carries_the_whole_removed_set() {
+        let mut base = base(); // c1, c2, + c3
+        base.leaf_ops.push(leaf("c3", "site-1", 6_000, 12_000));
+        base.mapping_ops.push(map("100.97.0.3", "c3"));
+        let order = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
+
+        let remove_leaf = |world: &mut DataplaneTransaction, circuit: &str| {
+            world.leaf_ops.retain(
+                |op| !matches!(op, DataplaneLeafOp::Upsert { circuit_id, .. } if circuit_id == circuit),
             );
-            assert!(
-                !delta.mapping_ops.iter().any(|op| matches!(
-                    op,
-                    DataplaneMappingOp::Del { ip, .. } if ip.to_string() == "100.97.0.2"
-                )),
-                "the held circuit's mapping Del must not be emitted"
+            world.mapping_ops.retain(
+                |op| !matches!(op, DataplaneMappingOp::Map { circuit_id, .. } if circuit_id == circuit),
             );
-        }
+        };
+
+        // STEP 1: the interior remove alone.
+        let mut step1 = base.clone();
+        remove_leaf(&mut step1, "c2");
+        let first = semantic_diff(&step1, Some(&base), Some(&order));
+        let first_delta = first.delta.as_ref().expect("the interior remove emits");
+        assert_eq!(
+            removed_leaf_ids(first_delta),
+            vec!["c2"],
+            "step 1 emits exactly the interior remove"
+        );
+        assert_eq!(
+            del_ops(first_delta),
+            vec![DataplaneMappingOp::Del {
+                prefix_len: 32,
+                ip: "100.97.0.2".parse().expect("test ip"),
+            }],
+            "step 1 emits exactly c2's mapping Del"
+        );
+        assert!(!first.removal_capture.suffix);
+        assert_eq!(first.removal_capture.non_suffix, vec!["c2".to_string()]);
+
+        // STEP 2: the tail remove arrives while the applied base is still the
+        // pre-remove world — the repair delta must carry the whole removed set.
+        let mut step2 = step1.clone();
+        remove_leaf(&mut step2, "c3");
+        let second = semantic_diff(&step2, Some(&base), Some(&order));
+        let second_delta = second.delta.as_ref().expect("the tail remove emits");
+        assert_eq!(
+            removed_leaf_ids(second_delta),
+            vec!["c3", "c2"],
+            "both removes ride the repair delta (tail-first prefix, then the remainder)"
+        );
+        assert_eq!(
+            del_ops(second_delta),
+            vec![
+                DataplaneMappingOp::Del {
+                    prefix_len: 32,
+                    ip: "100.97.0.3".parse().expect("test ip"),
+                },
+                DataplaneMappingOp::Del {
+                    prefix_len: 32,
+                    ip: "100.97.0.2".parse().expect("test ip"),
+                },
+            ],
+            "the repair delta carries exactly the two removed circuits' Dels, \
+             in the emitted remove order (c3 then c2)"
+        );
+        assert_eq!(second.removal_capture.removed, vec!["c2", "c3"]);
     }
 
     /// `lqos-74t.54` (R-3): a MIXED add+remove delta — the producer still emits
@@ -3451,19 +4005,21 @@ mod tests {
         );
     }
 
-    /// `lqos-74t.54`: the splitter emits a full tail-contiguous run tail-first,
-    /// holds only the interior remainder, and holds EVERYTHING when adds exist.
+    /// `lqos-74t.54`: the classifier emits a full tail-contiguous run
+    /// tail-first, returns only the interior remainder, and returns everything
+    /// when the removed set is not a suffix at all. (2026-12-10: the verdict is
+    /// diagnostic — the caller emits both runs.)
     #[test]
-    fn lqos74t54_split_tail_run_and_interior_remainder() {
+    fn lqos74t54_classify_tail_run_and_interior_remainder() {
         let order: Vec<String> = ["a", "b", "c", "d"].iter().map(|s| s.to_string()).collect();
 
         let mut removed: BTreeSet<LeafKey> = BTreeSet::new();
         for k in ["b", "c", "d"] {
             removed.insert(k.to_string());
         }
-        let (emittable, non_suffix) = split_removable_removals(&order, &removed);
+        let (suffix_removes, non_suffix) = classify_removal_contiguity(&order, &removed);
         assert_eq!(
-            emittable,
+            suffix_removes,
             vec!["d".to_string(), "c".to_string(), "b".to_string()]
         );
         assert!(non_suffix.is_empty());
@@ -3473,37 +4029,182 @@ mod tests {
         for k in ["b", "d"] {
             removed.insert(k.to_string());
         }
-        let (emittable, non_suffix) = split_removable_removals(&order, &removed);
-        assert_eq!(emittable, vec!["d".to_string()]);
+        let (suffix_removes, non_suffix) = classify_removal_contiguity(&order, &removed);
+        assert_eq!(suffix_removes, vec!["d".to_string()]);
         assert_eq!(non_suffix, vec!["b".to_string()]);
     }
 
-    /// `lqos-74t.54` PERF (load-bearing at 50k): a 50k-row world with a
-    /// structural remove must NOT pay the old O(n²) `compose_order` dedup that
-    /// ran on every diff after the guard landed. This is a coarse
-    /// completion/timing envelope, not a benchmark; the printed elapsed is the
-    /// confirmation.
+    /// `lqos-74t.54` EXACTNESS at 50k (load-bearing): a 50k-row world with
+    /// POPULATED bindings and many INTERSPERSED structural removes must emit
+    /// exactly the expected removes and Dels in deterministic order while every
+    /// retained binding survives untouched. The emission block is ONE pass per
+    /// binding table with `O(log R)` membership — linear by construction.
+    ///
+    /// The elapsed envelope is a GROSS-REGRESSION guard, not a timing proof of
+    /// that linearity (review REV-T4): at this fixture's 500 removals a
+    /// per-removed-circuit table scan is 5e7 identity comparisons — the same
+    /// order as the diff's fixed cost (the four index maps + the `AppliedFold`
+    /// baseline), which is ~2.7s on the reference host, so no envelope can
+    /// separate the two shapes here. A denser variant cannot measure it either:
+    /// the shared `AppliedFold` baseline build is itself superlinear in the
+    /// removed count (25k removals over 100k binding rows measured ~105s of
+    /// fold time, in code this unit does not touch), which would dominate any
+    /// bound. Linear-by-construction is the claim this test can support.
     #[test]
-    fn lqos74t54_fifty_thousand_row_remove_diff_is_not_quadratic() {
+    fn lqos74t54_fifty_thousand_row_remove_diff_emits_exact_set() {
         const N: usize = 50_000;
+        const STRIDE: usize = 100;
         let leaves: Vec<DataplaneLeafOp> = (0..N)
             .map(|i| leaf(&format!("c{i}"), "site-1", 1_000, 2_000))
             .collect();
-        let base = tx(leaves.clone(), Vec::new());
+        // One prefix and one vlan binding per circuit, so each removal owns a
+        // real binding in two families.
+        let bindings: Vec<DataplaneMappingOp> = (0..N)
+            .flat_map(|i| {
+                [
+                    map(&format!("10.{}.{}.1", i / 256, i % 256), &format!("c{i}")),
+                    DataplaneMappingOp::MapVlan {
+                        vlan: i as u16,
+                        circuit: format!("c{i}"),
+                    },
+                ]
+            })
+            .collect();
+        let base = tx(leaves, bindings);
+        let removed: BTreeSet<String> = (0..N).step_by(STRIDE).map(|i| format!("c{i}")).collect();
         let mut desired = base.clone();
-        // Remove the tail (a contiguous suffix) — this builds `compose_order`.
-        desired.leaf_ops.pop();
+        desired.leaf_ops.retain(|op| match op {
+            DataplaneLeafOp::Upsert { circuit_id, .. } => !removed.contains(circuit_id),
+            DataplaneLeafOp::Remove { .. } | DataplaneLeafOp::Move { .. } => true,
+        });
+        desired
+            .mapping_ops
+            .retain(|op| mapping_circuit(op).is_none_or(|cid| !removed.contains(cid)));
         let order: Vec<String> = (0..N).map(|i| format!("c{i}")).collect();
         let started = std::time::Instant::now();
         let outcome = semantic_diff(&desired, Some(&base), Some(&order));
         let elapsed = started.elapsed();
         eprintln!("lqos-74t.54 50k structural remove diff: {elapsed:?}");
-        assert!(outcome.removal_capture.suffix);
-        assert!(outcome.removal_capture.non_suffix.is_empty());
+
+        let expected_removed: Vec<String> = removed.iter().cloned().collect();
+        assert_eq!(outcome.removal_capture.removed, expected_removed);
+        assert!(
+            !outcome.removal_capture.suffix,
+            "the last row survives, so the removed set has no tail run"
+        );
+        assert_eq!(outcome.removal_capture.non_suffix, expected_removed);
         assert_eq!(outcome.removal_capture.slot_table_len, N);
+
+        let delta = outcome.delta.as_ref().expect("the removes emit");
+        assert_eq!(
+            removed_leaf_ids(delta),
+            expected_removed.iter().map(String::as_str).collect::<Vec<_>>(),
+            "exactly the interspersed removals, in deterministic name order"
+        );
+        let dels = del_ops(delta);
+        let mut prefix_dels: Vec<String> = Vec::new();
+        let mut vlan_dels: Vec<u16> = Vec::new();
+        for op in &dels {
+            match op {
+                DataplaneMappingOp::Del { ip, .. } => prefix_dels.push(ip.to_string()),
+                DataplaneMappingOp::DelVlan { vlan } => vlan_dels.push(*vlan),
+                other => panic!("unexpected Del family in the 50k fixture: {other:?}"),
+            }
+        }
+        let index_of = |id: &str| id[1..].parse::<usize>().expect("circuit index");
+        let expected_prefixes: BTreeSet<String> = removed
+            .iter()
+            .map(|id| {
+                let i = index_of(id);
+                format!("10.{}.{}.1", i / 256, i % 256)
+            })
+            .collect();
+        assert_eq!(prefix_dels.len(), removed.len(), "one prefix Del per removal");
+        assert_eq!(
+            prefix_dels.iter().cloned().collect::<BTreeSet<_>>(),
+            expected_prefixes
+        );
+        let expected_vlans: BTreeSet<u16> = removed
+            .iter()
+            .map(|id| index_of(id) as u16)
+            .collect();
+        assert_eq!(vlan_dels.len(), removed.len(), "one vlan Del per removal");
+        assert_eq!(vlan_dels.iter().copied().collect::<BTreeSet<_>>(), expected_vlans);
+        assert_eq!(
+            dels.len(),
+            2 * removed.len(),
+            "exactly the removed circuits' Dels — no retained binding is Del'd"
+        );
+        // A live survivor's bindings are untouched: c1's prefix and vlan.
+        assert!(!prefix_dels.iter().any(|ip| ip == "10.0.1.1"));
+        assert!(!vlan_dels.contains(&1));
         assert!(
             elapsed < std::time::Duration::from_secs(10),
-            "a 50k remove diff took {elapsed:?} — the quadratic compose_order likely returned"
+            "the 50k remove diff took {elapsed:?} — a gross regression (the reference host \
+             needs ~2.7s here)"
+        );
+    }
+
+    /// Reassigning an IP or VLAN from a removed interior circuit to a surviving
+    /// or newly added circuit must NOT also emit a `Del*` for the reassigned
+    /// key — emitting both `Map*` and `Del*` triggers `MappingIdentityCollision`.
+    #[test]
+    fn interior_remove_with_reassigned_bindings_emits_no_colliding_del() {
+        let base_tx = tx(
+            vec![
+                leaf("c1", "site-1", 5_000, 12_000),
+                leaf("c2", "site-1", 6_000, 12_000),
+            ],
+            vec![
+                map("100.97.0.1", "c1"),
+                map("100.97.0.99", "c1"),
+                DataplaneMappingOp::MapVlan {
+                    vlan: 101,
+                    circuit: "c1".to_string(),
+                },
+                map("100.97.0.2", "c2"),
+            ],
+        );
+        // Remove interior c1; reassign 100.97.0.1 -> surviving c2 and VLAN 101 -> new c3;
+        // retire 100.97.0.99 completely.
+        let desired_tx = tx(
+            vec![
+                leaf("c2", "site-1", 6_000, 12_000),
+                leaf("c3", "site-1", 7_000, 14_000),
+            ],
+            vec![
+                map("100.97.0.1", "c2"),
+                map("100.97.0.2", "c2"),
+                DataplaneMappingOp::MapVlan {
+                    vlan: 101,
+                    circuit: "c3".to_string(),
+                },
+            ],
+        );
+        let slot_order = vec!["c1".to_string(), "c2".to_string()];
+        let outcome = semantic_diff(&desired_tx, Some(&base_tx), Some(&slot_order));
+        assert_eq!(outcome.deltas().len(), 1);
+        let delta = &outcome.deltas()[0];
+        assert_eq!(removed_leaf_ids(delta), vec!["c1"]);
+        let dels = del_ops(delta);
+        assert_eq!(
+            dels,
+            vec![DataplaneMappingOp::Del {
+                prefix_len: 32,
+                ip: "100.97.0.99".parse().expect("retired ip"),
+            }],
+            "only the genuinely retired IP may be Del'd; reassigned IP/VLAN must not collide"
+        );
+        assert!(
+            delta.mapping_ops.contains(&map("100.97.0.1", "c2")),
+            "survivor IP reassignment Map must be emitted"
+        );
+        assert!(
+            delta.mapping_ops.contains(&DataplaneMappingOp::MapVlan {
+                vlan: 101,
+                circuit: "c3".to_string(),
+            }),
+            "new-circuit VLAN reassignment MapVlan must be emitted"
         );
     }
 }

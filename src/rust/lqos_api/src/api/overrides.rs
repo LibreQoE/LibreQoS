@@ -1,6 +1,10 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use axum::{Json, extract::Path, http::StatusCode};
+use axum::{
+    Json,
+    extract::Path,
+    http::StatusCode,
+};
 use lqos_config::ShapedDevice;
 use lqos_overrides::{
     CircuitAdjustment, NetworkAdjustment, OverrideFile, TopologyParentOverrideMode,
@@ -367,6 +371,7 @@ impl From<CircuitAdjustment> for CircuitAdjustmentTransit {
                 max_download_bandwidth,
                 min_upload_bandwidth,
                 max_upload_bandwidth,
+                ..
             } => Self::CircuitAdjustSpeed {
                 circuit_id,
                 min_download_bandwidth,
@@ -512,6 +517,7 @@ pub async fn overrides_adjustments_add_circuit_speed(
         max_download_bandwidth: req.max_download_bandwidth,
         min_upload_bandwidth: req.min_upload_bandwidth,
         max_upload_bandwidth: req.max_upload_bandwidth,
+        expires_at_unix: None,
     };
     overrides.add_circuit_adjustment(adj);
     overrides.save().map_err(|e| {

@@ -3,7 +3,7 @@
 // translatable: false — "client=" "server=" are the two diagnostic field labels those console lines print
 // translatable: false — "Websocket send failed; reconnecting" is a developer console warning
 // translatable: false — "Hello" is the websocket event name the handshake matches
-import { Encoder, decode } from "../lq_js_common/helpers/cbor-x";
+import { Encoder, decode } from "../lq_js_common/helpers/cbor-x.js";
 import { websocketHelloReply } from "./ws_auth.mjs";
 
 const ACK_TEXT = "I accept that this is an unstable, internal API and is unsupported";

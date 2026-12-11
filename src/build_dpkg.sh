@@ -100,6 +100,7 @@ RUSTPROGS=(
 #   BRIDGE_ROOT  engine tree root (default: the monorepo root)
 BRIDGE_PKG="${BRIDGE_ROOT:-$(cd "$(dirname "$0")/../.." && pwd)}/packaging"
 for f in systemd/libreqos-lqosd.service systemd/libreqos-setup.service \
+         systemd/libreqos-ports-plan.service \
          systemd/libreqos-power.service systemd/libreqos-hugepages-numa.service \
          systemd/libreqos-bridge-boot.path systemd/libreqos-bridge-boot.service \
          libexec/libreqos-hugepages-numa \
@@ -698,6 +699,10 @@ install -D -m 0755 "$BRIDGE_PKG/libexec/libreqos-tx-pin-migrate" "$DPKG_DIR/usr/
 # The lqosd/setup units (the bridge unit ships in the dataplane artifact).
 install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-lqosd.service"  "$DPKG_DIR/etc/systemd/system/libreqos-lqosd.service"
 install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-setup.service"  "$DPKG_DIR/etc/systemd/system/libreqos-setup.service"
+# The derived 50-ports.conf oneshot (bridge Wants=/After= it). Control-plane
+# unit because it runs the control-plane lqos_setup helper.
+install -D -m 0644 "$BRIDGE_PKG/systemd/libreqos-ports-plan.service" \
+    "$DPKG_DIR/etc/systemd/system/libreqos-ports-plan.service"
 # The host CPU power posture CLI + its boot-persistence unit
 # (docs/power_profile_work_order.md). The CLI is exposed on PATH via /usr/bin.
 install -D -m 0755 "$LQOS_DIR/bin/libreqos-power-profile"        "$DPKG_DIR/usr/libexec/libreqos/libreqos-power-profile"

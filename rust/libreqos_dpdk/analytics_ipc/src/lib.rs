@@ -6,16 +6,17 @@ pub mod tui;
 
 pub use ipc::{
     DEFAULT_MAX_ROWS, DrainCompletionsRequest, DrainCompletionsRequester, DrainRequest,
-    DrainRequester, HealthRequest, HealthRequester, IpcError, MAX_QUEUE_STATS_REQUEST_BYTES,
-    MAX_WATCH_REQUEST_BYTES, QUEUE_STATS_SOCKET_CALLS, QueueStatsRequest, QueueStatsRequester,
-    RequestKind, SnapshotRequest, SnapshotRequester, SnapshotService, StateReply, StateReport,
-    StateReportDiag, StateRequest, StateRequester, StateUnavailableReason, WatchRequest,
-    WatchRequester, WorkerAffinity, WorkerAffinityReport, WorkerCounterSupport, WorkerCounters,
-    connect_drain,
+    DrainRequester, HealthRequest, HealthRequester, IpcError, MAX_ACM_OVERRIDES_REQUEST_BYTES,
+    MAX_QUEUE_STATS_REQUEST_BYTES, MAX_WATCH_REQUEST_BYTES, QUEUE_STATS_SOCKET_CALLS,
+    QueueStatsRequest, QueueStatsRequester, RequestKind, SnapshotRequest, SnapshotRequester,
+    SnapshotService, StateReply, StateReport, StateReportDiag, StateRequest, StateRequester,
+    StateUnavailableReason, WatchRequest, WatchRequester, WorkerAffinity, WorkerAffinityReport,
+    WorkerCounterSupport, WorkerCounters, connect_acm_overrides,
+    connect_acm_overrides_with_default, connect_drain,
     connect_drain_completions, connect_health, connect_queue_stats, connect_snapshot, connect_state,
     connect_watch, drain_channel, drain_completions_channel, health_channel, queue_stats_channel,
     queue_stats_socket_calls,
-    snapshot_channel, state_channel, state_report_diag, watch_channel,
+    service_uid_gid, snapshot_channel, state_channel, state_report_diag, watch_channel,
 };
 
 use serde::{Deserialize, Serialize};
@@ -191,6 +192,39 @@ pub struct DirectionalCounters {
 pub struct DirectionalPackets {
     pub download_packets: u64,
     pub upload_packets: u64,
+}
+
+/// Issue #339 U4: one direction's operator block-list traffic, cumulative.
+/// In ENFORCE mode the pair is the queue's own drop accounting for
+/// `DropReason::Blocked`; in OBSERVE mode only `packets` is meaningful and the
+/// bytes stay zero because nothing was dropped to measure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockListCounters {
+    pub packets: u64,
+    pub bytes: u64,
+}
+
+/// Issue #339 U4: the operator block list's traffic view for the Bridge page.
+///
+/// `mode` is the bridge's install-frozen posture as a plain token —
+/// `"enforce"` (a matched inbound prefix is DROPPED) or `"observe"` (it is
+/// counted and forwarded). A token, not an enum, follows `queue_mode`: a
+/// posture this build does not know must not fail the whole report decode.
+/// Empty `mode` = unknown (a bridge that predates this field; its counters
+/// read zero).
+///
+/// The counters mean what `mode` says: in `"enforce"` they are the packets and
+/// bytes the drop site refused per direction; in `"observe"` `download.packets`
+/// is the classifier shadow's would-drop gauge (download only — the probe never
+/// inspects an upload packet) and `download.bytes` is zero.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockListTraffic {
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub download: BlockListCounters,
+    #[serde(default)]
+    pub upload: BlockListCounters,
 }
 
 /// K2 slice 2 §7: whole-bridge qdisc totals (summed once by the collector).
@@ -581,6 +615,11 @@ pub struct AnalyticsSnapshot {
     /// autobalance already acts on (`lqos-74t.159` definition).
     #[serde(default)]
     pub workers: Vec<WorkerUtilRow>,
+    /// ACM v2 (`lqos-74t.226`): global active virtual lanes & shared AP/OLT
+    /// congestion signals. ADDITIVE (`serde(default)`): `None` when
+    /// `LIBREQOS_DPDK_ACM_V2=0` or against an older bridge.
+    #[serde(default)]
+    pub acm_v2: Option<AcmV2GlobalSummary>,
 }
 
 /// 74t171: one worker's utilization row (the UI feed).
@@ -732,15 +771,172 @@ pub struct QdiscDirectionRow {
     pub refused_bytes: u64,
 }
 
+/// ACM Phase-0 detector classification for one circuit (visibility only).
+///
+/// `Unclassified` is the honest low-coverage case (no/too few TCP RTT
+/// samples — QUIC/UDP or an unresponsive path); it never implies "healthy".
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcmClassification {
+    #[default]
+    Unclassified,
+    Local,
+    Shared,
+    Ambiguous,
+    AppLimited,
+    OwnQueue,
+}
+
+/// ACM Phase-0 per-direction detector fields. All values are observations
+/// over the bridge's bounded RTT ring (`samples`) plus the circuit's
+/// cumulative counters; `delivered_bps`/`offered_bps` are deltas between the
+/// detector's 1 Hz samples (0 on the first sample or a counter reset).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmDirectionRow {
+    /// Per-direction detector class. Additive on the wire: an old bridge omits
+    /// it and the default `Unclassified` is the fail-safe.
+    #[serde(default)]
+    pub class: AcmClassification,
+    pub samples: u32,
+    pub flows: u32,
+    pub inflated_flows: u32,
+    pub base_rtt_us: u32,
+    pub p50_rtt_us: u32,
+    pub p90_rtt_us: u32,
+    pub fastest_flow_p50_us: u32,
+    pub slowest_flow_p50_us: u32,
+    /// Per-flow delivered bps spread over the last detector interval; the
+    /// local (one fast flow) vs shared (all converged) evidence.
+    pub fastest_flow_bps: u64,
+    pub slowest_flow_bps: u64,
+    pub local_sojourn_p99_us: u32,
+    pub delivered_bytes: u64,
+    pub offered_bytes: u64,
+    pub delivered_bps: u64,
+    pub offered_bps: u64,
+    pub retransmits: u64,
+    /// Flow census (summed across the circuit's CAKE tins).
+    pub cake_active_flows: u64,
+    pub flow_buckets: u64,
+    pub way_directs: u64,
+    pub way_hits: u64,
+    pub way_misses: u64,
+    pub way_collisions: u64,
+    pub leaf_memory_bytes: u64,
+}
+
+/// ACM v2 virtual-lane rate-controller state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcmVirtualLaneState {
+    #[default]
+    Entry,
+    Drain,
+    Hold,
+    Probe,
+    BlindHold,
+    Dissolving,
+}
+
+/// ACM v2 per-circuit live virtual-lane performance snapshot.
+/// ADDITIVE (`serde(default)`) inside `AcmCircuitRow` (`Option<Box<AcmCircuitRow>>`
+/// on `QdiscDetailRow`, so `size_of::<QdiscDetailRow>()` stays unchanged).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmVirtualLaneRow {
+    pub lane_epoch: u64,
+    #[serde(default)]
+    pub state: AcmVirtualLaneState,
+    pub lane_rate_bps: u64,
+    pub plan_rate_bps: u64,
+    pub achieved_bps: u64,
+    pub base_rtt_us: u32,
+    pub delta_rtt_us: u32,
+    pub member_flows: u16,
+    pub member_ipv6_hosts: u16,
+    pub queued_pkts: u32,
+    pub aqm_marks: u64,
+    pub aqm_drops: u64,
+    pub overflow_drops: u64,
+    pub deq_bytes: u64,
+    pub drain_pulses: u32,
+    pub probe_steps: u32,
+}
+
+/// One active ACM v2 virtual lane in the global bridge snapshot.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmV2GlobalLaneRow {
+    pub circuit_id: u64,
+    #[serde(default)]
+    pub parent_node: String,
+    #[serde(default)]
+    pub reason: String,
+    pub lane: AcmVirtualLaneRow,
+    /// Flow hashes (`FlowId.flow_hash`) currently isolated inside this virtual lane (≤32).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_flow_hashes: Vec<u64>,
+}
+
+/// One AP/OLT parent or grandparent node currently firing `ACM-SHARED`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmV2SharedNodeRow {
+    pub node_id: u32,
+    #[serde(default)]
+    pub node_name: String,
+    pub signals: u64,
+}
+
+/// Maximum per-circuit ACM v2 override entries accepted in one `SetAcmOverrides` frame.
+pub const MAX_ACM_OVERRIDE_ENTRIES: usize = 2_048;
+
+/// One per-circuit ACM v2 override pushed live from `lqosd` to `bridge_rs`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmCircuitOverrideEntry {
+    pub slot_id: u64,
+    pub enabled: bool,
+}
+
+/// Acknowledges a `RequestKind::SetAcmOverrides` request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmOverridesAck {
+    pub applied: usize,
+}
+
+/// Global ACM v2 status & active virtual-lane table exported on `AnalyticsSnapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmV2GlobalSummary {
+    pub enabled: bool,
+    pub tracked_dirs: u32,
+    pub shared_node_signals: u64,
+    #[serde(default)]
+    pub active_lanes: Vec<AcmV2GlobalLaneRow>,
+    #[serde(default)]
+    pub shared_nodes: Vec<AcmV2SharedNodeRow>,
+}
+
+/// ACM Phase-0 / v2 detector row for one circuit (both directions). ADDITIVE on
+/// `QdiscDetailRow`: old decoders ignore it, an old bridge omits it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcmCircuitRow {
+    pub class: AcmClassification,
+    /// Heuristic 0-100; see `acm_detect` constants (never a control input).
+    pub confidence: u8,
+    pub download: AcmDirectionRow,
+    pub upload: AcmDirectionRow,
+    /// ACM v2 active virtual-lane snapshot (`None` when idle or `ACM_V2=0`).
+    #[serde(default)]
+    pub virtual_lane: Option<AcmVirtualLaneRow>,
+}
+
 /// K2 slice 2 §7: one requested slot's qdisc detail. `rtt_histogram` is the
 /// circuit's pooled per-host RTT histogram (the bridge keeps one pooled RTT
-/// set per host, not per direction).
+/// set per host, not per direction). `acm` is the Phase-0 detector view
+/// (`None` when the detector is off or the circuit has no telemetry).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QdiscDetailRow {
     pub slot_id: u64,
     pub download: QdiscDirectionRow,
     pub upload: QdiscDirectionRow,
     pub rtt_histogram: RttHistogram,
+    #[serde(default)]
+    pub acm: Option<Box<AcmCircuitRow>>,
 }
 
 /// K2 slice 2 §7: the `RequestKind::QueueStats` reply — one row per requested
@@ -1011,6 +1207,15 @@ pub struct HealthReport {
     /// ignore it; the status string already folds it to "degraded".
     #[serde(default)]
     pub classification_empty: bool,
+    /// Issue #344: the bridge's classification-orientation verdict — `true`
+    /// when a live classifier with an applied mapping world saw sustained
+    /// unmatched ingress but has NEVER classified a packet (the reversed
+    /// Internet / ISP(LAN) cabling signature). ADDITIVE (serde default): an
+    /// older bridge's frame decodes to `false`, and an older lqosd reader
+    /// ignores it. `false` is "no established suspicion": still establishing,
+    /// or an established/healed `Normal`.
+    #[serde(default)]
+    pub orientation_suspect: bool,
     /// AVAIL (CARD `v3_availability_hardening_card` §7 b4): the boot topology
     /// tier the bridge is shaping from — "fresh" | "last_known_good" |
     /// "bootstrap_trunk" | "pass_through"; empty = unknown. ADDITIVE
@@ -1018,6 +1223,21 @@ pub struct HealthReport {
     /// join maps it to lqosd's ONE `TopologySource`.
     #[serde(default)]
     pub topology_tier: TopologyTier,
+    /// The bridge's RESOLVED queue mode — `"shape"` or `"observe"`; empty =
+    /// unknown (an older bridge). Resolved ENVIRONMENT-FIRST at launch (the
+    /// managed `LIBREQOS_DPDK_QUEUE_MODE` rendered from `lqos.conf`), with the
+    /// deprecated typed `bridge.conf` key as a warned fallback. ADDITIVE
+    /// (serde default): older lqosd readers ignore it, and consumers that need
+    /// the observation posture must treat an empty value as unknown rather
+    /// than shape.
+    #[serde(default)]
+    pub queue_mode: String,
+    /// The bridge's RESOLVED IP MTU (`LIBREQOS_DPDK_MTU`, default 1500);
+    /// `0` = unknown (an older bridge that does not report it). ADDITIVE
+    /// (serde default): the read-only status surface shows the running value
+    /// instead of inferring it from `lqos.conf`.
+    #[serde(default)]
+    pub mtu: u16,
     /// AVAIL (CARD §7 R1): named NON-DATA-PATH subsystems latched DEGRADED at
     /// boot (analytics_ipc / stats_collector / publish_driver /
     /// stats_summary). ADDITIVE (serde default); the status string folds it
@@ -1040,6 +1260,13 @@ pub struct HealthReport {
     /// ADDITIVE (serde default): older readers ignore it.
     #[serde(default)]
     pub ports: Vec<PortHealth>,
+    /// Issue #339 U4: the operator block list's traffic view (see
+    /// [`BlockListTraffic`]) — the Bridge page's "Block list" table reads it
+    /// here, through the Supervisor probe the page already speaks. ADDITIVE
+    /// (`serde(default)`): a pre-U4 bridge sends no field, and the reader must
+    /// render the zero default (unknown mode, zero counters) rather than error.
+    #[serde(default)]
+    pub block_list: BlockListTraffic,
 }
 
 /// Per-worker L3/L4 view (from the 1s utilization rollup stream).
@@ -1139,6 +1366,30 @@ mod tests {
         let short = &buckets[..LATENCY_BUCKETS - 1];
         let encoded_short = serde_cbor::to_vec(&short).unwrap();
         assert!(serde_cbor::from_slice::<RttHistogram>(&encoded_short).is_err());
+    }
+
+    /// ACM U3a-2: the per-direction class rides the wire additively. A new
+    /// bridge round-trips it; an old bridge frame omits it and decodes to the
+    /// fail-safe `Unclassified`.
+    #[test]
+    fn acm_direction_class_round_trips_and_legacy_frames_default() {
+        let row = AcmDirectionRow {
+            class: AcmClassification::Shared,
+            samples: 8,
+            ..Default::default()
+        };
+        let encoded = serde_cbor::to_vec(&row).unwrap();
+        let decoded: AcmDirectionRow = serde_cbor::from_slice(&encoded).unwrap();
+        assert_eq!(decoded.class, AcmClassification::Shared);
+
+        let mut legacy = serde_cbor::value::to_value(row).unwrap();
+        if let serde_cbor::Value::Map(map) = &mut legacy {
+            map.remove(&serde_cbor::Value::Text("class".to_string()));
+        }
+        let bytes = serde_cbor::to_vec(&legacy).unwrap();
+        let decoded: AcmDirectionRow = serde_cbor::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.class, AcmClassification::Unclassified);
+        assert_eq!(decoded.samples, 8);
     }
 
     /// K2 slice 2 §7: the new snapshot totals block is additive — a
@@ -1362,6 +1613,62 @@ mod tests {
         assert_eq!(decoded.mapped, snapshot.mapped);
         assert_eq!(decoded.unmapped, snapshot.unmapped);
     }
+
+    #[test]
+    fn acm_v2_virtual_lane_and_global_summary_round_trip_and_default() {
+        let lane = AcmVirtualLaneRow {
+            lane_epoch: 3,
+            state: AcmVirtualLaneState::Hold,
+            lane_rate_bps: 34_200_000,
+            plan_rate_bps: 500_000_000,
+            achieved_bps: 33_800_000,
+            base_rtt_us: 10_200,
+            delta_rtt_us: 14_100,
+            member_flows: 2,
+            member_ipv6_hosts: 1,
+            queued_pkts: 4,
+            aqm_marks: 11,
+            aqm_drops: 5,
+            overflow_drops: 0,
+            deq_bytes: 4_500_000,
+            drain_pulses: 2,
+            probe_steps: 9,
+        };
+        let circuit = AcmCircuitRow {
+            class: AcmClassification::Local,
+            confidence: 100,
+            download: AcmDirectionRow::default(),
+            upload: AcmDirectionRow::default(),
+            virtual_lane: Some(lane),
+        };
+        let c_bytes = serde_cbor::to_vec(&circuit).unwrap();
+        let c_dec: AcmCircuitRow = serde_cbor::from_slice(&c_bytes).unwrap();
+        assert_eq!(c_dec.virtual_lane, Some(lane));
+
+        let snap = AnalyticsSnapshot {
+            acm_v2: Some(AcmV2GlobalSummary {
+                enabled: true,
+                tracked_dirs: 12,
+                shared_node_signals: 4,
+                active_lanes: vec![AcmV2GlobalLaneRow {
+                    circuit_id: 7,
+                    parent_node: "ap_1".to_string(),
+                    reason: "LocalMultiFlowSiblingFlow".to_string(),
+                    lane,
+                    member_flow_hashes: vec![0x1111_2222, 0x3333_4444],
+                }],
+                shared_nodes: vec![AcmV2SharedNodeRow {
+                    node_id: 2,
+                    node_name: "ap_2".to_string(),
+                    signals: 4,
+                }],
+            }),
+            ..AnalyticsSnapshot::default()
+        };
+        let s_bytes = serde_cbor::to_vec(&snap).unwrap();
+        let s_dec: AnalyticsSnapshot = serde_cbor::from_slice(&s_bytes).unwrap();
+        assert_eq!(s_dec.acm_v2, snap.acm_v2);
+    }
 }
 
 #[cfg(test)]
@@ -1427,6 +1734,7 @@ mod queue_stats_metadata_tests {
                 download: direction.clone(),
                 upload: direction.clone(),
                 rtt_histogram: RttHistogram::default(),
+                acm: None,
             })
             .collect();
         let reply = QueueStatsReply {
@@ -1640,6 +1948,93 @@ mod health_vocabulary_tests {
             .expect("a pre-field frame decodes (serde default on topology_tier)");
         assert_eq!(decoded.topology_tier, TopologyTier::default());
         assert_eq!(decoded.status, HealthStatus::Healthy);
+    }
+
+    /// Issue #339 U4: the block-list view is ADDITIVE too — a pre-U4 bridge's
+    /// frame (no `block_list` key at all) decodes to the zero default (unknown
+    /// mode, zero counters) instead of failing the report.
+    #[test]
+    fn a_frame_without_the_block_list_key_still_decodes() {
+        use serde_cbor::Value;
+
+        let encoded = serde_cbor::to_vec(&HealthReport {
+            status: HealthStatus::Healthy,
+            version: "test".to_string(),
+            block_list: BlockListTraffic {
+                mode: "enforce".to_string(),
+                download: BlockListCounters {
+                    packets: 9,
+                    bytes: 540,
+                },
+                upload: BlockListCounters::default(),
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let value: Value = serde_cbor::from_slice(&encoded).unwrap();
+        let Value::Map(mut entries) = value else {
+            panic!("a health report encodes as a CBOR map")
+        };
+        assert!(
+            entries.remove(&Value::Text("block_list".into())).is_some(),
+            "the fixture carries the key before the removal"
+        );
+
+        let pre_field = serde_cbor::to_vec(&Value::Map(entries)).unwrap();
+        let decoded: HealthReport = serde_cbor::from_slice(&pre_field)
+            .expect("a pre-field frame decodes (serde default on block_list)");
+        assert_eq!(decoded.block_list, BlockListTraffic::default());
+        assert_eq!(decoded.block_list.mode, "", "unknown mode, never guessed");
+        assert_eq!(decoded.block_list.download.packets, 0);
+        assert_eq!(decoded.status, HealthStatus::Healthy);
+    }
+
+    /// Issue #344: the orientation verdict is ADDITIVE too — a pre-#344
+    /// bridge's frame (no `orientation_suspect` key at all) decodes to `false`,
+    /// and the field survives the current hop.
+    #[test]
+    fn health_report_without_orientation_field_defaults_false() {
+        use serde_cbor::Value;
+
+        let encoded = serde_cbor::to_vec(&HealthReport {
+            status: HealthStatus::Healthy,
+            version: "test".to_string(),
+            orientation_suspect: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let value: Value = serde_cbor::from_slice(&encoded).unwrap();
+        let Value::Map(mut entries) = value else {
+            panic!("a health report encodes as a CBOR map")
+        };
+        assert!(
+            entries
+                .remove(&Value::Text("orientation_suspect".into()))
+                .is_some(),
+            "the fixture carries the key before the removal"
+        );
+
+        let pre_field = serde_cbor::to_vec(&Value::Map(entries)).unwrap();
+        let decoded: HealthReport = serde_cbor::from_slice(&pre_field)
+            .expect("a pre-field frame decodes (serde default on orientation_suspect)");
+        assert!(
+            !decoded.orientation_suspect,
+            "an absent verdict is not a suspicion"
+        );
+        assert_eq!(decoded.status, HealthStatus::Healthy);
+
+        // The current field round-trips both ways.
+        for suspect in [true, false] {
+            let report = HealthReport {
+                status: HealthStatus::Healthy,
+                version: "test".to_string(),
+                orientation_suspect: suspect,
+                ..Default::default()
+            };
+            let round_tripped: HealthReport =
+                serde_cbor::from_slice(&serde_cbor::to_vec(&report).unwrap()).unwrap();
+            assert_eq!(round_tripped.orientation_suspect, suspect);
+        }
     }
 
     /// An unrecognized tag must survive BOTH hops: the bridge's text is kept in

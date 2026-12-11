@@ -17,11 +17,60 @@ Configure the active source in the WebUI under **Configuration → Data Sources*
 | Source | Input Files (`lqos_directory`) | Best For |
 |---|---|---|
 | **Built-in CRM/NMS Integration** | Generated `<state_directory>/topology/topology_import.json` via `libreqos-scheduler` | ISPs using UISP, Splynx, Sonar, Powercode, VISP, Netzur, or WISPGate. See [CRM/NMS Integrations](integrations.md). |
-| **Classic Files (`network.json` + `ShapedDevices.csv`)** | `/opt/libreqos/src/network.json` + `/opt/libreqos/src/ShapedDevices.csv` | Custom billing/sync scripts or manual hierarchies using IPv4/IPv6 LPM classification. |
-| **LibreQoS Network (`libreqos_network.json`)** | `/opt/libreqos/src/libreqos_network.json` | VXLAN/MDU deployments using `vxlan+ip` `(VNI, inner IP)` matching. See [Tunnel circuits](tunnel-circuits.md). |
+| **LibreQoS Network (`libreqos_network.json`)** | `/opt/libreqos/src/libreqos_network.json` | **Preferred manual/DIY source** for IP, VLAN, VXLAN, and MPLS matching. See [Tunnel circuits](tunnel-circuits.md) and the WebUI **LibreQoS Network** editor. |
+| **Classic Files (`network.json` + `ShapedDevices.csv`)** | `/opt/libreqos/src/network.json` + `/opt/libreqos/src/ShapedDevices.csv` | **Legacy ingest format** for existing DIY sync scripts. Supported for import, but read-only in the WebUI. |
 
-Selecting **LibreQoS network** locks the `ShapedDevices.csv` and `network.json`
-editors so two sources cannot overwrite each other.
+The WebUI has one manual editing surface: the **LibreQoS Network** page. It is
+editable only when the topology source is **LibreQoS Network**. The legacy
+`network.json` + `ShapedDevices.csv` pair is an ingest-only format: keep writing
+it from your integration/sync script if that is your workflow, but do not expect
+the WebUI to edit it. The Network Layout page shows the effective topology
+read-only so there is one answer to “which tree is live?”.
+
+To move a classic deployment to the preferred format, run the optional guided
+migration as root:
+
+```bash
+# Preview the generated document; changes nothing.
+sudo lqos_setup migrate-classic-topology --dry-run
+
+# Back up network.json + ShapedDevices.csv + lqos.conf, write
+# libreqos_network.json, run the watcher's parser AND compiler, read it back,
+# then switch the source.
+sudo lqos_setup migrate-classic-topology
+```
+
+The command refuses unless the **active** source is the classic pair (a
+conflict or another source is a named error). It also refuses a
+missing/ambiguous parent name (for example a flat-mode `Generated_PN_*` value),
+duplicate node names/ids, duplicate device ids, overlapping IPs across
+circuits, empty circuit/device ids, a device with no IPs, a one-sided/invalid
+node rate, a commit above ceil, or a per-device SQM override (schema 2 cannot
+carry it).
+
+Fidelity: classic node `id`, `type` (`site`/`ap`/`node`), and
+`latitude`/`longitude` are preserved when present; a node without an `id` gets
+a deterministic `legacy:site:<path>` id. The legacy node bandwidth maps to
+commit=ceil — the current importer uses only the ceiling for the canonical node
+rate, so the written commit is inert; `0/0` or absent becomes “no node rate”,
+and a one-sided rate is refused rather than guessed. `ip` mode matches on the
+**device** IPs; `match.prefixes` is a redundant editor field. Device comments
+are preserved in the file but the current importer does not carry them into
+runtime.
+
+Use `--no-switch` to write/validate/back up but leave the topology source
+unchanged; `--force` replaces an existing `libreqos_network.json` after backing
+it up. It never runs automatically on upgrade. The default prompt switches the
+live source; if `update_config` fails after the write, the new file exists but
+is inactive. Rollback is the printed backups (including `lqos.conf`) plus
+`[topology] source = "shaped_devices"` in `/etc/libreqos/lqos.conf`, then a
+restart. The legacy files are not modified or removed.
+
+If you prefer to author the file by hand, `libreqos_network.json`
+(`schema_version: 2`, `match.mode = "ip"`) maps the `network.json` tree to
+`topology` nodes and the `ShapedDevices.csv` rows to `circuits` (parent, plan,
+devices, prefixes). The schema examples in
+[Tunnel circuits](tunnel-circuits.md) are the reference.
 
 ## `network.json` (Hierarchy)
 

@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "LibreQoS API",
-    "description": "LibreQoS node API. Every request carries an API key in the `x-bearer` header; the node manager creates and revokes keys under Local API Keys.",
+    "description": "LibreQoS node API. Every request carries an API key in the `x-bearer` header; the node manager creates and revokes keys under [Local API Keys](/config_lts.html).\n\n## Model Context Protocol (MCP)\n\nThis node also serves a read-only [Model Context Protocol](https://modelcontextprotocol.io/) server, on the same listener as this API. It exposes the node's current measurements as tools a client can call; nothing here writes, reloads or changes shaping.\n\n- **Endpoint:** `/api/v3/mcp` — streamable HTTP (`POST` for messages, `GET` for the server stream, `DELETE` to end a session).\n- **Local API key:** send a key from Local API Keys as `x-bearer: <key>` or `Authorization: Bearer <key>`.\n- **OAuth:** when the node's `lqos.conf` carries `[mcp_oauth]`, a client can authorize instead. Protected-resource metadata is at `/.well-known/oauth-protected-resource/api/v3/mcp`; the only scope is `libreqos.read`; the browser signs in with one of the node's own web accounts. Access tokens live in the daemon's memory, so a restart requires authorizing again.\n\nThe server sends these instructions from `initialize`:\n\n> LibreQoS reports network performance now and in the very recent past. These tools are read-only. Use identify to resolve ambiguous circuit or site names, and ask the user when multiple candidates remain. Long-term trends and historical analysis belong to Insight. Missing or unavailable measurements do not mean zero.\n\nEvery tool is read-only. They report what the node measures **now and in the very recent past**; long-term trends and historical analysis belong to Insight. A measurement the node cannot produce is an error, never a zero.\n\n| Tool | Purpose |\n|---|---|\n| `libreqos_identify` | Resolve a circuit id, a site id or name, or an IP address to ranked candidates. |\n| `libreqos_status` | Health, throughput, system and active-user snapshot. |\n| `libreqos_throughput` | Current bits and packets per second, down and up. |\n| `libreqos_circuit` | Current metrics for one circuit by circuit id. |\n| `libreqos_site` | Current network-map entries for one site or node by name. |\n| `libreqos_network_map` | The full current network map with its live rates. |\n| `libreqos_rtt_histogram` | RTT histogram of very recent circuit measurements. |\n| `libreqos_retransmits` | Aggregate TCP retransmit summary and packet counts. |\n| `libreqos_ethernet_caps` | Circuits and topology nodes whose Ethernet speed caps their shaped rate. |\n",
     "contact": {
       "name": "LibreQoS Support",
       "email": "support@libreqos.io"
@@ -255,6 +255,50 @@
           },
           "500": {
             "description": "Return 500 Internal Server Error if the lqosd bus is not available.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/ap_polling": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "AP polling status",
+        "description": "Return the AP/CPE poller's latest status: the poller lifecycle, the effective interval, the latest sweep time, one row per managed device, and aggregate counts. This is the same document the node manager's Poller page reads; the daemon shapes it once, so both surfaces agree. A disabled, stopped or not-yet-swept poller answers 200 with an explicit `unavailable` document and null `devices`/`aggregate`; absent data is never a zero or an empty list.",
+        "operationId": "ap_polling",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Return 200 OK and the AP-polling status, possibly an explicit unavailable document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApPollingResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
             "content": {
               "text/plain": {
                 "schema": {
@@ -665,6 +709,70 @@
           },
           "500": {
             "description": "Return 500 Internal Server Error if the lqosd bus is not available.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/circuit/{circuit_id}/queue": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "Cached queue sample for a circuit",
+        "description": "Return the daemon's cached bridge queue sample for one circuit: per-direction backlog, queue depth, memory, counters and per-tin sojourn p99. A circuit with no cached sample answers 200 with available=false and null directions; the endpoint does not manufacture a 404.",
+        "operationId": "get_circuit_queue",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "circuit_id",
+            "in": "path",
+            "description": "Circuit ID to query.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "circuit123"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The cached queue sample, or an explicit unavailable payload when the bridge has no sample for this circuit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitQueueResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error if the lqosd bus is not available or answers with an unexpected payload.",
             "content": {
               "text/plain": {
                 "schema": {
@@ -1773,6 +1881,112 @@
         }
       }
     },
+    "/ethernet_caps": {
+      "get": {
+        "tags": [
+          "Topology & Files"
+        ],
+        "summary": "List Ethernet-capped circuits and topology nodes",
+        "description": "Return the topology import's Ethernet-cap advisories as a server-paged list: the circuits and topology nodes whose negotiated Ethernet speed reduced their configured rate, with the limiting device and interface, the requested and applied rates, and the normalized tier (10M, 100M, 1G). Rows are filtered by `tier` and by `search` (case-insensitive substring over the target id and name, the parent node, the tier label, and the limiting device and interface), then sorted by tier and name, then paged. An absent advisory file means no caps were recorded and answers an empty page with `total_rows: 0`; a file that exists but cannot be read or parsed answers 500 rather than a silent empty page.",
+        "operationId": "ethernet_caps",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive text matched against target id/name, parent node, tier label, limiting device and interface.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "tower"
+          },
+          {
+            "name": "tier",
+            "in": "query",
+            "description": "Tier filter: TenM, HundredM or GigPlus. Omitted means every tier.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "TenM"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The filtered page and the total row count before paging.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EthernetCapsPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `tier` is not one of TenM, HundredM or GigPlus, or a parameter is not a number.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the advisory file or the LibreQoS config cannot be read.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/flow_duration": {
       "get": {
         "tags": [
@@ -2589,6 +2803,96 @@
           },
           "500": {
             "description": "Return 500 Internal Server Error if the lqosd bus is not available (maybe lqosd isn't running?).",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/identify": {
+      "get": {
+        "tags": [
+          "Topology & Files"
+        ],
+        "summary": "Rank circuits and sites for a free-text query",
+        "description": "Resolve a free-text string to ranked circuit and site candidates. The tiers are, best first: an exact circuit id (case- and surrounding-whitespace-insensitive), an exact site id (the stable node id an earlier call returned; the same normalization), an exact IP address resolved by longest-prefix match against the shaped devices, an exact display name, a display-name prefix, and a display-name substring (the last two need at least three characters; names compare Unicode-lowercased). Every candidate appears once, at its best tier, and ties break on the folded name, then the type, then the id, so the answer never depends on the order the catalog happens to be stored in. A circuit carried under two differently-cased ids is two candidates. `hash` is a signed 64-bit join convenience taken from the circuit catalog (a site hashes its stable node id); it is not stable across builds and `id` is authoritative. An empty or not-yet-loaded inventory answers an empty list; unreadable backing data answers 500 rather than a fabricated empty list.",
+        "operationId": "identify",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "query",
+            "in": "query",
+            "description": "Circuit id, site id, IP address, or display-name fragment to rank.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "tower"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Maximum candidates to return, 1..=50. Defaults to 20.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "maximum": 50,
+              "minimum": 1
+            },
+            "example": 20
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ranked candidates, best match first; an empty array when nothing matches.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/IdentifyMatch"
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when the query is empty or longer than 256 characters, or the limit is outside 1..=50.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the inventory cannot be read.",
             "content": {
               "text/plain": {
                 "schema": {
@@ -7822,6 +8126,244 @@
           }
         }
       },
+      "ApPollingAggregate": {
+        "type": "object",
+        "description": "Counts over the latest sweep.\n\n`ok`, `failing`, `observing` and `not_polled` always sum to\n`devices_total`. `stations_total` sums only devices whose latest poll\nsucceeded: a failing device's retained station count is stale and must not\nlook current.",
+        "required": [
+          "devices_total",
+          "ok",
+          "failing",
+          "observing",
+          "not_polled",
+          "stations_total"
+        ],
+        "properties": {
+          "devices_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices in the latest sweep.",
+            "minimum": 0
+          },
+          "failing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices whose latest attempted poll produced none.",
+            "minimum": 0
+          },
+          "not_polled": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices deliberately skipped, for the reason on their row.",
+            "minimum": 0
+          },
+          "observing": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices tracked but never polled yet.",
+            "minimum": 0
+          },
+          "ok": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Devices whose latest poll produced an observation.",
+            "minimum": 0
+          },
+          "stations_total": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Station rows counted from devices whose latest poll succeeded.",
+            "minimum": 0
+          }
+        }
+      },
+      "ApPollingDevice": {
+        "type": "object",
+        "description": "One managed AP/CPE device's status in the latest sweep.\n\nA `null` field is unknown or unavailable for that device. `state` is derived\nfrom the row: `not_polled` (with `not_polled_reason`), `failing` (at least\none consecutive failure), `ok` (at least one successful poll) or `observing`\n(tracked, no poll has completed).",
+        "required": [
+          "node_id",
+          "consecutive_failures",
+          "state"
+        ],
+        "properties": {
+          "adapter_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The adapter that produced the last good observation, when known."
+          },
+          "capacity_mbps": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Capacity from the latest observation, in Mbps. Kept from the last good\npoll while the device fails, so `last_ok` and `state` carry the\nstaleness."
+          },
+          "capacity_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Where the capacity came from: `phy`, `per_sm_rate`, `crm` or `unknown`."
+          },
+          "consecutive_failures": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Consecutive attempted polls without an observation.",
+            "minimum": 0
+          },
+          "crm_pinned_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Circuits the compiled topology pins under this node (display only).",
+            "minimum": 0
+          },
+          "drift_delta": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`station_count - crm_pinned_count` for the last good poll: positive\nmeans the AP sees more stations than the CRM pins under it."
+          },
+          "last_ok": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds of the latest successful observation.",
+            "minimum": 0
+          },
+          "last_poll": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds of the latest attempted poll; `null` when none ran.",
+            "minimum": 0
+          },
+          "mgmt_ip": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Management address, when the compiled topology carries one."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Model from the compiled topology, when known."
+          },
+          "node_id": {
+            "type": "string",
+            "description": "Integration-minted node ID."
+          },
+          "not_polled_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the device was not polled: `integration_capacity`,\n`no_management_ip`, `unsupported_model`, `snmpv3_unsupported` or\n`polling_off`; `null` when it was polled."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `failing`, `observing` or `not_polled`."
+          },
+          "station_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Station rows in the last good poll.",
+            "minimum": 0
+          }
+        }
+      },
+      "ApPollingResponse": {
+        "type": "object",
+        "description": "The AP-polling status document, assembled by the daemon from its latest\nsweep.\n\n`state` is `ok` when the latest sweep completed without a reason, `partial`\nwhen it completed but carries one (`devices_failing`, `ap_polling_stopped`),\nand `unavailable` when there is no sweep to report. An unavailable document\nhas `devices` and `aggregate` `null`: the payload never fabricates an\nall-zero sweep.",
+        "required": [
+          "state",
+          "unavailable_reasons"
+        ],
+        "properties": {
+          "aggregate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ApPollingAggregate",
+                "description": "Counts over the latest sweep; `null` when there is no sweep to report\n(never an all-zero aggregate)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "devices": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ApPollingDevice"
+            },
+            "description": "One row per managed device in the latest sweep, ordered by node ID;\n`null` when there is no sweep to report (never an empty list)."
+          },
+          "failures_before_alert": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Retained for configuration compatibility. It no longer drives an alert,\nso a client must not read it as a current alert threshold.",
+            "minimum": 0
+          },
+          "interval_s": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Effective poll interval in seconds; `null` when unknown.",
+            "minimum": 0
+          },
+          "last_sweep_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix seconds of the latest completed sweep; `null` before the first one.",
+            "minimum": 0
+          },
+          "service_state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Lifecycle of the polling task: `disabled`, `running` or `stopped`;\n`null` when the daemon has not initialized the poller's store."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `partial` or `unavailable`."
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Every reason the document is not fully healthy, in display order. Empty\nwhen `state` is `ok`."
+          }
+        }
+      },
       "AsnListEntryData": {
         "type": "object",
         "required": [
@@ -7986,6 +8528,313 @@
             "$ref": "#/components/schemas/TreeNodesAtCapacityResponse"
           }
         }
+      },
+      "CircuitAcm": {
+        "type": "object",
+        "description": "The circuit's ACM Phase-0 / v2 detector row (both directions).",
+        "required": [
+          "class",
+          "confidence",
+          "download",
+          "upload"
+        ],
+        "properties": {
+          "class": {
+            "$ref": "#/components/schemas/CircuitAcmClass"
+          },
+          "confidence": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "download": {
+            "$ref": "#/components/schemas/CircuitAcmDirection"
+          },
+          "upload": {
+            "$ref": "#/components/schemas/CircuitAcmDirection"
+          },
+          "virtual_lane": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CircuitAcmVirtualLane"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "CircuitAcmClass": {
+        "type": "string",
+        "description": "ACM Phase-0 classification (mirrors the bridge).",
+        "enum": [
+          "unclassified",
+          "local",
+          "shared",
+          "ambiguous",
+          "app_limited",
+          "own_queue"
+        ]
+      },
+      "CircuitAcmDirection": {
+        "type": "object",
+        "description": "ACM Phase-0 per-direction values.",
+        "required": [
+          "samples",
+          "flows",
+          "inflated_flows",
+          "base_rtt_us",
+          "p50_rtt_us",
+          "p90_rtt_us",
+          "fastest_flow_p50_us",
+          "slowest_flow_p50_us",
+          "fastest_flow_bps",
+          "slowest_flow_bps",
+          "local_sojourn_p99_us",
+          "delivered_bytes",
+          "offered_bytes",
+          "delivered_bps",
+          "offered_bps",
+          "retransmits",
+          "cake_active_flows",
+          "flow_buckets",
+          "way_directs",
+          "way_hits",
+          "way_misses",
+          "way_collisions",
+          "leaf_memory_bytes"
+        ],
+        "properties": {
+          "base_rtt_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "cake_active_flows": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "delivered_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "delivered_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "fastest_flow_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "fastest_flow_p50_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "flow_buckets": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "flows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "inflated_flows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "leaf_memory_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "local_sojourn_p99_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "offered_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "offered_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "p50_rtt_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "p90_rtt_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "retransmits": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "samples": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "slowest_flow_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "slowest_flow_p50_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "way_collisions": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "way_directs": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "way_hits": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "way_misses": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "CircuitAcmVirtualLane": {
+        "type": "object",
+        "description": "ACM v2 live virtual-lane performance snapshot for a circuit.",
+        "required": [
+          "lane_epoch",
+          "lane_rate_bps",
+          "plan_rate_bps",
+          "achieved_bps",
+          "base_rtt_us",
+          "delta_rtt_us",
+          "member_flows",
+          "member_ipv6_hosts",
+          "queued_pkts",
+          "aqm_marks",
+          "aqm_drops",
+          "overflow_drops",
+          "deq_bytes",
+          "drain_pulses",
+          "probe_steps"
+        ],
+        "properties": {
+          "achieved_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "aqm_drops": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "aqm_marks": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "base_rtt_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "delta_rtt_us": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "deq_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "drain_pulses": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "lane_epoch": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "lane_rate_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "member_flows": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "member_ipv6_hosts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "overflow_drops": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "plan_rate_bps": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "probe_steps": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "queued_pkts": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "$ref": "#/components/schemas/CircuitAcmVirtualLaneState"
+          }
+        }
+      },
+      "CircuitAcmVirtualLaneState": {
+        "type": "string",
+        "description": "ACM v2 virtual-lane controller state (mirrors the bridge).",
+        "enum": [
+          "entry",
+          "drain",
+          "hold",
+          "probe",
+          "blind_hold",
+          "dissolving"
+        ]
       },
       "CircuitAdjustmentTransit": {
         "oneOf": [
@@ -8335,6 +9184,254 @@
           }
         }
       },
+      "CircuitQueueDirection": {
+        "type": "object",
+        "description": "One direction of a circuit's queue sample.",
+        "required": [
+          "kind",
+          "tins_available",
+          "counters_available",
+          "backlog_bytes",
+          "queue_depth_pkts",
+          "memory_used",
+          "tins"
+        ],
+        "properties": {
+          "aqm_marks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative AQM/ECN marks, or `null` when `counters_available` is\n`false`.",
+            "minimum": 0
+          },
+          "backlog_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current backlog in bytes (a gauge, not a rate).",
+            "minimum": 0
+          },
+          "counters_available": {
+            "type": "boolean",
+            "description": "Whether the cumulative counters are usable. When `false`,\n`sent_bytes`, `drop_pkts` and `aqm_marks` are `null`: a non-CAKE or\nunavailable direction is never presented as a zero rate."
+          },
+          "drop_pkts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative packets dropped, or `null` when `counters_available` is\n`false`.",
+            "minimum": 0
+          },
+          "kind": {
+            "type": "string",
+            "description": "Queue kind for this direction (for example `cake` or `fq_codel`)."
+          },
+          "memory_used": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current qdisc memory use in bytes (a gauge).",
+            "minimum": 0
+          },
+          "queue_depth_pkts": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current queue depth in packets (a gauge).",
+            "minimum": 0
+          },
+          "sent_bytes": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative bytes sent, or `null` when `counters_available` is `false`.",
+            "minimum": 0
+          },
+          "tins": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CircuitQueueTin"
+            },
+            "description": "One row per CAKE tin; empty when `tins_available` is `false`."
+          },
+          "tins_available": {
+            "type": "boolean",
+            "description": "Whether the per-tin rows are usable for this direction."
+          }
+        }
+      },
+      "CircuitQueueResponse": {
+        "type": "object",
+        "description": "One circuit's queue sample, as `/circuit/{circuit_id}/queue` reports it.\n\n`available: false` means the bus answered `RawQueueData(None)`: no bridge\nsample is cached for this circuit, or the circuit is unknown to the bridge.\nThe bus cannot tell those two apart, so neither does this endpoint; every\nsample field is `null` and both directions are `null`. The endpoint never\nzero-fills an unavailable sample, and never answers `404` for one.",
+        "required": [
+          "circuit_id",
+          "available"
+        ],
+        "properties": {
+          "acm": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CircuitAcm",
+                "description": "ACM Phase-0 detector view, or `null` when the detector is off / no\nsample. Visibility only; never an action input."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "available": {
+            "type": "boolean",
+            "description": "Whether a bridge queue sample exists for this circuit."
+          },
+          "cache_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Age of the collector's cache entry, in ms. `null` when it could not be\nmeasured, or on a backward clock step.",
+            "minimum": 0
+          },
+          "cadence_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The collector's sample cadence, in ms.",
+            "minimum": 0
+          },
+          "circuit_id": {
+            "type": "string",
+            "description": "The circuit ID the sample was requested for."
+          },
+          "clock_step": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the sample's window was discarded because the clock stepped."
+          },
+          "counter_reset": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the direction counters restarted inside the window."
+          },
+          "download": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CircuitQueueDirection",
+                "description": "Download-direction sample, or `null` when no sample exists."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "elapsed_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The collector's monotonic fold-to-fold interval, in ms. This is the\nsample's own window, not the client's poll interval.",
+            "minimum": 0
+          },
+          "invalid_window": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the sample's window was discarded as invalid."
+          },
+          "now_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Wall-clock time the daemon answered the request, in Unix ms.",
+            "minimum": 0
+          },
+          "per_direction": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this queue wire reports drops and marks per direction rather\nthan per tin. This flag covers drops/marks attribution only: per-tin\n`sent_bytes`, `backlog_bytes` and `sojourn_p99_ns` remain valid when\nthe direction reports `tins_available`."
+          },
+          "sample_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Age of the sample at `now_unix_ms`, in ms. `null` when it could not be\nmeasured, or when the clock stepped backwards inside the window.",
+            "minimum": 0
+          },
+          "sampled_at_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Wall-clock time the bridge collector took the sample, in Unix ms.",
+            "minimum": 0
+          },
+          "stale": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the sample is older than the collector's staleness bound."
+          },
+          "upload": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CircuitQueueDirection",
+                "description": "Upload-direction sample, or `null` when no sample exists."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "CircuitQueueTin": {
+        "type": "object",
+        "description": "One CAKE tin's counters and gauges.",
+        "required": [
+          "sent_bytes",
+          "backlog_bytes",
+          "sojourn_p99_ns"
+        ],
+        "properties": {
+          "backlog_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current backlog in bytes for this tin.",
+            "minimum": 0
+          },
+          "sent_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Cumulative bytes sent through this tin.",
+            "minimum": 0
+          },
+          "sojourn_p99_ns": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current 99th-percentile sojourn time for this tin, in nanoseconds.",
+            "minimum": 0
+          }
+        }
+      },
       "CircuitRetransmitData": {
         "type": "object",
         "required": [
@@ -8635,7 +9732,10 @@
           "tcp_retransmits",
           "tcp_packets",
           "plan",
-          "rtt_current_p50_nanos"
+          "rtt_current_p50_nanos",
+          "rtt_current_p95_nanos",
+          "rtt_total_p50_nanos",
+          "rtt_total_p95_nanos"
         ],
         "properties": {
           "actual_bytes_per_second": {
@@ -8708,7 +9808,19 @@
           },
           "rtt_current_p50_nanos": {
             "$ref": "#/components/schemas/DownUpOptionalU64Transit",
-            "description": "Current RTT p50 per direction, in nanoseconds. `null` per direction =\nno RTT sample for this circuit; v3 never fills an unmeasured leg with 0."
+            "description": "Current RTT p50 per direction, in nanoseconds. `null` per direction =\nno RTT sample for this circuit; v3 never fills an unmeasured leg with 0.\n\nOn `/circuit/{circuit_id}` and `/circuit/by_ip/{ip_address}` this leg\nis overwritten with the live circuit rollup, so it is circuit-scoped\neven though the enclosing row is per device. The p95 and lifetime legs\nare the per-device row's own values."
+          },
+          "rtt_current_p95_nanos": {
+            "$ref": "#/components/schemas/DownUpOptionalU64Transit",
+            "description": "Current RTT p95 per direction, in nanoseconds. `null` per direction =\nno RTT sample for this circuit. Read from the per-device row, unlike\nthe circuit-scoped p50 above. Populated only when the source row\ncarries it: on a v3 bridge node the catalog rows default the RTT legs,\nso it can be `null` for every circuit."
+          },
+          "rtt_total_p50_nanos": {
+            "$ref": "#/components/schemas/DownUpOptionalU64Transit",
+            "description": "Lifetime RTT p50 per direction, in nanoseconds. `null` per direction =\nno RTT sample for this circuit since the counters were reset. Populated\nonly when the source row carries it: on a v3 bridge node the catalog\nrows default the RTT legs, so it can be `null` for every circuit."
+          },
+          "rtt_total_p95_nanos": {
+            "$ref": "#/components/schemas/DownUpOptionalU64Transit",
+            "description": "Lifetime RTT p95 per direction, in nanoseconds. `null` per direction =\nno RTT sample for this circuit since the counters were reset. Populated\nonly when the source row carries it: on a v3 bridge node the catalog\nrows default the RTT legs, so it can be `null` for every circuit."
           },
           "tcp_packets": {
             "$ref": "#/components/schemas/DownUpTransit",
@@ -9158,6 +10270,188 @@
           }
         }
       },
+      "EthernetCapBadge": {
+        "type": "object",
+        "description": "Compact Ethernet-cap badge payload for circuit tables and detail views.",
+        "required": [
+          "tier",
+          "tier_label",
+          "negotiated_ethernet_mbps",
+          "requested_download_mbps",
+          "requested_upload_mbps",
+          "applied_download_mbps",
+          "applied_upload_mbps"
+        ],
+        "properties": {
+          "applied_download_mbps": {
+            "type": "number",
+            "format": "float",
+            "description": "Applied download max after the cap."
+          },
+          "applied_upload_mbps": {
+            "type": "number",
+            "format": "float",
+            "description": "Applied upload max after the cap."
+          },
+          "negotiated_ethernet_mbps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Negotiated Ethernet speed in Mbps reported by the limiting interface.",
+            "minimum": 0
+          },
+          "requested_download_mbps": {
+            "type": "number",
+            "format": "float",
+            "description": "Requested download max before the cap was applied."
+          },
+          "requested_upload_mbps": {
+            "type": "number",
+            "format": "float",
+            "description": "Requested upload max before the cap was applied."
+          },
+          "tier": {
+            "$ref": "#/components/schemas/EthernetCapTier",
+            "description": "Normalized tier used for styling and filtering."
+          },
+          "tier_label": {
+            "type": "string",
+            "description": "Short display label such as `10M`, `100M`, or `1G`."
+          }
+        }
+      },
+      "EthernetCapTier": {
+        "type": "string",
+        "description": "Normalized Ethernet-cap tier used by UI badges and filters.",
+        "enum": [
+          "TenM",
+          "HundredM",
+          "GigPlus"
+        ]
+      },
+      "EthernetCapsPage": {
+        "type": "object",
+        "description": "A server-paged slice of Ethernet-capped circuits.",
+        "required": [
+          "query",
+          "total_rows",
+          "rows"
+        ],
+        "properties": {
+          "query": {
+            "$ref": "#/components/schemas/EthernetCapsPageQuery",
+            "description": "The normalized query that produced this page."
+          },
+          "rows": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EthernetCapsPageRow"
+            },
+            "description": "Page rows after filtering and paging."
+          },
+          "total_rows": {
+            "type": "integer",
+            "description": "Total rows matching the query before paging.",
+            "minimum": 0
+          }
+        }
+      },
+      "EthernetCapsPageQuery": {
+        "type": "object",
+        "description": "Server-side paging/filter query for the Ethernet caps review page.",
+        "properties": {
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Case-insensitive text matched against the row's searchable fields."
+          },
+          "tier": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EthernetCapTier",
+                "description": "Tier filter; every tier is included when omitted."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
+      "EthernetCapsPageRow": {
+        "type": "object",
+        "description": "One Ethernet-limited circuit or topology-node row for the review page.",
+        "required": [
+          "circuit_id",
+          "circuit_name",
+          "target_kind",
+          "target_id",
+          "target_name",
+          "parent_node",
+          "badge"
+        ],
+        "properties": {
+          "badge": {
+            "$ref": "#/components/schemas/EthernetCapBadge",
+            "description": "Compact warning badge metadata."
+          },
+          "circuit_id": {
+            "type": "string",
+            "description": "Stable circuit identifier retained for clients that only understand circuit rows."
+          },
+          "circuit_name": {
+            "type": "string",
+            "description": "Human-facing circuit name retained for clients that only understand circuit rows."
+          },
+          "limiting_device_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Device name that supplied the limiting Ethernet speed when known."
+          },
+          "limiting_interface_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Interface name that supplied the limiting Ethernet speed when known."
+          },
+          "parent_node": {
+            "type": "string",
+            "description": "Parent node from shaped devices when available."
+          },
+          "target_id": {
+            "type": "string",
+            "description": "Stable target identifier used for deep-linking."
+          },
+          "target_kind": {
+            "type": "string",
+            "description": "Whether this row represents a circuit or topology node (`Circuit` or `Node`)."
+          },
+          "target_name": {
+            "type": "string",
+            "description": "Human-facing target name."
+          }
+        }
+      },
       "FlowMapPointData": {
         "type": "object",
         "required": [
@@ -9523,6 +10817,40 @@
             "format": "int32",
             "description": "Hosts not mapped/shaped",
             "minimum": 0
+          }
+        }
+      },
+      "IdentifyMatch": {
+        "type": "object",
+        "description": "One ranked circuit or site.",
+        "required": [
+          "type",
+          "id",
+          "hash",
+          "name",
+          "match"
+        ],
+        "properties": {
+          "hash": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Signed hash of the id, for joining against a hash-keyed surface. Not\nstable across builds and not an identity: use `id`."
+          },
+          "id": {
+            "type": "string",
+            "description": "The circuit id, or the site's stable node id."
+          },
+          "match": {
+            "type": "string",
+            "description": "Why the row matched, best tier first: `circuit_id`, `site_id`, `ip`,\n`name`, `name_prefix` or `name_substring`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The display name."
+          },
+          "type": {
+            "type": "string",
+            "description": "`circuit` or `site`."
           }
         }
       },

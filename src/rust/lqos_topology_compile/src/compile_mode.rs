@@ -858,23 +858,45 @@ fn synthetic_ap_site_id(ap_id: &str) -> String {
     format!("libreqos:generated:ap_site:{ap_id}")
 }
 
+/// Projects the imported topology onto a site -> AP tree.
+///
+/// A circuit resolves to its nearest AP ancestor when it has one; only when no
+/// AP exists does a circuit resolved directly to a `site` keep that real site
+/// as its projection target. That fallback keeps a site-only
+/// `libreqos_network` (no AP at all) from dropping every circuit and exporting
+/// an empty tree (lqos-74t.220). AP-under-site nesting is preserved.
+///
+/// Residual limits of this projection (unchanged here):
+/// - `site`-under-`site` is flattened: each projected site becomes its own
+///   root group, so the intermediate site hierarchy is not re-exported (the
+///   existing `ap_site` semantics).
+/// - A circuit whose resolved parent is an intermediate `node`-kind node
+///   (a site above it, but no AP) still drops: only AP and site targets are
+///   projected, and this mode has no site -> node -> circuit nesting.
 fn compile_ap_site(imported: ImportedTopologyBundle) -> Result<CompiledTopologyBundle> {
     let source = compiled_source(&imported.source, TopologyCompileMode::ApSite);
     let mut projection = circuit_projection_map(&imported, |nodes_by_id, node_id| {
-        nearest_kind(nodes_by_id, node_id, "AP")
+        // lqos-74t.220: AP-first precedence is preserved; a site anchor is the
+        // fallback only when the resolved node itself is a site (no AP above).
+        nearest_kind(nodes_by_id, node_id, "AP").or_else(|| {
+            nodes_by_id
+                .get(node_id)
+                .filter(|node| node.kind.eq_ignore_ascii_case("site"))
+                .map(|node| node.id.clone())
+        })
     });
     let (nodes_by_id, _) = native_projection_index(&imported);
     // 74t174 M1: the SAME disambiguation for the per-site AP children + the
-    // ap_object name (the identical collapse class).
-    let ap_names = unique_export_names(
-        projection
-            .values()
-            .filter_map(|parent| {
-                nodes_by_id
-                    .get(&parent.node_id)
-                    .map(|node| (parent.node_id.as_str(), node.name.as_str()))
-            }),
-    );
+    // ap_object name (the identical collapse class). Site targets are excluded:
+    // `site_object` exports the site's OWN name, so a disambiguated projection
+    // name would disagree with it and `validate_shaped_device` would reject the
+    // shaped row.
+    let ap_names = unique_export_names(projection.values().filter_map(|parent| {
+        let node = nodes_by_id.get(&parent.node_id)?;
+        node.kind
+            .eq_ignore_ascii_case("AP")
+            .then(|| (parent.node_id.as_str(), node.name.as_str()))
+    }));
     for parent in projection.values_mut() {
         if let Some(name) = ap_names.get(&parent.node_id) {
             parent.node_name = name.clone();
@@ -886,9 +908,23 @@ fn compile_ap_site(imported: ImportedTopologyBundle) -> Result<CompiledTopologyB
         if !seen.insert(parent.node_id.clone()) {
             continue;
         }
-        let Some(ap) = nodes_by_id.get(&parent.node_id).cloned() else {
+        let Some(target) = nodes_by_id.get(&parent.node_id).cloned() else {
             continue;
         };
+        // lqos-74t.220: a directly-anchored site is inserted as a childless
+        // group BEFORE the nearest-site/synthetic branch. A root site has no
+        // site ancestor (`nearest_site_parent` starts at its parent and returns
+        // None), so that branch would re-type the site as an AP child under a
+        // synthetic site — a wrong-shaped tree. The AP-only name filter above
+        // prevents the name-disambiguation mismatch that would otherwise make
+        // `validate_shaped_device` reject the shaped row.
+        if target.kind.eq_ignore_ascii_case("site") {
+            groups
+                .entry(target.id.clone())
+                .or_insert_with(|| (target.clone(), BTreeMap::new()));
+            continue;
+        }
+        let ap = target;
         let site_entry = nearest_site_parent(&nodes_by_id, &ap.id)
             .and_then(|site_id| nodes_by_id.get(&site_id).cloned())
             .unwrap_or_else(|| {
@@ -2066,5 +2102,212 @@ mod m1_name_disambiguation_tests {
             ("x:device:zzz", "Same"),
         ]);
         assert!(names["x:device:abcdef123456"].contains("[AP abcdef12]"));
+    }
+}
+
+/// lqos-74t.220: a site-only `libreqos_network` (v2, `native_canonical`, empty
+/// compatibility tree) must project its declared site instead of dropping every
+/// circuit. Fixtures use the v2 reader shape (`world()` / `circuit()` in
+/// `libreqos_network` tests), but with no AP at all.
+#[cfg(test)]
+mod site_projection_tests {
+    use super::{TopologyCompileMode, compile_topology};
+    use crate::parse_libreqos_network;
+    use serde_json::json;
+
+    fn v2_circuit(id: &str, vni: u32, prefix: &str) -> String {
+        format!(
+            r#"{{ "id": "{id}", "parent": "demo-lab",
+                 "plan": {{ "commit_down_mbps": 10.0, "commit_up_mbps": 5.0, "ceil_down_mbps": 100.0, "ceil_up_mbps": 50.0 }},
+                 "match": {{ "vni": {vni}, "prefixes": ["{prefix}"] }} }}"#
+        )
+    }
+
+    fn site_only_world(site_rate: &str) -> String {
+        format!(
+            r#"{{
+                "schema_version": 2,
+                "match": {{ "mode": "vxlan+ip" }},
+                "topology": [ {{ "id": "demo-lab", "type": "site", "name": "demo-lab"{site_rate} }} ],
+                "circuits": [ {}, {} ]
+            }}"#,
+            v2_circuit("circuit-a", 14400, "10.1.1.0/24"),
+            v2_circuit("circuit-b", 14401, "10.1.2.0/24"),
+        )
+    }
+
+    fn mixed_site_ap_world() -> String {
+        r#"{
+            "schema_version": 2,
+            "match": { "mode": "vxlan+ip" },
+            "topology": [
+                { "id": "demo-lab", "type": "site", "name": "Demo Lab",
+                  "rate": { "commit_down_mbps": 1000.0, "commit_up_mbps": 900.0, "ceil_down_mbps": 1000.0, "ceil_up_mbps": 900.0 } },
+                { "id": "ap-1", "type": "ap", "name": "AP One", "parent": "demo-lab",
+                  "rate": { "commit_down_mbps": 100.0, "commit_up_mbps": 50.0, "ceil_down_mbps": 100.0, "ceil_up_mbps": 50.0 } }
+            ],
+            "circuits": [
+                { "id": "c-site", "parent": "demo-lab",
+                  "plan": { "commit_down_mbps": 10.0, "commit_up_mbps": 5.0, "ceil_down_mbps": 100.0, "ceil_up_mbps": 50.0 },
+                  "match": { "vni": 14400, "prefixes": ["10.1.1.0/24"] } },
+                { "id": "c-ap", "parent": "ap-1",
+                  "plan": { "commit_down_mbps": 10.0, "commit_up_mbps": 5.0, "ceil_down_mbps": 100.0, "ceil_up_mbps": 50.0 },
+                  "match": { "vni": 14401, "prefixes": ["10.1.2.0/24"] } }
+            ]
+        }"#
+        .to_string()
+    }
+
+    fn compile_v2(raw: &str, mode: TopologyCompileMode) -> crate::CompiledTopologyBundle {
+        let bundle = parse_libreqos_network(raw)
+            .expect("valid libreqos_network world")
+            .into_imported_bundle("libreqos_network")
+            .expect("imported bundle");
+        compile_topology(bundle, mode).expect("compile should succeed")
+    }
+
+    const RATED_SITE: &str = r#", "rate": { "commit_down_mbps": 1000.0, "commit_up_mbps": 900.0, "ceil_down_mbps": 1000.0, "ceil_up_mbps": 900.0 }"#;
+
+    #[test]
+    fn ap_site_projects_a_site_only_network_to_its_declared_site() {
+        let compiled = compile_v2(&site_only_world(RATED_SITE), TopologyCompileMode::ApSite);
+
+        let root = compiled
+            .compatibility_network_json
+            .as_object()
+            .expect("compiled ap_site network should be an object");
+        assert_eq!(root.len(), 1, "site-only world projects one root group");
+        let site = root
+            .get("demo-lab")
+            .expect("site exported under its own name");
+        assert_eq!(site["id"], "demo-lab");
+        assert_eq!(site["type"], "Site");
+        assert_eq!(
+            site["children"].as_object().expect("children object").len(),
+            0,
+            "a directly-anchored site is a childless group"
+        );
+        assert_eq!(site["downloadBandwidthMbps"].as_u64(), Some(1000));
+        assert_eq!(site["uploadBandwidthMbps"].as_u64(), Some(900));
+
+        let canonical_site = compiled
+            .canonical
+            .nodes
+            .iter()
+            .find(|node| node.node_id == "demo-lab")
+            .expect("site should survive into canonical");
+        assert!(canonical_site.node_kind.eq_ignore_ascii_case("site"));
+        assert!(canonical_site.current_parent_node_id.is_none());
+
+        assert_eq!(compiled.shaped_devices.devices.len(), 2);
+        for circuit_id in ["circuit-a", "circuit-b"] {
+            let device = compiled
+                .shaped_devices
+                .devices
+                .iter()
+                .find(|device| device.circuit_id == circuit_id)
+                .expect("circuit should be emitted");
+            assert_eq!(device.parent_node, "demo-lab");
+            assert_eq!(device.parent_node_id.as_deref(), Some("demo-lab"));
+
+            let anchor = compiled
+                .circuit_anchors
+                .anchors
+                .iter()
+                .find(|anchor| anchor.circuit_id == circuit_id)
+                .expect("circuit should have an anchor");
+            assert_eq!(anchor.anchor_node_id, "demo-lab");
+        }
+
+        assert!(!root.is_empty());
+        assert_eq!(
+            compiled.canonical.compatibility_network_json,
+            compiled.compatibility_network_json,
+            "canonical compat is derived from the same non-empty projection"
+        );
+    }
+
+    #[test]
+    fn ap_site_keeps_ap_children_nested_under_the_real_site() {
+        let compiled = compile_v2(&mixed_site_ap_world(), TopologyCompileMode::ApSite);
+
+        let root = compiled
+            .compatibility_network_json
+            .as_object()
+            .expect("compiled ap_site network should be an object");
+        assert_eq!(root.len(), 1, "the AP must not become a second root");
+        let site = root.get("Demo Lab").expect("site root");
+        assert_eq!(site["id"], "demo-lab");
+        assert_eq!(site["type"], "Site");
+        assert_eq!(site["downloadBandwidthMbps"].as_u64(), Some(1000));
+        assert_eq!(site["uploadBandwidthMbps"].as_u64(), Some(900));
+
+        let children = site["children"].as_object().expect("site children");
+        assert_eq!(children.len(), 1);
+        let ap = children.get("AP One").expect("AP nested under its site");
+        assert_eq!(ap["id"], "ap-1");
+        assert_eq!(ap["type"], "AP");
+        assert_eq!(ap["parent_site"], "Demo Lab");
+        assert_eq!(ap["downloadBandwidthMbps"].as_u64(), Some(100));
+        assert_eq!(ap["uploadBandwidthMbps"].as_u64(), Some(50));
+        assert_eq!(ap["children"].as_object().expect("AP children").len(), 0);
+
+        let site_device = compiled
+            .shaped_devices
+            .devices
+            .iter()
+            .find(|device| device.circuit_id == "c-site")
+            .expect("site circuit");
+        assert_eq!(site_device.parent_node, "Demo Lab");
+        assert_eq!(site_device.parent_node_id.as_deref(), Some("demo-lab"));
+        let ap_device = compiled
+            .shaped_devices
+            .devices
+            .iter()
+            .find(|device| device.circuit_id == "c-ap")
+            .expect("AP circuit");
+        assert_eq!(ap_device.parent_node, "AP One");
+        assert_eq!(ap_device.parent_node_id.as_deref(), Some("ap-1"));
+
+        let canonical_site = compiled
+            .canonical
+            .nodes
+            .iter()
+            .find(|node| node.node_id == "demo-lab")
+            .expect("site in canonical");
+        assert_eq!(
+            canonical_site.rate_input.intrinsic_download_mbps,
+            Some(1000)
+        );
+        assert_eq!(canonical_site.rate_input.intrinsic_upload_mbps, Some(900));
+    }
+
+    #[test]
+    fn ap_site_unrated_site_uses_the_one_mbps_floor() {
+        // Existing `site_object` behavior, pinned: an unrated site exports at
+        // 1 Mbps. Mitigation for operators is to declare `topology[].rate`
+        // (the line below shows the rated form); never derive a ceiling from
+        // circuit plans.
+        let compiled = compile_v2(&site_only_world(""), TopologyCompileMode::ApSite);
+        let site = compiled
+            .compatibility_network_json
+            .get("demo-lab")
+            .expect("site exported");
+        assert_eq!(site["downloadBandwidthMbps"].as_u64(), Some(1));
+        assert_eq!(site["uploadBandwidthMbps"].as_u64(), Some(1));
+    }
+
+    #[test]
+    fn ap_only_still_drops_a_site_only_network_characterization() {
+        // Characterization only: lqos-74t.220 does NOT change `ap_only`; its
+        // AP-only projection still empties a site-only world (separate bead).
+        let compiled = compile_v2(&site_only_world(RATED_SITE), TopologyCompileMode::ApOnly);
+        assert_eq!(compiled.compatibility_network_json, json!({}));
+        assert!(compiled.circuit_anchors.anchors.is_empty());
+        assert_eq!(compiled.shaped_devices.devices.len(), 2);
+        for device in &compiled.shaped_devices.devices {
+            assert!(device.parent_node.is_empty());
+            assert!(device.parent_node_id.is_none());
+        }
     }
 }

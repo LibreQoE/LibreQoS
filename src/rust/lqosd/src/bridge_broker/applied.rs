@@ -103,10 +103,11 @@ pub(crate) struct AppliedGeneration {
     /// `lqos-8h8` (a): the per-slot placement owner (`Vec<u16>`, parallel to
     /// `slot_order`), if reported.
     pub owners: Option<Vec<u16>>,
-    /// `lqos-74t.191` MUST 2 (v4 review): the ACTUAL numeric slot of each
+    /// `lqos-74t.191` MUST 2 (v4 review): the ACTUAL slot-table index of each
     /// `slot_order` entry (`Vec<u64>`, parallel). `None` = a pre-MUST-2
     /// bridge, in which case the owner table is rejected whole rather than
     /// indexed by dense position (which misassigns after a slot hole).
+    /// `lqos-74t.219`: this is the SLOT index, never the ownership-row numeric.
     pub slot_numbers: Option<Vec<u64>>,
 }
 
@@ -137,15 +138,25 @@ pub struct AppliedState {
     /// so it can call the SHARED owner-set predicates without forking placement.
     owners: BTreeMap<String, u16>,
     /// `lqos-74t.191` P0.1: the SAME reported owner vector, indexed by the
-    /// bridge's ACTUAL NUMERIC SLOT (`index == bridge_circuit_id`). Index 0
+    /// bridge's ACTUAL SLOT-TABLE INDEX (`index == bridge_circuit_id`). Index 0
     /// (reserved best-effort) and every post-remove hole are `u16::MAX`; the
     /// vector is sized to the highest reported slot. MUST 2 (v4 review):
-    /// built from the report's explicit `slot_numbers`, never from dense
-    /// position. Empty when no consistent table was reported — never a
+    /// built from the report's explicit `slot_numbers` (slot indices, never
+    /// ownership-row numerics — `lqos-74t.219`), never from dense position.
+    /// Empty when no consistent table was reported — never a
     /// partially/wrongly indexed vector.
     slot_owners: Vec<u16>,
-    /// W3: the report's live name order and explicit numerics (parallel to
-    /// `owners`) for the placement-identity compare. Empty when no report.
+    /// `lqos-74t.219`: the circuit NAME per ACTUAL slot-table index, from the
+    /// same consistency-gated report (`slot_order` + `slot_numbers`). Sized to
+    /// the highest slot with `None` at index 0 and every hole. This is the
+    /// analytics join's fallback for tunnel-only circuits (empty IPv4/IPv6 in
+    /// the shaped-devices catalog), whose `HostId.circuit_id` is this slot.
+    /// Empty when no consistent table was reported; callers must then fail
+    /// closed (drop the row) rather than guess by numeric or dense position.
+    slot_circuits: Vec<Option<String>>,
+    /// W3: the report's live name order and explicit slot-table indices
+    /// (parallel to `owners`) for the placement-identity compare. Empty when no
+    /// report.
     slot_order: Vec<String>,
     slot_numbers: Vec<u64>,
     /// W3: the last map adopted under the same (desired key, generation). A
@@ -162,6 +173,17 @@ pub struct AppliedState {
     /// reported) from a pre-owner bridge (`owners` empty because nothing was
     /// reported) — the API must not call the former unavailable.
     owners_reported: bool,
+    /// Issue #339 U3: the operator block list the bridge is believed to have
+    /// INSTALLED, in the transaction's normalized wire form. `None` = UNKNOWN
+    /// (no belief: a fresh broker, or a bridge boot/restart reset), which is
+    /// the state that makes the publisher RE-ASSERT the configured list.
+    ///
+    /// Sourced by the ACK fold (the frame that carried the list APPLIED) and
+    /// cleared by [`Self::reset`]. The applied-state REPORT cannot supply it:
+    /// the bridge's persisted fold deliberately excludes the block list (it is
+    /// operator config, not world content), so a report says nothing about the
+    /// table — which is exactly why a restart must re-send rather than assume.
+    block_list: Option<Vec<(u8, [u8; 16])>>,
 }
 
 /// `lqos-74t.118.2`: decide whether an adopted report actually carried a
@@ -202,38 +224,47 @@ fn owners_reported_from_report(reported: &AppliedGeneration, tx: &DataplaneTrans
     owners_table || (both_empty && !tx_has_leaves)
 }
 
-/// `lqos-74t.191` P0.1: build the name-keyed owner map AND the SLOT-indexed
-/// owner vector from ONE consistent report.
+/// `lqos-74t.191` P0.1 / `lqos-74t.219`: build the name-keyed owner map, the
+/// SLOT-indexed owner vector, and the SLOT-indexed circuit-name table from ONE
+/// consistent report.
 ///
-/// Consistency is a hard gate: `slot_order` and `owners` must be parallel,
-/// every name must be unique/non-empty and must exist as an applied leaf, and
-/// the owner must be a real worker id. On ANY mismatch both outputs are empty
-/// (the detector then groups NOTHING) instead of pairing names to the wrong
-/// slots — the v2 attempt's service-id/slot bug.
+/// Consistency is a hard gate: `slot_order`, `owners`, and `slot_numbers` must
+/// be parallel, every name must be unique/non-empty and must exist as an
+/// applied leaf, the owner must be a real worker id, and every slot must be a
+/// nonzero, unique, increasing slot-table index. On ANY mismatch all outputs
+/// are empty (the detector/join then groups NOTHING) instead of pairing names
+/// to the wrong slots — the v2 attempt's service-id/slot bug.
 ///
 /// `slot_order` excludes the reserved best-effort slot 0 and is DENSE over
-/// the live circuits, but a completed remove leaves holes in the numeric
-/// domain. The report therefore carries explicit `slot_numbers` parallel to
-/// `slot_order`; the returned vector is sized to the highest reported slot
-/// (index 0 and every hole are `u16::MAX`) so `vec[slot]` is directly
-/// indexable by `CircuitLiveRow.bridge_circuit_id`.
+/// the live circuits, but a completed remove leaves holes in the slot domain.
+/// The report therefore carries explicit `slot_numbers` (the actual slot-table
+/// indices, NOT ownership-row numerics) parallel to `slot_order`; the returned
+/// vectors are sized to the highest reported slot (index 0 and every hole are
+/// `u16::MAX` / `None`) so `vec[slot]` is directly indexable by
+/// `CircuitLiveRow.bridge_circuit_id`.
 ///
 /// MUST 2 (v4 review): a report without `slot_numbers` (pre-MUST-2 bridge) is
 /// rejected whole — dense-position indexing is exactly the off-by-one that
 /// misassigned every slot after a hole. Grouping nothing is the safe result.
+///
+/// Cross-version skew: a pre-fix bridge put ownership NUMERICS in this field.
+/// After interior churn those are non-monotonic and the gate below rejects the
+/// whole table; after tail-only churn they leave holes and the join undercounts.
+/// That is safe (never a wrong label) because W0 numerics are monotonic and
+/// never reused. Upgrade bridge and lqosd together; no schema bump is needed.
 fn owner_tables_from_report(
     reported: &AppliedGeneration,
     tx: &DataplaneTransaction,
-) -> (BTreeMap<String, u16>, Vec<u16>) {
+) -> (BTreeMap<String, u16>, Vec<u16>, Vec<Option<String>>) {
     let (Some(order), Some(owners), Some(slot_numbers)) = (
         reported.slot_order.as_ref(),
         reported.owners.as_ref(),
         reported.slot_numbers.as_ref(),
     ) else {
-        return (BTreeMap::new(), Vec::new());
+        return (BTreeMap::new(), Vec::new(), Vec::new());
     };
     if order.is_empty() && owners.is_empty() && slot_numbers.is_empty() {
-        return (BTreeMap::new(), Vec::new());
+        return (BTreeMap::new(), Vec::new(), Vec::new());
     }
     let leaves: BTreeSet<&str> = tx
         .leaf_ops
@@ -253,8 +284,9 @@ fn owner_tables_from_report(
     let mut max_slot = 0u64;
     if consistent {
         for ((name, owner), slot) in order.iter().zip(owners.iter()).zip(slot_numbers.iter()) {
-            // Slots are the bridge's append-only numeric ids: nonzero, unique,
-            // and strictly increasing because `slot_order` is slot-sorted.
+            // Slots are the bridge's slot-table indices: nonzero, unique, and
+            // strictly increasing because `slot_order` is slot-sorted. The
+            // numeric is a different identity (`lqos-74t.219`).
             let slot_ok = *slot != 0
                 && *slot != u64::MAX
                 && previous_slot.is_none_or(|previous| *slot > previous);
@@ -271,8 +303,8 @@ fn owner_tables_from_report(
             max_slot = max_slot.max(*slot);
         }
     }
-    // Never allocate an unbounded vector from a malformed report. Live numeric
-    // ids are bounded by the bridge's slot-table capacity; a value far beyond
+    // Never allocate an unbounded vector from a malformed report. Live slots
+    // are bounded by the bridge's slot-table capacity; a value far beyond
     // the live count is a corrupt table, not a real slot domain.
     let bounded = max_slot <= (order.len() as u64).saturating_mul(4).saturating_add(1024);
     if !consistent || !bounded {
@@ -282,10 +314,11 @@ fn owner_tables_from_report(
             slot_numbers = slot_numbers.len(),
             max_slot,
             "APPLIED-OWNER-TABLE rejected: slot_order/owners/slot_numbers are not a \
-             consistent parallel table for the applied leaves; owner grouping is \
-             disabled (never a wrong group)"
+             consistent parallel table for the applied leaves; owner grouping and the \
+             slot->circuit join are disabled (never a wrong group). A mixed \
+             bridge/lqosd version can also cause this; upgrade both together."
         );
-        return (BTreeMap::new(), Vec::new());
+        return (BTreeMap::new(), Vec::new(), Vec::new());
     }
     let map = order
         .iter()
@@ -293,12 +326,14 @@ fn owner_tables_from_report(
         .zip(owners.iter().copied())
         .collect::<BTreeMap<String, u16>>();
     let mut slot_owners = vec![u16::MAX; usize::try_from(max_slot).unwrap_or(0) + 1];
-    for (slot, owner) in slot_numbers.iter().zip(owners.iter()) {
+    let mut slot_circuits = vec![None; usize::try_from(max_slot).unwrap_or(0) + 1];
+    for ((name, slot), owner) in order.iter().zip(slot_numbers.iter()).zip(owners.iter()) {
         if let Ok(index) = usize::try_from(*slot) {
             slot_owners[index] = *owner;
+            slot_circuits[index] = Some(name.clone());
         }
     }
-    (map, slot_owners)
+    (map, slot_owners, slot_circuits)
 }
 
 impl AppliedState {
@@ -308,11 +343,33 @@ impl AppliedState {
     }
 
     /// `lqos-74t.191` P0.1: the reported owner vector indexed by the bridge's
-    /// numeric SLOT (`bridge_circuit_id`). Empty when the last report carried
-    /// no consistent slot/owner table; callers must then group nothing rather
-    /// than guess a worker.
+    /// slot-table index (`bridge_circuit_id`). Empty when the last report
+    /// carried no consistent slot/owner table; callers must then group nothing
+    /// rather than guess a worker.
     pub fn slot_owners(&self) -> &[u16] {
         &self.slot_owners
+    }
+
+    /// `lqos-74t.219`: the reported circuit-name table indexed by the bridge's
+    /// slot-table index. Empty when the last report carried no consistent
+    /// slot/name table; the analytics join must then fail closed (drop the
+    /// row) rather than guess a circuit.
+    pub fn slot_circuits(&self) -> &[Option<String>] {
+        &self.slot_circuits
+    }
+
+    /// `lqos-74t.219`: one circuit's product id by ACTUAL slot-table index
+    /// (`HostId.circuit_id` in the bridge analytics wire). `None` for the
+    /// reserved best-effort slot 0, a hole, or no consistent table. Test-only:
+    /// production reads the whole table once per poll via
+    /// `bridge_broker::applied_slot_circuits_snapshot`.
+    #[cfg(test)]
+    pub fn circuit_of_slot(&self, slot: u64) -> Option<&str> {
+        if slot == 0 {
+            return None;
+        }
+        let index = usize::try_from(slot).ok()?;
+        self.slot_circuits.get(index)?.as_deref()
     }
 
     /// W3: the report's live name order (parallel to `slot_numbers`/owners).
@@ -320,7 +377,7 @@ impl AppliedState {
         &self.slot_order
     }
 
-    /// W3: the report's explicit numeric slots (parallel to `slot_order`).
+    /// W3: the report's explicit slot-table indices (parallel to `slot_order`).
     pub fn slot_numbers(&self) -> &[u64] {
         &self.slot_numbers
     }
@@ -331,7 +388,7 @@ impl AppliedState {
         self.slot_map_diverged
     }
 
-    /// Test-only: inject a hole into a numeric slot (to exercise the live-slot
+    /// Test-only: inject a hole into a slot-table index (to exercise the live-slot
     /// guard; a valid report cannot carry one).
     #[cfg(test)]
     pub(crate) fn set_slot_owner_for_test(&mut self, slot: usize, owner: u16) {
@@ -357,6 +414,7 @@ impl AppliedState {
         self.diverged = false;
         self.owners.clear();
         self.slot_owners.clear();
+        self.slot_circuits.clear();
         self.slot_order.clear();
         self.slot_numbers.clear();
         self.converged_slot_order.clear();
@@ -365,6 +423,9 @@ impl AppliedState {
         self.has_converged_map = false;
         self.slot_map_diverged = false;
         self.owners_reported = false;
+        // Issue #339 U3: a boot/attach reset forgets what the bridge has, so
+        // the publisher re-asserts the configured list (the A3 restart case).
+        self.block_list = None;
     }
 
     /// WP3 (`docs/wp2_wp3_fence_convergence_and_adopt_card.md` §2): ADOPT the
@@ -416,7 +477,7 @@ impl AppliedState {
         // Compute before `reported.content_key` is moved into `self.key`.
         let owners_reported = owners_reported_from_report(&reported, &tx);
         // P0.1: ONE consistent slot/name table, or none at all.
-        let (owners, slot_owners) = owner_tables_from_report(&reported, &tx);
+        let (owners, slot_owners, slot_circuits) = owner_tables_from_report(&reported, &tx);
         let slot_order = reported.slot_order.clone().unwrap_or_default();
         let slot_numbers = reported.slot_numbers.clone().unwrap_or_default();
         let new_desired_key = reported
@@ -434,6 +495,7 @@ impl AppliedState {
         self.tx = Some(tx);
         self.owners = owners;
         self.slot_owners = slot_owners;
+        self.slot_circuits = slot_circuits;
         self.slot_order = slot_order;
         self.slot_numbers = slot_numbers;
         self.provenance = Some(BaseProvenance::Report);
@@ -481,23 +543,35 @@ impl AppliedState {
     /// FOLD an APPLIED ack — the INTERIM projection between reports. It keeps
     /// the delta cursor advancing; the NEXT report reconciles (and, if it
     /// disagrees, overrides + surfaces).
-    pub fn fold_ack(&mut self, tx: DataplaneTransaction) {
-        self.fold_ack_with_desired(tx, None);
-    }
-
     /// `lqos-101`: FOLD an APPLIED ack and STORE the DESIRED world key of the
     /// in-flight publish (the key captured on the Pending at encode time).
     /// `key` remains the folded applied-world key (cache/integrity/divergence
     /// unchanged); `desired_key` is the separate identity the early late-adopt
     /// guard compares. `None` (a pre-fix/sequence publish) keeps the folded
     /// fallback.
-    pub fn fold_ack_with_desired(&mut self, tx: DataplaneTransaction, desired_key: Option<String>) {
+    /// Issue #339 U3: `block_list` is the normalized wire list the ACKed frame
+    /// carried. An APPLIED ack means the frame (and therefore its block list)
+    /// was installed — the install seam adopts a broker frame's list verbatim —
+    /// so this is the bridge's believed applied list until a boot/attach reset.
+    pub fn fold_ack_with_desired(
+        &mut self,
+        tx: DataplaneTransaction,
+        desired_key: Option<String>,
+        block_list: Vec<(u8, [u8; 16])>,
+    ) {
         let key = super::translate::content_key(&tx);
         // Folded fallback ONLY when the Pending carried no frame key.
         self.desired_key = Some(desired_key.unwrap_or_else(|| key.clone()));
         self.key = Some(key);
         self.tx = Some(tx);
+        self.block_list = Some(block_list);
         self.provenance = Some(BaseProvenance::AckFold);
+    }
+
+    /// Issue #339 U3: the block list the bridge is believed to have installed
+    /// (`None` = unknown ⇒ the publisher re-asserts the configured list).
+    pub fn block_list(&self) -> Option<&[(u8, [u8; 16])]> {
+        self.block_list.as_deref()
     }
 
     /// Four-fix item 1 (`docs/pre_beta_four_fixes_card.md` §1, driver ruling
@@ -678,6 +752,7 @@ mod tests {
             schema_version: Some(2),
             apply_mode: Default::default(),
             circuit_capacity: None,
+            blocked_prefixes: Vec::new(),
         }
     }
 
@@ -695,7 +770,7 @@ mod tests {
         assert!(applied.key().is_none());
 
         let world = tx("g1", &["c1"]);
-        applied.fold_ack(world.clone());
+        applied.fold_ack_with_desired(world.clone(), None, Vec::new());
         assert_eq!(applied.provenance(), Some(BaseProvenance::AckFold));
         assert_eq!(applied.key(), Some(seam_key(&world).as_str()));
         assert_eq!(applied.tx().map(|t| t.generation.as_str()), Some("g1"));
@@ -707,7 +782,7 @@ mod tests {
     #[test]
     fn report_overrides_a_diverging_fold_and_is_surfaced() {
         let mut applied = AppliedState::default();
-        applied.fold_ack(tx("g-fold", &["c1"]));
+        applied.fold_ack_with_desired(tx("g-fold", &["c1"]), None, Vec::new());
         // The report disagrees (a different world).
         let report = tx("g-report", &["c1", "c2"]);
         assert!(
@@ -735,7 +810,7 @@ mod tests {
         );
 
         let folded_key = crate::bridge_broker::translate::content_key(&folded);
-        applied.fold_ack_with_desired(folded.clone(), Some(desired_key.clone()));
+        applied.fold_ack_with_desired(folded.clone(), Some(desired_key.clone()), Vec::new());
         assert_eq!(applied.provenance(), Some(BaseProvenance::AckFold));
         assert_eq!(
             applied.key(),
@@ -775,7 +850,7 @@ mod tests {
         let folded = tx("first", &["c1"]);
         let desired = tx("first", &["c1", "c2"]);
         let desired_key = seam_key(&desired);
-        applied.fold_ack_with_desired(folded.clone(), Some(desired_key.clone()));
+        applied.fold_ack_with_desired(folded.clone(), Some(desired_key.clone()), Vec::new());
         assert!(!applied.diverged(), "the boot base is not a divergence");
 
         let reported = AppliedGeneration {
@@ -880,7 +955,7 @@ mod tests {
     fn agreeing_report_is_not_a_divergence() {
         let mut applied = AppliedState::default();
         let world = tx("g1", &["c1"]);
-        applied.fold_ack(world.clone());
+        applied.fold_ack_with_desired(world.clone(), None, Vec::new());
         assert!(
             !adopt_of(&mut applied, world),
             "an agreeing report is a no-op reconcile"
@@ -1012,6 +1087,10 @@ mod tests {
                 applied.slot_owners().is_empty(),
                 "no slot-indexed owner vector for {slot_order:?}/{owners:?}"
             );
+            assert!(
+                applied.slot_circuits().is_empty(),
+                "no slot-indexed circuit table for {slot_order:?}/{owners:?}"
+            );
         }
 
         // MUST 2 (v4 review): a pre-MUST-2 report with a dense name/owner
@@ -1036,9 +1115,13 @@ mod tests {
             applied.slot_owners().is_empty(),
             "a missing slot_numbers table is never indexed by dense position"
         );
+        assert!(
+            applied.slot_circuits().is_empty(),
+            "a missing slot_numbers table never yields a slot->circuit guess"
+        );
 
-        // The consistent case builds BOTH: index 0 is the reserved
-        // best-effort sentinel and slots come from the reported numbers.
+        // The consistent case builds ALL THREE: index 0 is the reserved
+        // best-effort sentinel and slots come from the reported slot indices.
         let world = tx("g", &["c1", "c2"]);
         let key = seam_key(&world);
         let mut applied = AppliedState::default();
@@ -1056,6 +1139,10 @@ mod tests {
         );
         assert_eq!(applied.owners().get("c1"), Some(&5));
         assert_eq!(applied.slot_owners(), &[u16::MAX, 5, 7]);
+        assert_eq!(
+            applied.slot_circuits(),
+            &[None, Some("c1".to_string()), Some("c2".to_string())]
+        );
     }
 
     /// MUST 2 (v4 review): a slot hole after a remove must not shift the
@@ -1089,6 +1176,170 @@ mod tests {
         assert_eq!(applied.slot_owners()[2], u16::MAX, "the hole is not c3");
         assert_eq!(applied.slot_owners()[3], 6, "c3 stays on slot 3");
         assert_eq!(applied.slot_owners()[4], 7, "the tail is addressable");
+        assert_eq!(applied.circuit_of_slot(0), None, "reserved best-effort");
+        assert_eq!(applied.circuit_of_slot(1), Some("c1"));
+        assert_eq!(applied.circuit_of_slot(2), None, "the hole has no circuit");
+        assert_eq!(applied.circuit_of_slot(3), Some("c3"));
+        assert_eq!(applied.circuit_of_slot(4), Some("c4"));
+        assert_eq!(applied.circuit_of_slot(5), None, "past the highest slot");
+    }
+
+    /// `lqos-74t.219`: a churned slot table must fail CLOSED. Slots are the
+    /// actual slot-table indices, never ownership-row numerics: a dead/reused
+    /// numeric and a hole that collides with another circuit's live numeric
+    /// resolve to `None` (the analytics row is dropped), never to a neighbour.
+    #[test]
+    fn churned_slot_table_fails_closed_and_never_mislabels_by_numeric() {
+        // A consistent report whose slots are [1, 3]: slot 2 is a hole and
+        // happens to collide with another circuit's live numeric id.
+        let world = tx("churn", &["c1", "c3"]);
+        let key = seam_key(&world);
+        let mut applied = AppliedState::default();
+        applied.adopt(
+            AppliedGeneration {
+                generation: "churn".to_string(),
+                content_key: key,
+                desired_world_content_key: None,
+                slot_order: Some(vec!["c1".to_string(), "c3".to_string()]),
+                owners: Some(vec![4, 6]),
+                slot_numbers: Some(vec![1, 3]),
+            },
+            world,
+            None,
+        );
+        assert_eq!(applied.circuit_of_slot(1), Some("c1"));
+        assert_eq!(
+            applied.circuit_of_slot(2),
+            None,
+            "a hole colliding with another circuit's live numeric must not resolve"
+        );
+        assert_eq!(applied.circuit_of_slot(3), Some("c3"));
+        assert_eq!(
+            applied.circuit_of_slot(5),
+            None,
+            "a dead/reused numeric outside the slot table must not resolve"
+        );
+
+        // A duplicate/zero/non-increasing slot vector is rejected WHOLE: no
+        // numeric or dense-position fallback is ever attempted.
+        for bad_slots in [
+            vec![1u64, 1],
+            vec![0u64, 2],
+            vec![3u64, 2],
+            vec![1u64, u64::MAX],
+        ] {
+            let world = tx("churn-bad", &["c1", "c3"]);
+            let key = seam_key(&world);
+            let mut rejected = AppliedState::default();
+            rejected.adopt(
+                AppliedGeneration {
+                    generation: "churn-bad".to_string(),
+                    content_key: key,
+                    desired_world_content_key: None,
+                    slot_order: Some(vec!["c1".to_string(), "c3".to_string()]),
+                    owners: Some(vec![4, 6]),
+                    slot_numbers: Some(bad_slots.clone()),
+                },
+                world,
+                None,
+            );
+            assert!(
+                rejected.slot_circuits().is_empty(),
+                "an inconsistent slot table ({bad_slots:?}) must not build a join table"
+            );
+            assert!(rejected.slot_owners().is_empty());
+            assert_eq!(rejected.circuit_of_slot(1), None);
+        }
+
+        // A length mismatch between the names and slots is rejected whole too.
+        let world = tx("churn-short", &["c1", "c3"]);
+        let key = seam_key(&world);
+        let mut short = AppliedState::default();
+        short.adopt(
+            AppliedGeneration {
+                generation: "churn-short".to_string(),
+                content_key: key,
+                desired_world_content_key: None,
+                slot_order: Some(vec!["c1".to_string(), "c3".to_string()]),
+                owners: Some(vec![4, 6]),
+                slot_numbers: Some(vec![1]),
+            },
+            world,
+            None,
+        );
+        assert!(short.slot_circuits().is_empty());
+        assert!(short.slot_owners().is_empty());
+    }
+
+    /// `lqos-74t.219`: a re-attach reset drops the slot->circuit table with the
+    /// rest of the applied belief (the analytics join then fails closed until
+    /// the next consistent report).
+    #[test]
+    fn reset_clears_the_slot_circuit_table() {
+        let world = tx("reset-slots", &["c1"]);
+        let key = seam_key(&world);
+        let mut applied = AppliedState::default();
+        applied.adopt(
+            AppliedGeneration {
+                generation: "reset-slots".to_string(),
+                content_key: key,
+                desired_world_content_key: None,
+                slot_order: Some(vec!["c1".to_string()]),
+                owners: Some(vec![3]),
+                slot_numbers: Some(vec![7]),
+            },
+            world,
+            None,
+        );
+        assert_eq!(applied.circuit_of_slot(7), Some("c1"));
+        applied.reset();
+        assert!(applied.slot_circuits().is_empty());
+        assert_eq!(applied.circuit_of_slot(7), None);
+    }
+
+    /// `lqos-74t.219` plumbing: the analytics reader consumes the broker's
+    /// published snapshot, not the `AppliedState` directly. Publish a
+    /// consistent report, resolve a live slot and a hole, then clear on the
+    /// re-attach path. This is the test that would have caught a forgotten
+    /// static/publish/clear and the bead's exact empty-table symptom.
+    #[test]
+    fn publish_and_clear_the_slot_circuit_table_for_the_join() {
+        static PLUMBING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = PLUMBING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        let world = tx("slot-plumbing", &["unit-1000", "unit-1001"]);
+        let key = seam_key(&world);
+        let mut applied = AppliedState::default();
+        applied.adopt(
+            AppliedGeneration {
+                generation: "slot-plumbing".to_string(),
+                content_key: key,
+                desired_world_content_key: None,
+                slot_order: Some(vec!["unit-1000".to_string(), "unit-1001".to_string()]),
+                owners: Some(vec![0, 1]),
+                slot_numbers: Some(vec![1, 2]),
+            },
+            world,
+            None,
+        );
+
+        super::super::publish_cpu_workers_snapshot(&applied, None);
+        let published = super::super::applied_slot_circuits_snapshot();
+        assert_eq!(
+            published.get(1).and_then(|slot| slot.as_deref()),
+            Some("unit-1000")
+        );
+        assert_eq!(
+            published.get(2).and_then(|slot| slot.as_deref()),
+            Some("unit-1001")
+        );
+        assert_eq!(published.get(3), None, "the table stops at the highest slot");
+
+        super::super::clear_cpu_workers_snapshot();
+        assert!(
+            super::super::applied_slot_circuits_snapshot().is_empty(),
+            "a re-attach clears the join's table"
+        );
     }
 
     /// MUST 2 (v4 review): the field's 2,028-circuit world with one removed
@@ -1165,14 +1416,14 @@ mod tests {
     fn the_typed_adopt_is_explicit_and_cannot_diverge() {
         // (a) a fold alone is INTERIM (optimistic) — never the `Report` truth.
         let mut applied = AppliedState::default();
-        applied.fold_ack(tx("g1", &["c1"]));
+        applied.fold_ack_with_desired(tx("g1", &["c1"]), None, Vec::new());
         assert_eq!(applied.provenance(), Some(BaseProvenance::AckFold));
         // (b) the SAME world comes back in a report => confirmed, no divergence.
         assert!(!adopt_of(&mut applied, tx("g1", &["c1"])));
         assert_eq!(applied.provenance(), Some(BaseProvenance::Report));
         assert!(!applied.diverged());
         // (c) a report that DISAGREES wins + is surfaced.
-        applied.fold_ack(tx("g2", &["c1"]));
+        applied.fold_ack_with_desired(tx("g2", &["c1"]), None, Vec::new());
         assert!(adopt_of(&mut applied, tx("g2", &["c1", "c2"])));
         assert!(applied.diverged());
         // (d) a restart RESETS the base; the next report re-adopts (no stale base).

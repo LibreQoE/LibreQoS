@@ -2,15 +2,20 @@
 //! AP-polling page.
 //!
 //! The data comes from [`crate::ap_polling_state`], which the poller task
-//! updates after each sweep. This module only shapes a snapshot into JSON:
-//! no polling, no config writes, and no shaping reads. Empty or unavailable
-//! is explicit (`state: "unavailable"`, null aggregates) and never a fake
-//! all-zero list — the same convention as the CPU & Workers surface.
+//! updates after each sweep. This module shapes a snapshot into the document
+//! the page reads: no polling, no config writes, and no shaping reads. Empty or
+//! unavailable is explicit (`state: "unavailable"`, null aggregates) and never
+//! a fake all-zero list — the same convention as the CPU & Workers surface.
+//!
+//! The document is the [`lqos_api::api::ApPollingResponse`] wire type, and this
+//! module is the only place that decides what it says. `/api/v3/ap_polling`
+//! serves the identical document through `ApiState::ap_polling`, so a state or
+//! reason rule changed here changes both surfaces at once.
 
 use axum::Json;
 use axum::http::{HeaderValue, header};
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
+use lqos_api::api::{ApPollingAggregate, ApPollingDevice, ApPollingResponse};
 
 use crate::ap_polling_state::{DeviceState, DeviceStatus, ServiceState, Snapshot};
 
@@ -19,7 +24,7 @@ use crate::ap_polling_state::{DeviceState, DeviceStatus, ServiceState, Snapshot}
 /// skips, and the four states always sum to `devices_total` after a sweep.
 /// `stations_total` sums only devices whose latest poll succeeded: a failing
 /// device's retained station count is stale and must not look current.
-fn aggregate(devices: &[DeviceStatus]) -> Value {
+fn aggregate(devices: &[DeviceStatus]) -> ApPollingAggregate {
     let mut ok = 0u64;
     let mut failing = 0u64;
     let mut observing = 0u64;
@@ -38,33 +43,35 @@ fn aggregate(devices: &[DeviceStatus]) -> Value {
             DeviceState::NotPolled(_) => not_polled += 1,
         }
     }
-    json!({
-        "devices_total": devices.len(),
-        "ok": ok,
-        "failing": failing,
-        "observing": observing,
-        "not_polled": not_polled,
-        "stations_total": stations_total,
-    })
+    ApPollingAggregate {
+        devices_total: devices.len() as u64,
+        ok,
+        failing,
+        observing,
+        not_polled,
+        stations_total,
+    }
 }
 
-fn device_row(device: &DeviceStatus) -> Value {
-    json!({
-        "node_id": device.node_id,
-        "model": device.model,
-        "mgmt_ip": device.mgmt_ip.map(|ip| ip.to_string()),
-        "capacity_mbps": device.capacity_mbps,
-        "capacity_source": device.capacity_source,
-        "station_count": device.station_count,
-        "crm_pinned_count": device.crm_pinned_count,
-        "drift_delta": device.drift_delta,
-        "last_poll": device.last_poll,
-        "last_ok": device.last_ok,
-        "consecutive_failures": device.consecutive_failures,
-        "adapter_id": device.adapter_id,
-        "not_polled_reason": device.not_polled_reason.map(|reason| reason.as_str()),
-        "state": device.state().as_str(),
-    })
+fn device_row(device: &DeviceStatus) -> ApPollingDevice {
+    ApPollingDevice {
+        node_id: device.node_id.clone(),
+        model: device.model.clone(),
+        mgmt_ip: device.mgmt_ip.map(|ip| ip.to_string()),
+        capacity_mbps: device.capacity_mbps,
+        capacity_source: device.capacity_source.clone(),
+        station_count: device.station_count,
+        crm_pinned_count: device.crm_pinned_count,
+        drift_delta: device.drift_delta,
+        last_poll: device.last_poll,
+        last_ok: device.last_ok,
+        consecutive_failures: device.consecutive_failures,
+        adapter_id: device.adapter_id.clone(),
+        not_polled_reason: device
+            .not_polled_reason
+            .map(|reason| reason.as_str().to_string()),
+        state: device.state().as_str().to_string(),
+    }
 }
 
 /// Explicit unavailable: no device list and no aggregate, never zeros.
@@ -73,21 +80,21 @@ fn unavailable(
     service_state: Option<&str>,
     interval_s: Option<u64>,
     failures_before_alert: Option<u32>,
-) -> Value {
-    json!({
-        "state": "unavailable",
-        "unavailable_reasons": [reason],
-        "service_state": service_state,
-        "interval_s": interval_s,
-        "failures_before_alert": failures_before_alert,
-        "last_sweep_at": Value::Null,
-        "devices": Value::Null,
-        "aggregate": Value::Null,
-    })
+) -> ApPollingResponse {
+    ApPollingResponse {
+        state: "unavailable".to_string(),
+        unavailable_reasons: vec![reason.to_string()],
+        service_state: service_state.map(str::to_string),
+        interval_s,
+        failures_before_alert,
+        last_sweep_at: None,
+        devices: None,
+        aggregate: None,
+    }
 }
 
 /// Build the exact endpoint document from a snapshot (pure; unit-testable).
-pub(crate) fn assemble_ap_polling(snapshot: Option<Snapshot>) -> Value {
+pub(crate) fn assemble_ap_polling(snapshot: Option<Snapshot>) -> ApPollingResponse {
     let Some(snapshot) = snapshot else {
         return unavailable("ap_polling_not_started", None, None, None);
     };
@@ -110,34 +117,39 @@ pub(crate) fn assemble_ap_polling(snapshot: Option<Snapshot>) -> Value {
         return unavailable(reason, Some(service), interval, threshold);
     };
 
-    let mut reasons: Vec<&str> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
     if snapshot.service == ServiceState::Stopped {
-        reasons.push("ap_polling_stopped");
+        reasons.push("ap_polling_stopped".to_string());
     }
-    let devices: Vec<Value> = snapshot.devices.iter().map(device_row).collect();
+    let devices: Vec<ApPollingDevice> = snapshot.devices.iter().map(device_row).collect();
     let aggregate = aggregate(&snapshot.devices);
-    let any_failing = aggregate["failing"].as_u64().unwrap_or(0) > 0;
-    if any_failing {
-        reasons.push("devices_failing");
+    if aggregate.failing > 0 {
+        reasons.push("devices_failing".to_string());
     }
     let state = if reasons.is_empty() { "ok" } else { "partial" };
 
-    json!({
-        "state": state,
-        "unavailable_reasons": reasons,
-        "service_state": service,
-        "interval_s": interval,
-        "failures_before_alert": threshold,
-        "last_sweep_at": last_sweep_at,
-        "devices": devices,
-        "aggregate": aggregate,
-    })
+    ApPollingResponse {
+        state: state.to_string(),
+        unavailable_reasons: reasons,
+        service_state: Some(service.to_string()),
+        interval_s: interval,
+        failures_before_alert: threshold,
+        last_sweep_at: Some(last_sweep_at),
+        devices: Some(devices),
+        aggregate: Some(aggregate),
+    }
+}
+
+/// The current document, for a caller that hands the daemon's status to
+/// another surface (`/api/v3/ap_polling` through `ApiState::ap_polling`).
+pub(crate) fn snapshot_section() -> ApPollingResponse {
+    assemble_ap_polling(crate::ap_polling_state::snapshot())
 }
 
 /// `GET /local-api/ap-polling`: read one snapshot and serialize it. Same-origin
 /// only; the node-manager `auth_layer` is the session gate.
 pub async fn get_ap_polling() -> Response {
-    let body = assemble_ap_polling(crate::ap_polling_state::snapshot());
+    let body = snapshot_section();
     let mut response = Json(body).into_response();
     response
         .headers_mut()
@@ -148,7 +160,15 @@ pub async fn get_ap_polling() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Value;
     use std::collections::BTreeSet;
+
+    /// The wire document for one assembly: the tests assert the JSON the page
+    /// receives, not only the typed values behind it.
+    fn assembled(snapshot: Option<Snapshot>) -> Value {
+        serde_json::to_value(assemble_ap_polling(snapshot))
+            .expect("the AP-polling document must serialise")
+    }
 
     fn device(node_id: &str, state: DeviceState) -> DeviceStatus {
         let (last_poll, last_ok, consecutive_failures, station_count) = match state {
@@ -191,7 +211,7 @@ mod tests {
 
     #[test]
     fn populated_store_exposes_every_required_field() {
-        let assembly = assemble_ap_polling(Some(snapshot(
+        let assembly = assembled(Some(snapshot(
             ServiceState::Running,
             vec![
                 device("node-ap-1", DeviceState::Ok),
@@ -272,7 +292,7 @@ mod tests {
             "node-supplied",
             DeviceState::NotPolled(crate::ap_polling_state::NotPolledReason::IntegrationCapacity),
         );
-        let assembly = assemble_ap_polling(Some(snapshot(
+        let assembly = assembled(Some(snapshot(
             ServiceState::Running,
             vec![
                 device("node-ok", DeviceState::Ok),
@@ -282,6 +302,23 @@ mod tests {
             ],
         )));
         let aggregate = &assembly["aggregate"];
+        let aggregate_keys: BTreeSet<&str> = aggregate
+            .as_object()
+            .expect("aggregate object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let expected_aggregate: BTreeSet<&str> = [
+            "devices_total",
+            "ok",
+            "failing",
+            "observing",
+            "not_polled",
+            "stations_total",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(aggregate_keys, expected_aggregate);
         assert_eq!(aggregate["devices_total"].as_u64(), Some(4));
         assert_eq!(aggregate["ok"].as_u64(), Some(1));
         assert_eq!(aggregate["failing"].as_u64(), Some(1));
@@ -298,11 +335,19 @@ mod tests {
             assembly["devices"][3]["not_polled_reason"].as_str(),
             Some("integration_capacity")
         );
+        // The failing row is the only reason this running sweep is partial, and
+        // the sweep time reaches the document (the page displays it).
+        assert_eq!(
+            assembly["unavailable_reasons"],
+            serde_json::json!(["devices_failing"]),
+            "a running sweep with a failing device reports exactly that reason"
+        );
+        assert_eq!(assembly["last_sweep_at"].as_u64(), Some(1_000));
     }
 
     #[test]
     fn not_polled_alone_is_not_partial() {
-        let assembly = assemble_ap_polling(Some(snapshot(
+        let assembly = assembled(Some(snapshot(
             ServiceState::Running,
             vec![device(
                 "node-supplied",
@@ -312,13 +357,18 @@ mod tests {
             )],
         )));
         assert_eq!(assembly["state"].as_str(), Some("ok"));
-        assert!(assembly["unavailable_reasons"].as_array().unwrap().is_empty());
+        assert!(
+            assembly["unavailable_reasons"]
+                .as_array()
+                .expect("unavailable_reasons is an array")
+                .is_empty()
+        );
         assert_eq!(assembly["aggregate"]["not_polled"].as_u64(), Some(1));
     }
 
     #[test]
     fn empty_store_is_explicitly_unavailable_never_zeros() {
-        let assembly = assemble_ap_polling(None);
+        let assembly = assembled(None);
         assert_eq!(assembly["state"].as_str(), Some("unavailable"));
         assert_eq!(
             assembly["unavailable_reasons"][0].as_str(),
@@ -332,9 +382,50 @@ mod tests {
         assert!(!assembly.to_string().contains("\"devices_total\":0"));
     }
 
+    /// Unavailable documents serialize to the same key set the previous
+    /// `serde_json::Value` assembly emitted: every key is present, and the
+    /// absent sections are `null` rather than omitted.
+    #[test]
+    fn unavailable_documents_keep_every_previous_key_as_null() {
+        let expected: BTreeSet<&str> = [
+            "state",
+            "unavailable_reasons",
+            "service_state",
+            "interval_s",
+            "failures_before_alert",
+            "last_sweep_at",
+            "devices",
+            "aggregate",
+        ]
+        .into_iter()
+        .collect();
+
+        for assembly in [
+            assembled(None),
+            assembled(Some(Snapshot {
+                service: ServiceState::Disabled,
+                interval_s: 300,
+                failures_before_alert: 3,
+                last_sweep_at: None,
+                devices: Vec::new(),
+            })),
+        ] {
+            let keys: BTreeSet<&str> = assembly
+                .as_object()
+                .expect("object")
+                .keys()
+                .map(String::as_str)
+                .collect();
+            assert_eq!(keys, expected);
+            assert!(assembly["last_sweep_at"].is_null());
+            assert!(assembly["devices"].is_null());
+            assert!(assembly["aggregate"].is_null());
+        }
+    }
+
     #[test]
     fn disabled_poller_is_explicitly_unavailable() {
-        let assembly = assemble_ap_polling(Some(Snapshot {
+        let assembly = assembled(Some(Snapshot {
             service: ServiceState::Disabled,
             interval_s: 300,
             failures_before_alert: 3,
@@ -354,7 +445,7 @@ mod tests {
 
     #[test]
     fn running_without_a_sweep_is_pending_not_empty() {
-        let assembly = assemble_ap_polling(Some(Snapshot {
+        let assembly = assembled(Some(Snapshot {
             service: ServiceState::Running,
             interval_s: 300,
             failures_before_alert: 3,
@@ -371,7 +462,7 @@ mod tests {
 
     #[test]
     fn a_completed_sweep_over_an_empty_topology_reports_real_zeros() {
-        let assembly = assemble_ap_polling(Some(snapshot(ServiceState::Running, Vec::new())));
+        let assembly = assembled(Some(snapshot(ServiceState::Running, Vec::new())));
         assert_eq!(assembly["state"].as_str(), Some("ok"));
         assert_eq!(assembly["devices"].as_array().map(Vec::len), Some(0));
         assert_eq!(assembly["aggregate"]["devices_total"].as_u64(), Some(0));
@@ -379,7 +470,7 @@ mod tests {
 
     #[test]
     fn a_stopped_task_keeps_the_last_sweep_but_says_so() {
-        let assembly = assemble_ap_polling(Some(snapshot(
+        let assembly = assembled(Some(snapshot(
             ServiceState::Stopped,
             vec![device("node-ap-1", DeviceState::Ok)],
         )));
@@ -393,6 +484,23 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_task_with_a_failing_device_reports_both_reasons_in_order() {
+        let assembly = assembled(Some(snapshot(
+            ServiceState::Stopped,
+            vec![device("node-bad", DeviceState::Failing)],
+        )));
+        assert_eq!(assembly["state"].as_str(), Some("partial"));
+        assert_eq!(
+            assembly["unavailable_reasons"],
+            serde_json::json!(["ap_polling_stopped", "devices_failing"]),
+            "the lifecycle reason comes before the device reason"
+        );
+        assert_eq!(assembly["service_state"].as_str(), Some("stopped"));
+        assert_eq!(assembly["aggregate"]["failing"].as_u64(), Some(1));
+        assert_eq!(assembly["last_sweep_at"].as_u64(), Some(1_000));
+    }
+
+    #[test]
     fn unknown_capacity_is_null_not_zero() {
         let mut unknown = device("node-ap-1", DeviceState::Ok);
         unknown.capacity_mbps = None;
@@ -401,7 +509,7 @@ mod tests {
         unknown.crm_pinned_count = None;
         unknown.drift_delta = None;
         unknown.adapter_id = None;
-        let assembly = assemble_ap_polling(Some(snapshot(ServiceState::Running, vec![unknown])));
+        let assembly = assembled(Some(snapshot(ServiceState::Running, vec![unknown])));
         let row = &assembly["devices"][0];
         assert!(row["capacity_mbps"].is_null());
         assert!(row["capacity_source"].is_null());

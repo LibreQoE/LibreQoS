@@ -137,6 +137,33 @@ pub(crate) fn drops_text(
         .unwrap_or_default()
 }
 
+fn describe_reject_reason(
+    reason: Option<lqos_dataplane_types::wire::RejectReason>,
+) -> &'static str {
+    use lqos_dataplane_types::wire::RejectReason;
+    match reason {
+        Some(RejectReason::MultiAdd) => "multiple circuits added at once",
+        Some(RejectReason::MultiMove) => "multiple sites or circuits moved at once",
+        Some(RejectReason::MultiRemove) => "multiple circuits removed at once",
+        Some(RejectReason::MultiRetire) => "multiple sites retired at once",
+        Some(RejectReason::MixedOps) => "mixed adds, moves, and removals in one update",
+        Some(RejectReason::RetireWithCircuits) => "site still has active circuits under it",
+        Some(RejectReason::SpanChanging) => "move crosses shaper worker cores",
+        Some(RejectReason::NewSiteNoAdd) => "new site has no circuits assigned yet",
+        Some(RejectReason::NotInPlacementMode) => "shaper placement map is not loaded yet",
+        Some(RejectReason::BaselineDeclined) => "full topology reload declined outside rebuild path",
+        Some(RejectReason::ShellCreateNonUpsert) => "unexpected site creation payload",
+        Some(RejectReason::LpmPrepare) => "IP routing table update could not be prepared",
+        Some(RejectReason::MalformedJson) => "topology update could not be parsed",
+        Some(RejectReason::InvalidFrame) => "corrupted control message frame",
+        Some(RejectReason::ReservedRoot) => "reserved name \"root\" used as a site or circuit ID",
+        Some(RejectReason::VersionMismatch) => "topology schema version mismatch",
+        Some(RejectReason::BatchEnvelope) => "incomplete multi-part topology update",
+        Some(RejectReason::ObserveMode) => "shaper is running in Observe Mode",
+        Some(RejectReason::None) | Some(RejectReason::Other) | None => "unspecified reason",
+    }
+}
+
 pub(crate) fn surface(
     outcome: PublishOutcome,
     generation: &str,
@@ -145,64 +172,45 @@ pub(crate) fn surface(
     identity: &str,
     drops: Option<(lqos_dataplane_types::wire::AckDropsKind, u32)>,
 ) {
-    let reason_txt = reason
-        .map(|r| format!("{r:?}"))
-        .unwrap_or_else(|| "unknown".to_string());
+    let reason_txt = describe_reject_reason(reason);
     let id_txt = if identity.is_empty() {
         String::new()
     } else {
-        format!(" at {identity}")
+        format!(" ({identity})")
     };
-    // `lqos-zxc.6`: the ack DECLARES the drop source/timing. `ACK_DROPS_UNKNOWN`
-    // renders as "predicted (unmeasured)" (PIN-1: never a silent 0); a real count
-    // renders as "N (predicted|observed)".
     let drops_txt = drops_text(drops);
     let (code, severity, message) = match outcome {
         PublishOutcome::Applied => return,
         PublishOutcome::AttemptExhausted => (
             "BRIDGE_PUBLISH_ATTEMPT_EXHAUSTED",
             UrgentSeverity::Warning,
-            format!(
-                "Bridge publish of generation {generation} exhausted its install attempts \
-                 (not applied; dataplane unchanged). Retrying; if this persists, check \
-                 bridge load and the bridge log."
-            ),
+            "The shaper was too busy to apply the latest topology update after several tries, so \
+             previous shaping rules remain active. LibreQoS will retry automatically; if this \
+             continues, check CPU load and the libreqos-bridge log."
+                .to_string(),
         ),
         PublishOutcome::ObserveMode => (
             "BRIDGE_PUBLISH_REJECTED_OBSERVE_MODE",
             UrgentSeverity::Warning,
-            format!(
-                "Bridge is running queue_mode=observe (the on/off A/B posture) and \
-                 rejected generation {generation}: no shaping state exists to apply. \
-                 Restart the bridge in shape mode to re-shape; this is not retried \
-                 automatically."
-            ),
+            "The shaper is running in Observe Mode, so shaping updates are not applied. Switch \
+             to Shape Mode and restart libreqos-bridge when you are ready to enforce shaping."
+                .to_string(),
         ),
         PublishOutcome::Rejected(name) => (
             "BRIDGE_PUBLISH_REJECTED",
             UrgentSeverity::Error,
             if name == STRUCTURAL_REJECT {
-                // L2 (`docs/control_plane_structural_convergence_card.md` §3): the
-                // world-freeze is GONE. A structural reject quarantines the one
-                // offending op; the rest of the world keeps applying. U1/W4: the
-                // typed reason + the offending identity name the op exactly.
-                // (Supersedes the R3 CAUSE-NEUTRAL copy: that was written when the
-                // ack carried NO reason; U1 now CARRIES the typed reason, so the
-                // copy is cause-ACCURATE — the reviewer `rev 4803`/`rev 4819`.)
                 format!(
-                    "Bridge refused generation {generation} with {name} [{reason_txt}{id_txt}]: \
-                     one site-layer change is not appliable yet (for example a multi-add, a \
-                     span-changing re-parent, or a retire whose circuits have not drained). \
-                     That single change is HELD (quarantined); rates and every unaffected \
-                     structural change keep applying, so no restart is needed. The held change \
-                     converges automatically once its cause clears (or on a bridge re-attach) — \
-                     see the Bridge page for the held op."
+                    "One topology change could not be applied live yet ({reason_txt}{id_txt}). \
+                     That single change is being held while rate updates and all other \
+                     subscriber changes continue applying normally — no restart is needed. It \
+                     will apply automatically once ready; see the Bridge status page for details."
                 )
             } else {
                 format!(
-                    "Bridge rejected generation {generation} with {name} [{reason_txt}{id_txt}] \
-                     (fence epoch {fence_epoch}). The dataplane keeps the last acknowledged \
-                     state. Fix the reported cause; the next config change re-emits."
+                    "The shaper could not apply the latest topology update ({reason_txt}{id_txt}), \
+                     so previous shaping rules remain active. Fix the reported issue and the next \
+                     topology refresh will apply automatically."
                 )
             },
         ),
@@ -210,16 +218,14 @@ pub(crate) fn surface(
             "BRIDGE_REBUILD_REQUIRED",
             UrgentSeverity::Warning,
             format!(
-                "Bridge reports generation {generation} needs a COLD REBUILD \
-                 [{reason_txt}{id_txt}]: the change is not delta-expressible (a \
-                 structural-invalid class) or it changes an owner set/span. The bridge is \
-                 rebuilding from the compiled desired — atomic at the fence, no live owner \
-                 change. The broker is NOT holding or fencing it; the world converges on the \
-                 post-rebuild report.{}",
+                "A topology change ({reason_txt}{id_txt}) requires rebuilding the shaping tree \
+                 across worker cores. The shaper is applying the rebuild automatically; shaping \
+                 resumes as soon as the rebuild completes.{}",
                 drops_txt
             ),
         ),
     };
+    let _ = fence_epoch;
     // A STRUCTURAL reject keys on ONE stable identity (see
     // `reject_dedupe_key`), so repeated refusals collapse to one operator item
     // and the apply path can clear it on heal (`clear_by_identity`).

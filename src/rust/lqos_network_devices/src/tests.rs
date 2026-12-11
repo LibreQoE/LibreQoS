@@ -1920,6 +1920,215 @@ fn a_failed_store_load_blocks_membership_writes_until_a_load_succeeds() {
     note_dynamic_store_membership(DynamicStoreMembership::Unknown);
 }
 
+/// #347: an explicitly disabled feature must not resurrect a previously
+/// populated store at startup. The startup publish is the resurrection path: a
+/// snapshot restored here is what reaches the bridge, the bus, and the UI.
+#[test]
+fn disabled_dynamic_circuits_publish_no_snapshot_and_keep_the_store() {
+    use crate::state::{DynamicStoreMembership, note_dynamic_store_membership};
+
+    let _guard = TEST_LOCK.lock();
+    // Entry AND teardown: `TEST_LOCK` does not poison, so a panic mid-test must
+    // not leave `Disabled` behind for every later write-path test.
+    note_dynamic_store_membership(DynamicStoreMembership::Unknown);
+
+    let (mut config, store_path, _checkpoint_path) =
+        isolated_dynamic_store_config("lqos-network-devices-disabled-store");
+    let stale = dynamic_row("stale-circuit", Ipv4Addr::new(10, 93, 0, 1));
+    write_store(&store_path, vec![stale.clone()]);
+    let store_before = std::fs::read_to_string(&store_path).expect("the store reads");
+
+    // A snapshot this process already published is replaced, not kept.
+    crate::state::publish_dynamic_circuits_snapshot(vec![stale]);
+
+    config.dynamic_circuits = Some(lqos_config::DynamicCircuitsConfig {
+        enabled: false,
+        ..lqos_config::DynamicCircuitsConfig::default()
+    });
+    crate::actor::reload_dynamic_circuits_inner(&config, "test")
+        .expect("a disabled feature is not a load failure");
+    assert!(
+        crate::state::dynamic_circuits_snapshot().is_empty(),
+        "a disabled feature publishes no dynamic circuit"
+    );
+    assert_eq!(
+        crate::state::dynamic_store_membership(),
+        DynamicStoreMembership::Disabled,
+        "a disabled feature claims no membership, so membership writes stay refused"
+    );
+
+    // The refused write is the destructive path: without the guard this upsert
+    // persists the EMPTY snapshot over the store.
+    let refused = crate::actor::upsert_dynamic_circuit_inner(
+        &config,
+        radius_plan_for_test("10.93.0.9", 100.0f32),
+    )
+    .expect_err("a membership write must be refused while the feature is disabled");
+    assert!(
+        format!("{refused:#}").contains("started with dynamic circuits disabled in config"),
+        "the refusal must say this process holds no membership: {refused:#}"
+    );
+    assert!(
+        format!("{refused:#}").contains("restart lqosd"),
+        "the refusal must name the remedy: {refused:#}"
+    );
+    assert!(
+        format!("{refused:#}").contains("retire the rows it has published"),
+        "the refusal must name the consequence of a live re-enable: {refused:#}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_path).expect("the store still exists"),
+        store_before,
+        "neither the disabled gate nor a refused write rewrites the store"
+    );
+
+    // Boundary 1: enabling the feature loads the same store again.
+    config
+        .dynamic_circuits
+        .as_mut()
+        .expect("the test config carries the section")
+        .enabled = true;
+    crate::actor::reload_dynamic_circuits_inner(&config, "test").expect("an enabled store loads");
+    assert_eq!(
+        crate::state::dynamic_circuits_snapshot().len(),
+        1,
+        "enabled = true must load the store"
+    );
+    assert_eq!(
+        crate::state::dynamic_store_membership(),
+        DynamicStoreMembership::Loaded,
+        "re-enabling restores the membership the disabled gate withheld"
+    );
+
+    // Boundary 2: an absent section keeps today's upgrade posture (the store is
+    // still consulted).
+    config.dynamic_circuits = None;
+    crate::actor::reload_dynamic_circuits_inner(&config, "test")
+        .expect("the historical posture loads the store");
+    assert_eq!(
+        crate::state::dynamic_circuits_snapshot().len(),
+        1,
+        "an absent [dynamic_circuits] section must behave exactly as before"
+    );
+
+    crate::state::publish_dynamic_circuits_snapshot(Vec::new());
+    note_dynamic_store_membership(DynamicStoreMembership::Unknown);
+}
+
+/// #347 repair: the prune skip is a two-operand disjunction — the config section
+/// is disabled OR this process STARTED disabled — so the test walks the operand
+/// matrix instead of asserting the disjunction once:
+///
+/// | config `enabled` | membership            | expected                          |
+/// | ---------------- | --------------------- | --------------------------------- |
+/// | `false`          | `Loaded` (live t→f)   | `Ok`, row survives, bytes same    |
+/// | `true`           | `Disabled` (live f→t) | `Ok`, row survives, bytes same    |
+/// | `true`           | `Loaded`              | `Ok`, row PRUNED, bytes changed   |
+///
+/// Each phase is the ONLY one that turns red for its own mutation: deleting the
+/// config clause breaks phase A, deleting `started_disabled` breaks phase B, and
+/// phase C proves the fixture really does expire rows so A and B cannot pass
+/// vacuously. The prune acts on the published SNAPSHOT and then persists it, so
+/// every phase restates both the snapshot and the store file, and each phase's
+/// preamble sets exactly the config flag + membership it asserts on.
+#[test]
+fn prune_skip_matches_the_config_and_membership_matrix() {
+    use crate::state::{DynamicStoreMembership, note_dynamic_store_membership};
+
+    let _guard = TEST_LOCK.lock();
+
+    let (mut config, store_path, _checkpoint_path) =
+        isolated_dynamic_store_config("lqos-network-devices-prune-matrix");
+    // Expired under the TTL below: a prune that runs drops it from the snapshot
+    // and persists the shortened membership.
+    let mut expired = dynamic_row("expired-circuit", Ipv4Addr::new(10, 96, 0, 1));
+    expired.last_seen_unix = 1;
+    write_store(&store_path, vec![expired.clone()]);
+    let store_before = std::fs::read_to_string(&store_path).expect("the store reads");
+
+    config.dynamic_circuits = Some(lqos_config::DynamicCircuitsConfig {
+        enabled: false,
+        ttl_seconds: 60,
+        ..lqos_config::DynamicCircuitsConfig::default()
+    });
+
+    // Phase A — live `true -> false`: the config now says disabled while the
+    // membership this process loaded at startup is intact. Only the config
+    // clause can skip here.
+    note_dynamic_store_membership(DynamicStoreMembership::Loaded);
+    crate::state::publish_dynamic_circuits_snapshot(vec![expired.clone()]);
+    crate::actor::prune_expired_dynamic_circuits_inner(&config)
+        .expect("a config-disabled feature returns before the membership guard");
+    assert_eq!(
+        crate::state::dynamic_circuits_snapshot().len(),
+        1,
+        "the expired row survives: a config-disabled prune never runs"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_path).expect("the store still exists"),
+        store_before,
+        "a config-disabled prune rewrites nothing"
+    );
+    assert_eq!(
+        crate::state::dynamic_store_membership(),
+        DynamicStoreMembership::Loaded,
+        "the config clause must not disturb a loaded membership"
+    );
+
+    // Phase B — live `false -> true`: config now reads enabled, while this
+    // process still started disabled. Only `started_disabled` can skip here;
+    // without it the guard refuses and the 60 s warn returns.
+    config
+        .dynamic_circuits
+        .as_mut()
+        .expect("the test config carries the section")
+        .enabled = true;
+    note_dynamic_store_membership(DynamicStoreMembership::Disabled);
+    crate::state::publish_dynamic_circuits_snapshot(vec![expired.clone()]);
+    crate::actor::prune_expired_dynamic_circuits_inner(&config)
+        .expect("a process that started disabled skips the prune for its lifetime");
+    assert_eq!(
+        crate::state::dynamic_circuits_snapshot().len(),
+        1,
+        "the live flip still prunes nothing: this process holds no membership"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&store_path).expect("the store still exists"),
+        store_before,
+        "the live flip rewrites nothing either"
+    );
+    assert_eq!(
+        crate::state::dynamic_store_membership(),
+        DynamicStoreMembership::Disabled,
+        "the skip must not promote a membership it never loaded"
+    );
+
+    // Phase C — positive control: enabled config AND a loaded membership. This
+    // is the prune that actually runs, so the fixture is provably able to expire
+    // the row the two phases above expect to survive.
+    note_dynamic_store_membership(DynamicStoreMembership::Loaded);
+    crate::state::publish_dynamic_circuits_snapshot(vec![expired]);
+    crate::actor::prune_expired_dynamic_circuits_inner(&config)
+        .expect("an enabled process that holds the membership prunes");
+    assert!(
+        crate::state::dynamic_circuits_snapshot().is_empty(),
+        "the expired row is gone from the snapshot"
+    );
+    assert_ne!(
+        std::fs::read_to_string(&store_path).expect("the store still exists"),
+        store_before,
+        "the prune persisted the shortened membership"
+    );
+    assert_eq!(
+        crate::state::dynamic_store_membership(),
+        DynamicStoreMembership::Loaded,
+        "a successful prune leaves the membership claim alone"
+    );
+
+    crate::state::publish_dynamic_circuits_snapshot(Vec::new());
+    note_dynamic_store_membership(DynamicStoreMembership::Unknown);
+}
+
 /// The promoted host of the integration test: unshaped, inside the catch-all.
 const PROMOTED_HOST: Ipv4Addr = Ipv4Addr::new(10, 92, 0, 7);
 /// The provisioned host of the integration test: inside the SAME catch-all.

@@ -1,5 +1,6 @@
 import {BaseDashlet} from "../lq_js_common/dashboard/base_dashlet";
 import {scaleNumber} from "../lq_js_common/helpers/scaling";
+import {metricCard, NO_VALUE} from "./executive_card";
 import {formatCount} from "./executive_heatmap_shared";
 import {t} from "../i18n/index.js";
 
@@ -99,19 +100,16 @@ export class ExecutiveSnapshotDashlet extends BaseDashlet {
             : value
                 ? `<span class="badge bg-success-subtle text-success exec-badge">${t("executive.snapshot.connected")}</span>`
                 : `<span class="badge bg-danger-subtle text-danger exec-badge">${t("executive.snapshot.offline")}</span>`;
-        return `
-            <div class="col">
-                <div class="executive-card h-100">
-                    <div class="d-flex align-items-center gap-3">
-                        <span class="exec-icon ${value ? "text-success" : "text-danger"}"><i class="fas fa-satellite-dish"></i></span>
-                        <div>
-                            <div class="text-secondary small">${t("config.lts.status.control_service")}</div>
-                            <div class="exec-metric-value text-secondary">${badge}</div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-        `;
+        // The same card frame the DNS status dashlet draws on this tab; the
+        // badge is this card's value, so it is passed into the frame instead of
+        // being written into an element the `outerHTML` return then discards.
+        const {col} = metricCard(
+            t("config.lts.status.control_service"),
+            "fa-satellite-dish",
+            value ? "text-success" : "text-danger",
+            badge,
+        );
+        return col.outerHTML;
     }
 
     groupCard(title, icon, accent, items, allowHtmlLabel = false, allowAlerts = false, statusBadge = "", footer = "") {
@@ -163,7 +161,7 @@ export class ExecutiveSnapshotDashlet extends BaseDashlet {
     }
 
     formatBps(bits) {
-        if (bits === undefined || bits === null || Number.isNaN(bits)) return "—";
+        if (bits === undefined || bits === null || Number.isNaN(bits)) return NO_VALUE;
         const scaled = scaleNumber(bits, 1);
         return `${scaled}bps`;
     }

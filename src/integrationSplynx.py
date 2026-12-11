@@ -67,6 +67,30 @@ def build_online_ip_maps(customersOnline):
 	return ipv4sForService, ipv6sForService
 
 
+SUSPENDED_CUSTOMER_STATUSES = {"blocked", "disabled"}
+
+
+def filter_services_for_shapeable_customers(allServices, customers):
+	"""
+	Drop services whose owning customer is blocked or disabled.
+
+	Splynx can leave an internet service at status 'active' when the customer
+	account is blocked. Such a service still carries its old IP, so it must not
+	take part in first-wins IP allocation.
+	"""
+	suspended_ids = {
+		customer.get("id")
+		for customer in customers
+		if str(customer.get("status") or "").strip().lower()
+		in SUSPENDED_CUSTOMER_STATUSES
+	}
+	kept = [
+		service for service in allServices
+		if service.get("customer_id") not in suspended_ids
+	]
+	return kept, len(allServices) - len(kept)
+
+
 def stable_splynx_device_id(service_id, equipment_id=None):
 	"""
 	Build a deterministic device ID for Splynx-generated shaped devices.
@@ -191,7 +215,7 @@ def supplement_existing_devices_with_online_ips(net, allServices, service_ids_ha
 						matched_via_supplementation += 1
 	return matched_via_supplementation
 
-def create_devices_from_online_for_unhandled_services(net, allServices, service_ids_handled, customersOnline, cust_id_to_name, downloadForTariffID, uploadForTariffID, allocated_ipv4s, allocated_ipv6s, parent_selector=None, device_by_service_id=None):
+def create_devices_from_online_for_unhandled_services(net, allServices, service_ids_handled, customersOnline, cust_id_to_name, downloadForTariffID, uploadForTariffID, allocated_ipv4s, allocated_ipv6s, parent_selector=None, device_by_service_id=None, downloadForServiceID=None, uploadForServiceID=None):
 	"""
 	For services that didn't produce devices via static IPs, create devices for those
 	with online IPs. Optionally select a parent node via parent_selector(serviceItem).
@@ -201,15 +225,34 @@ def create_devices_from_online_for_unhandled_services(net, allServices, service_
 	matched_via_alternate_method = 0
 	for service in allServices:
 		if service['id'] not in service_ids_handled and service.get('status') == 'active':
-			ipv4 = [ip for ip in ipv4sForService.get(service['id'], []) if ip and str(ip).strip()]
-			ipv6 = [ip for ip in ipv6sForService.get(service['id'], []) if ip and str(ip).strip()]
-			if not ipv4 and not ipv6:
-				continue
 			customer_id = service.get('customer_id', service['id'])
 			customer_name = cust_id_to_name.get(customer_id, str(customer_id))
-			# Speeds
-			service_download = downloadForTariffID[service['tariff_id']]
-			service_upload = uploadForTariffID[service['tariff_id']]
+			ipv4 = [
+				ip for ip in ipv4sForService.get(service['id'], [])
+				if ip and str(ip).strip() and ip not in allocated_ipv4s
+			]
+			ipv6 = [
+				ip for ip in ipv6sForService.get(service['id'], [])
+				if ip and str(ip).strip() and ip not in allocated_ipv6s
+			]
+			duplicate_ipv4 = [
+				ip for ip in ipv4sForService.get(service['id'], [])
+				if ip and str(ip).strip() and ip in allocated_ipv4s
+			]
+			duplicate_ipv6 = [
+				ip for ip in ipv6sForService.get(service['id'], [])
+				if ip and str(ip).strip() and ip in allocated_ipv6s
+			]
+			if duplicate_ipv4 or duplicate_ipv6:
+				print(
+					f"Client {customer_name} had duplicate online IP(s) "
+					f"{', '.join(duplicate_ipv4 + duplicate_ipv6)}. IP omitted."
+				)
+			if not ipv4 and not ipv6:
+				continue
+			# Speeds: a FUP/CAP-adjusted service override wins over the tariff.
+			service_download = serviceRate(service, downloadForServiceID, downloadForTariffID)
+			service_upload = serviceRate(service, uploadForServiceID, uploadForTariffID)
 			circuit_id = service['id']
 			# Determine parent for the client circuit (AP/Site) if selector provided
 			parent_id = None
@@ -241,6 +284,10 @@ def create_devices_from_online_for_unhandled_services(net, allServices, service_
 					ipv6=ipv6
 				)
 				net.addRawNode(device)
+				for ip in ipv4:
+					allocated_ipv4s[ip] = True
+				for ip in ipv6:
+					allocated_ipv6s[ip] = True
 				if device_by_service_id is not None:
 					device_by_service_id[service['id']] = device
 				service_ids_handled.append(service['id'])
@@ -313,6 +360,18 @@ def run_splynx_pipeline(strategy_name: str):
 		print("Fetching services from Splynx")
 		allServices = getAllServices(headers)
 
+	allServices, suspended_service_count = filter_services_for_shapeable_customers(
+		allServices, customers
+	)
+	if suspended_service_count:
+		print(
+			f"Excluded {suspended_service_count} service(s) owned by "
+			"blocked/disabled customers"
+		)
+
+	print("Fetching FUP compiler from Splynx")
+	fupByServiceID = getFupCompiler(headers)
+
 	print("Successfully fetched data from Splynx")
 	# Precompute access_device IDs from services to improve AP detection
 	for service in allServices:
@@ -321,6 +380,19 @@ def run_splynx_pipeline(strategy_name: str):
 			access_device_ids.add(ad)
 	# Build basic customer map
 	cust_id_to_name = {c['id']: c['name'] for c in customers}
+
+	# Build FUP/CAP-aware service rate overrides.
+	baseDownloadForTariffID, baseUploadForTariffID = buildBaseTariffRates(tariff)
+	downloadForServiceID, uploadForServiceID = buildFupRateOverrides(
+		allServices,
+		fupByServiceID,
+		baseDownloadForTariffID,
+		baseUploadForTariffID,
+	)
+	print(
+		f"FUP compiler rows: {len(fupByServiceID)} | service rate overrides: "
+		f"{len(downloadForServiceID)} down, {len(uploadForServiceID)} up"
+	)
 
 	# Build hardware maps for parent selection
 	hardware_name = {}
@@ -500,7 +572,9 @@ def run_splynx_pipeline(strategy_name: str):
 			if ipv4_list or ipv6_list:
 				parent_node_id = select_parent(serviceItem)
 				circuit_id = createClientAndDevice(
-					net, serviceItem, cust_id_to_name, downloadForTariffID, uploadForTariffID, parent_node_id, ipv4_list, ipv6_list
+					net, serviceItem, cust_id_to_name, downloadForTariffID, uploadForTariffID, parent_node_id, ipv4_list, ipv6_list,
+					downloadForServiceID=downloadForServiceID,
+					uploadForServiceID=uploadForServiceID,
 				)
 				service_ids_handled.append(serviceItem['id'])
 				# Last added node is the device
@@ -515,7 +589,9 @@ def run_splynx_pipeline(strategy_name: str):
 	matched_via_alternate_method = create_devices_from_online_for_unhandled_services(
 		net, allServices, service_ids_handled, customersOnline, cust_id_to_name,
 		downloadForTariffID, uploadForTariffID, allocated_ipv4s, allocated_ipv6s,
-		parent_selector=select_parent, device_by_service_id=device_by_service_id
+		parent_selector=select_parent, device_by_service_id=device_by_service_id,
+		downloadForServiceID=downloadForServiceID,
+		uploadForServiceID=uploadForServiceID,
 	)
 
 	# Counters
@@ -574,6 +650,97 @@ def getTariffs(headers):
 		print("Error, bad data returned from Splynx:")
 		print(data)
 	return (data, downloadForTariffID, uploadForTariffID)
+
+def buildBaseTariffRates(tariffs):
+	"""
+	Return raw tariff plan rates in Kbps, keyed by tariff ID.
+	"""
+	downloadForTariffID = {}
+	uploadForTariffID = {}
+	for tariff in tariffs:
+		try:
+			downloadForTariffID[tariff['id']] = float(tariff['speed_download'])
+			uploadForTariffID[tariff['id']] = float(tariff['speed_upload'])
+		except (KeyError, TypeError, ValueError):
+			continue
+	return downloadForTariffID, uploadForTariffID
+
+def getFupCompiler(headers):
+	"""
+	Retrieve Splynx FUP compiler rows keyed by service ID.
+
+	`current_download_speed` and `current_upload_speed` are the effective rates
+	after Splynx applies, in priority order, overrides, CAP top-ups, FUP rules
+	and the base tariff. They are reported in Kbps. Contract:
+	https://api-doc.splynx.com/release-6.0.json (FUPCompilerResponse).
+	"""
+	try:
+		data = splynx_request("admin/fup/compiler", headers)
+	except Exception as e:
+		print(f"Warning: unable to fetch Splynx FUP compiler; FUP rates will not be applied: {e}")
+		return {}
+	if not isinstance(data, list):
+		print("Warning: Splynx FUP compiler returned an unexpected response; FUP rates will not be applied.")
+		return {}
+	fupByServiceID = {}
+	for row in data:
+		if not isinstance(row, dict):
+			continue
+		serviceID = normalize_splynx_graph_id(row.get('service_id'))
+		if serviceID is not None:
+			fupByServiceID[serviceID] = row
+	return fupByServiceID
+
+def buildFupRateOverrides(allServices, fupByServiceID, baseDownloadForTariffID, baseUploadForTariffID):
+	"""
+	Build per-service shaped-rate overrides from the Splynx FUP compiler.
+
+	Only services whose effective compiler rate differs from the base tariff are
+	overridden. Equal rates keep the existing tariff/burst calculation, so plans
+	without an active FUP rule are unchanged.
+	"""
+	downloadForServiceID = {}
+	uploadForServiceID = {}
+	for service in allServices:
+		if service.get('status') != 'active':
+			continue
+		serviceID = normalize_splynx_graph_id(service.get('id'))
+		compiler = fupByServiceID.get(serviceID)
+		if compiler is None:
+			continue
+		if 'current_download_speed' not in compiler and 'current_upload_speed' not in compiler:
+			print(f"Warning: Splynx FUP compiler row for service {serviceID} has no current rates; using the tariff rate.")
+			continue
+		try:
+			blocked = int(compiler.get('blocked') or 0)
+			currentDownload = float(compiler.get('current_download_speed') or 0)
+			currentUpload = float(compiler.get('current_upload_speed') or 0)
+		except (TypeError, ValueError):
+			print(f"Warning: Splynx FUP compiler returned invalid rates for service {serviceID}; using the tariff rate.")
+			continue
+		# A blocked FUP service reports no usable rate. Do not feed zero into
+		# the shaping path (it clamps to 1 Mbps); block handling is separate.
+		if blocked == 1:
+			print(f"Warning: Splynx reports service {serviceID} as FUP-blocked; keeping the tariff rate because block handling is not implemented.")
+			continue
+		tariffID = service.get('tariff_id')
+		baseDownload = baseDownloadForTariffID.get(tariffID)
+		baseUpload = baseUploadForTariffID.get(tariffID)
+		# Splynx reports whole Kbps; exact comparison is intentional.
+		if currentDownload > 0 and baseDownload is not None and currentDownload != baseDownload:
+			downloadForServiceID[serviceID] = apply_client_bandwidth_multiplier(currentDownload / 1000.0)
+		if currentUpload > 0 and baseUpload is not None and currentUpload != baseUpload:
+			uploadForServiceID[serviceID] = apply_client_bandwidth_multiplier(currentUpload / 1000.0)
+	return downloadForServiceID, uploadForServiceID
+
+def serviceRate(service, serviceOverrides, tariffRates):
+	"""
+	Return a service override when present, otherwise the tariff rate.
+	"""
+	serviceID = normalize_splynx_graph_id(service.get('id'))
+	if serviceOverrides and serviceID in serviceOverrides:
+		return serviceOverrides[serviceID]
+	return tariffRates[service['tariff_id']]
 
 def buildSiteBandwidths():
 	"""
@@ -770,16 +937,16 @@ def extractServiceIPs(serviceItem, cust_id_to_name, allocated_ipv4s, allocated_i
 	
 	return ipv4_list, ipv6_list
 
-def createClientAndDevice(net, serviceItem, cust_id_to_name, downloadForTariffID, uploadForTariffID, parent_node_id, ipv4_list, ipv6_list):
+def createClientAndDevice(net, serviceItem, cust_id_to_name, downloadForTariffID, uploadForTariffID, parent_node_id, ipv4_list, ipv6_list, downloadForServiceID=None, uploadForServiceID=None):
 	"""
 	Create client and device nodes for a service.
 	"""
 	customer_id = serviceItem['customer_id']
 	customer_name = cust_id_to_name.get(customer_id, str(customer_id))
 	
-	# Get service bandwidth
-	service_download = downloadForTariffID[serviceItem['tariff_id']]
-	service_upload = uploadForTariffID[serviceItem['tariff_id']]
+	# Get service bandwidth. A FUP/CAP-adjusted service override wins over the tariff.
+	service_download = serviceRate(serviceItem, downloadForServiceID, downloadForTariffID)
+	service_upload = serviceRate(serviceItem, uploadForServiceID, uploadForTariffID)
 	
 	# Use service ID as unique circuit ID to prevent merging services with different speed plans
 	circuit_id = serviceItem['id']

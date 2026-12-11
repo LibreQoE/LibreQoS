@@ -7,42 +7,16 @@ import {
 import {redactCell} from "./redact";
 import {disposeTooltipsWithin, enableTooltipsWithin} from "../lq_js_common/helpers/tooltips";
 import {clearElement} from "./dom_clear.mjs";
+import {simpleRow, theading} from "./table_cells.mjs";
 import {t} from "../i18n/index.js";
 export {safeRelativeHref, simpleLinkRow} from "./safe_dom.mjs";
 export {formatLastSeen} from "./last_seen.mjs";
+export {simpleRow, theading};
 
 export function heading5Icon(icon, text) {
     let h5 = document.createElement("h5");
     h5.innerHTML = "<i class='fa fa-" + icon + "'></i> " + text;
     return h5;
-}
-
-export function theading(text, colspan=0, tooltip="", id="") {
-    let th = document.createElement("th");
-    th.classList.add("text-center");
-    if (id !== "") th.id = id;
-    if (colspan > 0) th.colSpan = colspan;
-
-    if (tooltip !== "") {
-        th.setAttribute("data-bs-toggle", "tooltip");
-        th.setAttribute("data-bs-placement", "top");
-        th.setAttribute("data-bs-html", "true");
-        th.setAttribute("title", tooltip);
-        th.innerHTML = text + " <i class='fas fa-info-circle'></i>";
-    } else {
-        th.innerHTML = text;
-    }
-
-    return th;
-}
-
-export function simpleRow(text, redact=false) {
-    let td = document.createElement("td");
-    if (redact) {
-        td.classList.add("redactable");
-    }
-    td.innerText = text;
-    return td;
 }
 
 export function simpleRowTrustedHtml(text) {

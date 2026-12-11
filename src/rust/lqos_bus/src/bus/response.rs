@@ -81,6 +81,10 @@ pub struct LtsCapabilitiesSummary {
     pub can_submit_long_term_stats: bool,
     /// Effective mapped-circuit limit. `None` means unlimited.
     pub mapped_circuit_limit: Option<u64>,
+    /// Derived hardware fingerprint shown for capacity-licence binding.
+    /// `None` when the host exposes no usable identifier.
+    #[serde(default)]
+    pub hardware_id: Option<String>,
 }
 
 /// QoO history and latest values for a dashboard entity.

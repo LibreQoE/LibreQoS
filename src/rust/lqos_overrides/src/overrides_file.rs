@@ -23,6 +23,22 @@ pub enum OverrideLayer {
     Stormguard,
 }
 
+/// Result of a machine-authored circuit-speed write. The caller must surface a
+/// refusal (operator claim / machine layer inactive) rather than pretending the
+/// cap was applied.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MachineSpeedOutcome {
+    /// Written (or already identical) in the machine layer.
+    Applied { changed: bool },
+    /// The operator already claims this circuit's speed (or removed it).
+    RefusedOperator,
+    /// StormGuard is disabled/dry-run, so the machine layer is not applied.
+    RefusedInactive,
+    /// An operator persistent-device row claims this circuit. The machine
+    /// entry was not written; the compile fold would not apply it.
+    IgnoredOperatorClaim,
+}
+
 /// Helper for working with layered override files.
 pub struct OverrideStore;
 
@@ -42,6 +58,11 @@ pub enum CircuitAdjustment {
         min_upload_bandwidth: Option<f32>,
         /// Replacement maximum upload bandwidth in Mbps.
         max_upload_bandwidth: Option<f32>,
+        /// Unix-seconds expiry for machine-authored (StormGuard/ACM) entries.
+        /// Operator entries are `None` (immortal); machine entries are
+        /// refreshed on every reasserting pass — the dead-man's switch.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_unix: Option<u64>,
     },
     /// Replaces some or all bandwidth values for a specific device.
     DeviceAdjustSpeed {
@@ -226,11 +247,15 @@ pub struct OverrideFile {
     #[serde(default)]
     circuit_adjustments: Vec<CircuitAdjustment>,
     /// Adjustments that affect network.json structure/settings.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_network_adjustments")]
     network_adjustments: Vec<NetworkAdjustment>,
     /// Circuit IDs excluded from RTT aggregation/summarization in the UI.
     #[serde(default)]
     rtt_excluded_circuits: Vec<String>,
+    /// Per-circuit ACM v2 enablement overrides (`true` = force on, `false` = exclude).
+    /// Absent key inherits the global ACM v2 setting.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    acm_circuit_overrides: std::collections::BTreeMap<String, bool>,
     /// UISP integration consolidated overrides
     #[serde(default)]
     uisp: Option<UispOverrides>,
@@ -434,8 +459,20 @@ fn merge_circuit_adjustments_owned(
     for adj in operator_adjustments {
         by_key.insert(circuit_adjustment_merge_key(adj), adj.clone());
     }
+    // Operator-first is scoped to `CircuitAdjustSpeed` (the ACM/operator
+    // supremacy contract): a machine speed entry never replaces an operator
+    // speed entry. Every other adjustment kind keeps the StormGuard-wins
+    // merge (AQM/device/site behavior is unchanged).
     for adj in &stormguard_combined {
-        by_key.insert(circuit_adjustment_merge_key(adj), adj.clone());
+        let key = circuit_adjustment_merge_key(adj);
+        if key.0 == "circuit_speed"
+            && operator_adjustments
+                .iter()
+                .any(|operator| circuit_adjustment_merge_key(operator) == key)
+        {
+            continue;
+        }
+        by_key.insert(key, adj.clone());
     }
 
     let mut out = Vec::new();
@@ -745,6 +782,42 @@ impl OverrideFile {
         true
     }
 
+    /// Borrow all per-circuit ACM v2 enablement overrides (`true` = force on, `false` = exclude).
+    pub fn acm_circuit_overrides(&self) -> &std::collections::BTreeMap<String, bool> {
+        &self.acm_circuit_overrides
+    }
+
+    /// Returns the per-circuit ACM v2 override (`Some(true)` = force on, `Some(false)` = exclude, `None` = inherit).
+    pub fn acm_circuit_override(&self, circuit_id: &str) -> Option<bool> {
+        let id = circuit_id.trim();
+        if id.is_empty() {
+            return None;
+        }
+        self.acm_circuit_overrides.get(id).copied()
+    }
+
+    /// Set or clear a per-circuit ACM v2 override. Returns true if changed.
+    pub fn set_circuit_acm_override_return_changed(
+        &mut self,
+        circuit_id: &str,
+        enabled: Option<bool>,
+    ) -> bool {
+        let id = circuit_id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        match enabled {
+            Some(val) => {
+                if self.acm_circuit_overrides.get(id) == Some(&val) {
+                    return false;
+                }
+                self.acm_circuit_overrides.insert(id.to_string(), val);
+                true
+            }
+            None => self.acm_circuit_overrides.remove(id).is_some(),
+        }
+    }
+
     /// Add or replace a shaped device by `device_id`. Returns true if changed.
     pub fn add_persistent_shaped_device_return_changed(&mut self, device: ShapedDevice) -> bool {
         if let Some(existing) = self
@@ -912,6 +985,54 @@ impl OverrideFile {
         removed
     }
 
+    /// Whether the operator layer claims this circuit's rate: an explicit
+    /// operator `CircuitAdjustSpeed`, or an operator `RemoveCircuit`. A machine
+    /// cap must never override either (the operator's suspend is the 0.01
+    /// speed floor, so it is the speed claim).
+    pub fn circuit_speed_claims(&self, circuit_id: &str) -> bool {
+        self.circuit_adjustments.iter().any(|adj| match adj {
+            CircuitAdjustment::CircuitAdjustSpeed {
+                circuit_id: current, ..
+            }
+            | CircuitAdjustment::RemoveCircuit {
+                circuit_id: current,
+            } => current == circuit_id,
+            _ => false,
+        })
+    }
+
+    /// Drop machine-authored circuit entries whose TTL has lapsed: both
+    /// `CircuitAdjustSpeed` and `CircuitAdjustAqm`. Operator entries (`None`)
+    /// are immortal. Returns the dropped speed and AQM circuit ids so the
+    /// caller can WARN once per entry.
+    pub fn remove_lapsed_circuit_overrides(
+        &mut self,
+        now_unix: u64,
+    ) -> (Vec<String>, Vec<String>) {
+        let mut speeds = Vec::new();
+        let mut aqms = Vec::new();
+        self.circuit_adjustments.retain(|adj| match adj {
+            CircuitAdjustment::CircuitAdjustSpeed {
+                circuit_id,
+                expires_at_unix: Some(expires),
+                ..
+            } if *expires <= now_unix => {
+                speeds.push(circuit_id.clone());
+                false
+            }
+            CircuitAdjustment::CircuitAdjustAqm {
+                circuit_id,
+                expires_at_unix: Some(expires),
+                ..
+            } if *expires <= now_unix => {
+                aqms.push(circuit_id.clone());
+                false
+            }
+            _ => true,
+        });
+        (speeds, aqms)
+    }
+
     /// K1b ph2: remove any circuit-level AQM entry for `circuit_id`.
     /// Returns number removed.
     pub fn remove_circuit_aqm_by_circuit_count(&mut self, circuit_id: &str) -> usize {
@@ -949,6 +1070,18 @@ impl OverrideFile {
         circuit_id: &str,
         speeds: CircuitSpeedOverride,
     ) -> Result<bool, String> {
+        self.set_circuit_speed_with_expiry_return_changed(circuit_id, speeds, None)
+    }
+
+    /// Upsert a circuit-speed entry with an explicit expiry. Operator writes
+    /// pass `None` (immortal); machine writes must pass `Some` (the TTL is the
+    /// dead-man's switch). Validation is the operator-rate contract.
+    pub fn set_circuit_speed_with_expiry_return_changed(
+        &mut self,
+        circuit_id: &str,
+        speeds: CircuitSpeedOverride,
+        expires_at_unix: Option<u64>,
+    ) -> Result<bool, String> {
         for (label, value) in [
             ("min_download_bandwidth", speeds.min_download_bandwidth),
             ("max_download_bandwidth", speeds.max_download_bandwidth),
@@ -972,6 +1105,7 @@ impl OverrideFile {
             max_download_bandwidth: speeds.max_download_bandwidth,
             min_upload_bandwidth: speeds.min_upload_bandwidth,
             max_upload_bandwidth: speeds.max_upload_bandwidth,
+            expires_at_unix,
         };
         let existing = self
             .circuit_adjustments
@@ -1011,6 +1145,7 @@ impl OverrideFile {
                 max_download_bandwidth,
                 min_upload_bandwidth,
                 max_upload_bandwidth,
+                ..
             } if existing == circuit_id => Some(CircuitSpeedOverride {
                 min_download_bandwidth: *min_download_bandwidth,
                 max_download_bandwidth: *max_download_bandwidth,
@@ -1402,6 +1537,24 @@ fn site_speed_override_matches(
     current_site_name == requested_site_name
 }
 
+fn deserialize_network_adjustments<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Vec<NetworkAdjustment>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        if entry.get("type").and_then(|v| v.as_str()) == Some("declare_site_path") {
+            continue;
+        }
+        let adjustment = serde_json::from_value(entry).map_err(serde::de::Error::custom)?;
+        out.push(adjustment);
+    }
+    Ok(out)
+}
+
 impl OverrideStore {
     /// Returns the filesystem path for one overrides layer using a caller-supplied config snapshot.
     ///
@@ -1524,6 +1677,167 @@ impl OverrideStore {
         Ok(overrides.circuit_speed_override(circuit_id))
     }
 
+    /// The one predicate that decides whether the machine (StormGuard) layer
+    /// is applied. The reader (`load_runtime_shaping_overrides`) and the
+    /// machine writer MUST use this same predicate; otherwise an entry can be
+    /// written into a layer nothing applies (the silent no-op).
+    pub fn machine_layer_active(config: &lqos_config::Config) -> bool {
+        config
+            .stormguard
+            .as_ref()
+            .is_some_and(|stormguard| stormguard.enabled && !stormguard.dry_run)
+    }
+
+    /// Whether the operator layer claims this circuit's rate. Consumed by the
+    /// machine writer and available to any prospective cap caller.
+    ///
+    /// Side effects: acquires the global overrides lock and reads the operator
+    /// layer (never creates it).
+    pub fn operator_owns_circuit_speed(circuit_id: &str) -> Result<bool> {
+        let operator = Self::load_layer(OverrideLayer::Operator)?;
+        Ok(operator.circuit_speed_claims(circuit_id.trim()))
+    }
+
+    /// Race-free machine-authored circuit-speed write.
+    ///
+    /// One lock spans the operator-claim read and the StormGuard-layer
+    /// read/mutate/save, so a concurrent operator write (or suspend) cannot be
+    /// missed between the check and the write. Refuses when the machine layer
+    /// is inactive (StormGuard disabled/dry-run) or the operator claims the
+    /// circuit. The entry carries `expires_at_unix`; the sweep and the
+    /// compile-time filter are the dead-man's switch.
+    ///
+    /// Side effects: may rewrite the StormGuard overrides layer.
+    pub fn set_machine_circuit_speed_override(
+        config: &lqos_config::Config,
+        circuit_id: &str,
+        speeds: CircuitSpeedOverride,
+        expires_at_unix: u64,
+    ) -> Result<MachineSpeedOutcome> {
+        let circuit_id = circuit_id.trim();
+        if circuit_id.is_empty() {
+            anyhow::bail!("circuit id must not be empty");
+        }
+        if !Self::machine_layer_active(config) {
+            return Ok(MachineSpeedOutcome::RefusedInactive);
+        }
+        let lock = FileLock::new_for_operation("set machine circuit speed override")?;
+        let operator_path = overrides_path(config, OverrideLayer::Operator);
+        let operator = if operator_path.exists() {
+            load_from_path(&operator_path)?
+        } else {
+            OverrideFile::default()
+        };
+        if operator.circuit_speed_claims(circuit_id) {
+            return Ok(MachineSpeedOutcome::RefusedOperator);
+        }
+        if operator
+            .persistent_devices()
+            .iter()
+            .any(|device| device.circuit_id == circuit_id)
+        {
+            return Ok(MachineSpeedOutcome::IgnoredOperatorClaim);
+        }
+        let path = overrides_path(config, OverrideLayer::Stormguard);
+        let mut overrides = if path.exists() {
+            load_from_path(&path)?
+        } else {
+            OverrideFile::default()
+        };
+        let changed = overrides
+            .set_circuit_speed_with_expiry_return_changed(circuit_id, speeds, Some(expires_at_unix))
+            .map_err(|message| anyhow::anyhow!("{message}"))?;
+        if changed {
+            save_to_path(&path, &overrides)?;
+        }
+        drop(lock);
+        Ok(MachineSpeedOutcome::Applied { changed })
+    }
+
+    /// One-lock clear of a machine-authored circuit-speed entry.
+    ///
+    /// Loads/mutates/saves ONLY the StormGuard layer from the explicit paths;
+    /// it never calls the layer helpers (which re-acquire the non-reentrant
+    /// lock) and never touches the operator layer. Returns true when an entry
+    /// was removed. This is the manual/operator clear; it reasserts nothing.
+    ///
+    /// Side effects: may rewrite the StormGuard overrides layer.
+    pub fn clear_machine_circuit_speed_override(
+        config: &lqos_config::Config,
+        circuit_id: &str,
+    ) -> Result<bool> {
+        let circuit_id = circuit_id.trim();
+        if circuit_id.is_empty() {
+            anyhow::bail!("circuit id must not be empty");
+        }
+        let lock = FileLock::new_for_operation("clear machine circuit speed override")?;
+        let path = overrides_path(config, OverrideLayer::Stormguard);
+        if !path.exists() {
+            drop(lock);
+            return Ok(false);
+        }
+        let mut overrides = load_from_path(&path)?;
+        let changed = overrides.remove_circuit_speed_by_circuit_count(circuit_id) > 0;
+        if changed {
+            save_to_path(&path, &overrides)?;
+        }
+        drop(lock);
+        Ok(changed)
+    }
+
+    /// The operator-layer persistent device rows as `device_id -> circuit_id`.
+    ///
+    /// The effective merged override set also carries StormGuard persistent
+    /// rows; this helper is the provenance source the compile fold needs to
+    /// treat only OPERATOR rows as operator claims.
+    ///
+    /// Side effects: reads the operator overrides layer under the global lock.
+    pub fn operator_persistent_device_ids(
+        config: &lqos_config::Config,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        // Read-only compile helper: do NOT take the global overrides lock.
+        // Writers publish by temp+rename, so a lock-free read sees a complete
+        // old or new file; taking the lock here races/contends with parallel
+        // topology builds and tests.
+        let path = overrides_path(config, OverrideLayer::Operator);
+        if !path.exists() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let operator = load_from_path(&path)?;
+        Ok(operator
+            .persistent_devices()
+            .iter()
+            .map(|device| (device.device_id.clone(), device.circuit_id.clone()))
+            .collect())
+    }
+
+    /// Drop every lapsed machine-authored override (site speed, circuit speed,
+    /// circuit AQM) from the StormGuard layer in ONE lock/load/mutate/save.
+    /// Returns `(sites, circuits_speed, circuits_aqm)` so the caller can WARN
+    /// once per entry. A concurrent machine write cannot be lost to this sweep:
+    /// it takes the same global overrides lock.
+    ///
+    /// Side effects: may rewrite the StormGuard overrides layer.
+    pub fn sweep_lapsed_machine_overrides(
+        config: &lqos_config::Config,
+        now_unix: u64,
+    ) -> Result<(Vec<String>, Vec<String>, Vec<String>)> {
+        let lock = FileLock::new_for_operation("sweep lapsed machine overrides")?;
+        let path = overrides_path(config, OverrideLayer::Stormguard);
+        if !path.exists() {
+            drop(lock);
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
+        }
+        let mut overrides = load_from_path(&path)?;
+        let sites = overrides.remove_lapsed_site_speed_overrides(now_unix);
+        let (speeds, aqms) = overrides.remove_lapsed_circuit_overrides(now_unix);
+        if !sites.is_empty() || !speeds.is_empty() || !aqms.is_empty() {
+            save_to_path(&path, &overrides)?;
+        }
+        drop(lock);
+        Ok((sites, speeds, aqms))
+    }
+
     fn load_effective_for_config_inner(
         config: &lqos_config::Config,
         apply_stormguard: bool,
@@ -1608,6 +1922,186 @@ mod tests {
             comment: comment.to_string(),
             ..ShapedDevice::default()
         }
+    }
+
+    #[test]
+    fn effective_merge_operator_wins_for_circuit_speed_only() {
+        let mut operator = OverrideFile::default();
+        operator
+            .set_circuit_speed_return_changed(
+                "c-speed",
+                CircuitSpeedOverride {
+                    min_download_bandwidth: None,
+                    max_download_bandwidth: Some(100.0),
+                    min_upload_bandwidth: None,
+                    max_upload_bandwidth: None,
+                },
+            )
+            .expect("operator speed entry");
+        operator.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustAqm {
+            circuit_id: "c-aqm".to_string(),
+            aqm_token: "cake".to_string(),
+            expires_at_unix: None,
+        });
+
+        let mut stormguard = OverrideFile::default();
+        stormguard
+            .set_circuit_speed_with_expiry_return_changed(
+                "c-speed",
+                CircuitSpeedOverride {
+                    min_download_bandwidth: None,
+                    max_download_bandwidth: Some(40.0),
+                    min_upload_bandwidth: None,
+                    max_upload_bandwidth: None,
+                },
+                Some(9_999),
+            )
+            .expect("machine speed entry");
+        stormguard.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustAqm {
+            circuit_id: "c-aqm".to_string(),
+            aqm_token: "none".to_string(),
+            expires_at_unix: None,
+        });
+
+        let merged = merge_owned_sections(operator, stormguard);
+        assert_eq!(
+            merged
+                .circuit_speed_override("c-speed")
+                .and_then(|speed| speed.max_download_bandwidth),
+            Some(100.0),
+            "operator speed wins over a machine speed entry"
+        );
+        let aqm = merged
+            .circuit_adjustments()
+            .iter()
+            .find_map(|adj| match adj {
+                CircuitAdjustment::CircuitAdjustAqm {
+                    circuit_id, aqm_token, ..
+                } if circuit_id == "c-aqm" => Some(aqm_token.as_str()),
+                _ => None,
+            });
+        assert_eq!(aqm, Some("none"), "AQM keeps the StormGuard-wins merge");
+    }
+
+    #[test]
+    fn circuit_speed_expiry_round_trips_and_defaults_to_none() {
+        let with_expiry = CircuitAdjustment::CircuitAdjustSpeed {
+            circuit_id: "c1".to_string(),
+            min_download_bandwidth: Some(10.0),
+            max_download_bandwidth: Some(20.0),
+            min_upload_bandwidth: None,
+            max_upload_bandwidth: None,
+            expires_at_unix: Some(123),
+        };
+        let json = serde_json::to_string(&with_expiry).expect("serialize");
+        assert!(json.contains("\"expires_at_unix\":123"), "{json}");
+        let back: CircuitAdjustment = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(back, with_expiry);
+
+        // A pre-expiry row (no field) still parses; operator rows stay immortal.
+        let legacy = r#"{"type":"circuit_adjust_speed","circuit_id":"c1","min_download_bandwidth":10.0,"max_download_bandwidth":20.0,"min_upload_bandwidth":null,"max_upload_bandwidth":null}"#;
+        let parsed: CircuitAdjustment = serde_json::from_str(legacy).expect("legacy parse");
+        match parsed {
+            CircuitAdjustment::CircuitAdjustSpeed {
+                expires_at_unix, ..
+            } => assert_eq!(expires_at_unix, None),
+            other => panic!("unexpected adjustment: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn lapsed_circuit_sweep_drops_only_expired_machine_entries() {
+        let mut file = OverrideFile::default();
+        let speed = |id: &str, expires: Option<u64>| CircuitAdjustment::CircuitAdjustSpeed {
+            circuit_id: id.to_string(),
+            min_download_bandwidth: None,
+            max_download_bandwidth: Some(10.0),
+            min_upload_bandwidth: None,
+            max_upload_bandwidth: None,
+            expires_at_unix: expires,
+        };
+        file.add_circuit_adjustment(speed("c-expired", Some(10)));
+        file.add_circuit_adjustment(speed("c-live", Some(100)));
+        file.add_circuit_adjustment(speed("c-operator", None));
+        file.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustAqm {
+            circuit_id: "c-aqm-expired".to_string(),
+            aqm_token: "cake".to_string(),
+            expires_at_unix: Some(10),
+        });
+        file.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustAqm {
+            circuit_id: "c-aqm-live".to_string(),
+            aqm_token: "cake".to_string(),
+            expires_at_unix: Some(100),
+        });
+
+        let (speeds, aqms) = file.remove_lapsed_circuit_overrides(50);
+        assert_eq!(speeds, vec!["c-expired".to_string()]);
+        assert_eq!(aqms, vec!["c-aqm-expired".to_string()]);
+        assert!(file.circuit_speed_override("c-live").is_some());
+        assert!(file.circuit_speed_override("c-operator").is_some());
+        assert!(file.circuit_speed_override("c-expired").is_none());
+        assert!(file.circuit_adjustments().iter().any(|adj| matches!(
+            adj,
+            CircuitAdjustment::CircuitAdjustAqm { circuit_id, .. } if circuit_id == "c-aqm-live"
+        )));
+    }
+
+    #[test]
+    fn operator_speed_claim_covers_speed_and_removal_entries() {
+        let mut file = OverrideFile::default();
+        file.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustSpeed {
+            circuit_id: "c-speed".to_string(),
+            min_download_bandwidth: None,
+            max_download_bandwidth: Some(100.0),
+            min_upload_bandwidth: None,
+            max_upload_bandwidth: None,
+            expires_at_unix: None,
+        });
+        file.add_circuit_adjustment(CircuitAdjustment::RemoveCircuit {
+            circuit_id: "c-removed".to_string(),
+        });
+        file.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustAqm {
+            circuit_id: "c-aqm".to_string(),
+            aqm_token: "cake".to_string(),
+            expires_at_unix: None,
+        });
+        assert!(file.circuit_speed_claims("c-speed"));
+        assert!(file.circuit_speed_claims("c-removed"));
+        assert!(!file.circuit_speed_claims("c-aqm"));
+        assert!(!file.circuit_speed_claims("c-other"));
+    }
+
+    #[test]
+    fn operator_removal_precedes_a_machine_speed_in_the_merge() {
+        let mut operator = OverrideFile::default();
+        operator.add_circuit_adjustment(CircuitAdjustment::RemoveCircuit {
+            circuit_id: "c1".to_string(),
+        });
+        let mut stormguard = OverrideFile::default();
+        stormguard
+            .set_circuit_speed_with_expiry_return_changed(
+                "c1",
+                CircuitSpeedOverride {
+                    min_download_bandwidth: None,
+                    max_download_bandwidth: Some(40.0),
+                    min_upload_bandwidth: None,
+                    max_upload_bandwidth: None,
+                },
+                Some(u64::MAX),
+            )
+            .expect("machine speed");
+        let merged = merge_owned_sections(operator, stormguard);
+        let keys: Vec<(&str, &str)> = merged
+            .circuit_adjustments()
+            .iter()
+            .map(circuit_adjustment_merge_key)
+            .collect();
+        assert_eq!(
+            keys,
+            vec![("remove_circuit", "c1"), ("circuit_speed", "c1")],
+            "the operator removal is folded before the machine speed, so the \
+             removed device cannot be re-rated"
+        );
     }
 
     #[test]
@@ -1980,6 +2474,34 @@ mod tests {
     }
 
     #[test]
+    fn legacy_declare_site_path_entries_are_ignored_on_load() {
+        let raw = r#"{
+            "network_adjustments": [
+                {
+                    "type": "declare_site_path",
+                    "node_id": "node-a",
+                    "site_name": "Site A",
+                    "path": "shared_access"
+                },
+                {
+                    "type": "adjust_site_speed",
+                    "node_id": "node-a",
+                    "site_name": "Site A",
+                    "download_bandwidth_mbps": 500.0,
+                    "upload_bandwidth_mbps": 250.0
+                }
+            ]
+        }"#;
+        let of: OverrideFile =
+            serde_json::from_str(raw).expect("legacy declare_site_path entry should be ignored");
+        assert_eq!(of.network_adjustments().len(), 1);
+        assert!(matches!(
+            &of.network_adjustments()[0],
+            NetworkAdjustment::AdjustSiteSpeed { site_name, .. } if site_name == "Site A"
+        ));
+    }
+
+    #[test]
     fn override_file_defaults_accept_empty_json() {
         let of: OverrideFile = serde_json::from_str("{}").expect("empty JSON should deserialize");
         assert!(of.rtt_excluded_circuits().is_empty());
@@ -2119,6 +2641,209 @@ mod circuit_speed_tests {
         }
     }
 
+    /// The machine writer and the sweep take the global overrides FileLock;
+    /// serialize the two tests that exercise them in this process.
+    static MACHINE_WRITER_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn active_config(tag: &str) -> lqos_config::Config {
+        let mut config = temp_overrides_config(tag);
+        config.stormguard = Some(lqos_config::StormguardConfig {
+            enabled: true,
+            dry_run: false,
+            ..lqos_config::StormguardConfig::default()
+        });
+        config
+    }
+
+    #[test]
+    fn machine_writer_outcomes_are_explicit() {
+        let _guard = MACHINE_WRITER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = active_config("machine-writer");
+        let _lock_config = crate::file_lock::TestLockConfigGuard::set_dir(std::path::Path::new(
+            &config.lqos_directory,
+        ));
+        let speeds = CircuitSpeedOverride {
+            min_download_bandwidth: None,
+            max_download_bandwidth: Some(40.0),
+            min_upload_bandwidth: None,
+            max_upload_bandwidth: None,
+        };
+        assert_eq!(
+            OverrideStore::set_machine_circuit_speed_override(&config, "c1", speeds, 123)
+                .expect("machine write"),
+            MachineSpeedOutcome::Applied { changed: true }
+        );
+        let sg_path = overrides_path(&config, OverrideLayer::Stormguard);
+        let sg = load_from_path(&sg_path).expect("stormguard layer");
+        match sg
+            .circuit_adjustments()
+            .iter()
+            .find(|adj| matches!(adj, CircuitAdjustment::CircuitAdjustSpeed { circuit_id, .. } if circuit_id == "c1"))
+        {
+            Some(CircuitAdjustment::CircuitAdjustSpeed {
+                expires_at_unix,
+                max_download_bandwidth,
+                ..
+            }) => {
+                assert_eq!(*expires_at_unix, Some(123));
+                assert_eq!(*max_download_bandwidth, Some(40.0));
+            }
+            other => panic!("unexpected machine entry: {other:?}"),
+        }
+        assert_eq!(
+            OverrideStore::set_machine_circuit_speed_override(&config, "c1", speeds, 123)
+                .expect("idempotent write"),
+            MachineSpeedOutcome::Applied { changed: false }
+        );
+
+        // An operator speed entry claims the circuit, even if the machine entry
+        // already exists (the merge also keeps the operator value).
+        let op_path = overrides_path(&config, OverrideLayer::Operator);
+        let mut op = OverrideFile::default();
+        op.set_circuit_speed_return_changed("c1", speeds)
+            .expect("operator entry");
+        save_to_path(&op_path, &op).expect("save operator");
+        assert_eq!(
+            OverrideStore::set_machine_circuit_speed_override(&config, "c1", speeds, 456)
+                .expect("operator refusal"),
+            MachineSpeedOutcome::RefusedOperator
+        );
+
+        // StormGuard off/dry-run: the machine layer is inert; the writer refuses.
+        let mut inactive = config.clone();
+        inactive.stormguard.as_mut().expect("stormguard").enabled = false;
+        assert_eq!(
+            OverrideStore::set_machine_circuit_speed_override(&inactive, "c2", speeds, 456)
+                .expect("inactive refusal"),
+            MachineSpeedOutcome::RefusedInactive
+        );
+        assert!(!OverrideStore::machine_layer_active(&inactive));
+    }
+
+    #[test]
+    fn machine_writer_ignores_operator_persistent_device_claim() {
+        let _guard = MACHINE_WRITER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = active_config("machine-persistent-claim");
+        let _lock_config = crate::file_lock::TestLockConfigGuard::set_dir(std::path::Path::new(
+            &config.lqos_directory,
+        ));
+        let mut operator = OverrideFile::default();
+        operator.add_persistent_shaped_device_return_changed(ShapedDevice {
+            circuit_id: "c1".to_string(),
+            circuit_name: "c1".to_string(),
+            device_id: "d1".to_string(),
+            download_min_mbps: 50.0,
+            download_max_mbps: 50.0,
+            upload_min_mbps: 50.0,
+            upload_max_mbps: 50.0,
+            ..Default::default()
+        });
+        save_to_path(&overrides_path(&config, OverrideLayer::Operator), &operator)
+            .expect("save operator");
+        let speeds = CircuitSpeedOverride {
+            min_download_bandwidth: Some(40.0),
+            max_download_bandwidth: Some(40.0),
+            min_upload_bandwidth: Some(40.0),
+            max_upload_bandwidth: Some(40.0),
+        };
+        assert_eq!(
+            OverrideStore::set_machine_circuit_speed_override(&config, "c1", speeds, 123)
+                .expect("machine write"),
+            MachineSpeedOutcome::IgnoredOperatorClaim
+        );
+        let sg_path = overrides_path(&config, OverrideLayer::Stormguard);
+        assert!(!sg_path.exists());
+    }
+
+    #[test]
+    fn machine_clear_removes_only_the_stormguard_entry() {
+        let _guard = MACHINE_WRITER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = active_config("machine-clear");
+        let _lock_config = crate::file_lock::TestLockConfigGuard::set_dir(std::path::Path::new(
+            &config.lqos_directory,
+        ));
+        let speeds = CircuitSpeedOverride {
+            min_download_bandwidth: Some(40.0),
+            max_download_bandwidth: Some(40.0),
+            min_upload_bandwidth: Some(40.0),
+            max_upload_bandwidth: Some(40.0),
+        };
+        assert_eq!(
+            OverrideStore::set_machine_circuit_speed_override(&config, "c1", speeds, 123)
+                .expect("machine write"),
+            MachineSpeedOutcome::Applied { changed: true }
+        );
+        let mut operator = OverrideFile::default();
+        operator
+            .set_circuit_speed_return_changed("c2", speeds)
+            .expect("operator c2");
+        save_to_path(&overrides_path(&config, OverrideLayer::Operator), &operator)
+            .expect("save operator");
+
+        assert!(
+            OverrideStore::clear_machine_circuit_speed_override(&config, "c1")
+                .expect("clear machine")
+        );
+        let sg = load_from_path(&overrides_path(&config, OverrideLayer::Stormguard))
+            .expect("stormguard layer");
+        assert!(!sg.circuit_speed_claims("c1"));
+        let op = load_from_path(&overrides_path(&config, OverrideLayer::Operator))
+            .expect("operator layer");
+        assert!(op.circuit_speed_claims("c2"));
+        assert!(
+            !OverrideStore::clear_machine_circuit_speed_override(&config, "c1")
+                .expect("idempotent clear")
+        );
+    }
+
+    #[test]
+    fn machine_sweep_drops_lapsed_speed_and_aqm_in_one_locked_rmw() {
+        let _guard = MACHINE_WRITER_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let config = active_config("machine-sweep");
+        let _lock_config = crate::file_lock::TestLockConfigGuard::set_dir(std::path::Path::new(
+            &config.lqos_directory,
+        ));
+        let sg_path = overrides_path(&config, OverrideLayer::Stormguard);
+        let mut sg = OverrideFile::default();
+        let speed = |id: &str, expires: Option<u64>| CircuitAdjustment::CircuitAdjustSpeed {
+            circuit_id: id.to_string(),
+            min_download_bandwidth: None,
+            max_download_bandwidth: Some(10.0),
+            min_upload_bandwidth: None,
+            max_upload_bandwidth: None,
+            expires_at_unix: expires,
+        };
+        sg.add_circuit_adjustment(speed("c-old", Some(10)));
+        sg.add_circuit_adjustment(speed("c-live", Some(100)));
+        sg.add_circuit_adjustment(CircuitAdjustment::CircuitAdjustAqm {
+            circuit_id: "c-aqm".to_string(),
+            aqm_token: "cake".to_string(),
+            expires_at_unix: Some(10),
+        });
+        save_to_path(&sg_path, &sg).expect("seed stormguard");
+
+        let (sites, speeds, aqms) =
+            OverrideStore::sweep_lapsed_machine_overrides(&config, 50).expect("sweep");
+        assert!(sites.is_empty());
+        assert_eq!(speeds, vec!["c-old".to_string()]);
+        assert_eq!(aqms, vec!["c-aqm".to_string()]);
+        let after = load_from_path(&sg_path).expect("after sweep");
+        assert!(after.circuit_speed_override("c-old").is_none());
+        assert!(after.circuit_speed_override("c-live").is_some());
+        assert!(after.circuit_adjustments().iter().all(|adj| !matches!(
+            adj,
+            CircuitAdjustment::CircuitAdjustAqm { circuit_id, .. } if circuit_id == "c-aqm"
+        )));
+    }
+
     fn topology_override(child: &str) -> crate::topology_overrides::TopologyAttachmentOverride {
         crate::topology_overrides::TopologyAttachmentOverride {
             child_node_id: child.to_string(),
@@ -2238,5 +2963,33 @@ mod circuit_speed_tests {
         }
         assert_eq!(after.topology().overrides.len(), 1);
         assert_eq!(after.topology().overrides[0].child_node_id, "child-new");
+    }
+
+    #[test]
+    fn acm_circuit_overrides_round_trip_and_omit_when_empty() {
+        let mut file = OverrideFile::default();
+        assert_eq!(file.acm_circuit_override("cid-1"), None);
+        let empty_json = serde_json::to_string(&file).expect("serialize empty");
+        assert!(
+            !empty_json.contains("acm_circuit_overrides"),
+            "empty acm_circuit_overrides map must be omitted from JSON"
+        );
+
+        assert!(!file.set_circuit_acm_override_return_changed("   ", Some(false)));
+        assert!(file.set_circuit_acm_override_return_changed("cid-1", Some(false)));
+        assert!(!file.set_circuit_acm_override_return_changed("cid-1", Some(false)));
+        assert!(file.set_circuit_acm_override_return_changed("cid-2", Some(true)));
+        assert_eq!(file.acm_circuit_override("cid-1"), Some(false));
+        assert_eq!(file.acm_circuit_override("cid-2"), Some(true));
+
+        let json = serde_json::to_string(&file).expect("serialize populated");
+        let parsed: OverrideFile = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed.acm_circuit_override("cid-1"), Some(false));
+        assert_eq!(parsed.acm_circuit_override("cid-2"), Some(true));
+        assert_eq!(parsed.acm_circuit_overrides().len(), 2);
+
+        assert!(file.set_circuit_acm_override_return_changed("cid-1", None));
+        assert!(!file.set_circuit_acm_override_return_changed("cid-1", None));
+        assert_eq!(file.acm_circuit_override("cid-1"), None);
     }
 }
