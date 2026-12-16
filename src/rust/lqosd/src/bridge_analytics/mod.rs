@@ -43,6 +43,8 @@ pub mod circuit_heatmap;
 pub mod circuit_qoo;
 /// Carve-out sweep #1: the LTS2 (Insight) per-flow export consumer.
 pub(crate) mod lts2_flow_export;
+/// Transport-only P4 row projections (Impact KPI, DNS latency, CAKE tin).
+pub(crate) mod p4_transport;
 /// The flow-completion feed consumer (`lqos-74t.2.x`): a dedicated drain
 /// thread over the bridge's completion ring + the durable `(epoch, seq)` cursor.
 pub(crate) mod completion_consumer;
@@ -61,7 +63,6 @@ pub use virtual_lanes_tracker::{
 
 use crate::node_manager::local_api::network_tree_lite::NetworkTreeLiteNode;
 use crate::system_stats::SystemStats;
-use std::collections::VecDeque;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::net::IpAddr;
@@ -371,6 +372,7 @@ pub(crate) static CACHE: Lazy<ArcSwap<BridgeStatsSnapshot>> =
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AcmV2ResolvedLane {
     pub bridge_circuit_id: u64,
+    pub direction: lqos_bus::AcmDirection,
     pub circuit_id: String,
     pub circuit_name: String,
     pub parent_node: String,
@@ -382,6 +384,7 @@ pub struct AcmV2ResolvedLane {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AcmV2ResolvedSharedNode {
     pub node_id: u32,
+    pub direction: lqos_bus::AcmDirection,
     pub node_name: String,
     pub signals: u64,
 }
@@ -413,19 +416,37 @@ pub fn active_virtual_lanes_count() -> usize {
         .map_or(0, |snap| snap.active_lanes.len())
 }
 
-/// Returns the set of active Virtual Lane `flow_hash`es for `circuit_id` (empty when no lane is active).
-pub fn acm_v2_member_hashes_for_circuit(circuit_id: &str) -> FxHashSet<u64> {
+/// Returns `(download_hashes, upload_hashes)` of active Virtual Lane `flow_hash`es
+/// for `circuit_id` (empty sets when no lane is active).
+pub fn acm_v2_member_hashes_by_dir_for_circuit(
+    circuit_id: &str,
+) -> (FxHashSet<u64>, FxHashSet<u64>) {
     let snap = ACM_V2_CACHE.load();
     let Some(ref resolved) = **snap else {
-        return FxHashSet::default();
+        return (FxHashSet::default(), FxHashSet::default());
     };
-    let mut out = FxHashSet::default();
+    let mut down = FxHashSet::default();
+    let mut up = FxHashSet::default();
     for lane in &resolved.active_lanes {
         if lane.circuit_id == circuit_id {
-            out.extend(lane.member_flow_hashes.iter().copied());
+            match lane.direction {
+                lqos_bus::AcmDirection::Download => {
+                    down.extend(lane.member_flow_hashes.iter().copied());
+                }
+                lqos_bus::AcmDirection::Upload => {
+                    up.extend(lane.member_flow_hashes.iter().copied());
+                }
+            }
         }
     }
-    out
+    (down, up)
+}
+
+/// Returns the set of active Virtual Lane `flow_hash`es for `circuit_id` (empty when no lane is active).
+pub fn acm_v2_member_hashes_for_circuit(circuit_id: &str) -> FxHashSet<u64> {
+    let (mut down, up) = acm_v2_member_hashes_by_dir_for_circuit(circuit_id);
+    down.extend(up);
+    down
 }
 
 /// Serializes every test that swaps the process-global [`CACHE`], across
@@ -497,6 +518,12 @@ pub(crate) use bridge_mode_for_test::with_bridge_mode;
 /// successful poll).
 pub fn snapshot() -> arc_swap::Guard<Arc<BridgeStatsSnapshot>> {
     CACHE.load()
+}
+
+/// Owned handle to the current bridge snapshot, for callers that cache
+/// per-snapshot derived data by pointer identity.
+pub(crate) fn snapshot_arc() -> Arc<BridgeStatsSnapshot> {
+    CACHE.load_full()
 }
 
 /// 3b §1.1: the ALL-PROTOCOL SENT packets/second summed across the per-IP rows
@@ -1276,31 +1303,15 @@ pub fn analytics_socket() -> Option<PathBuf> {
     ANALYTICS_SOCKET.get().cloned()
 }
 
-/// `.115` (`docs/74t115_design.md`): the bounded interest/last-reply cache.
-/// The API path is a pure in-process read of this map; it NEVER calls
-/// `connect_queue_stats`. The existing actor bulk poll (`refresh_queue_stats`)
-/// fills the entries for the circuits in the interest set.
-const RAW_QUEUE_CACHE_DEFAULT_CAP: usize = 256;
-const RAW_QUEUE_STALE_DEFAULT_MS: u64 = 2_000;
-
-/// `.115`: the bounded interest/last-reply cache capacity. Documented and
-/// configurable (`LQOS_RAW_QUEUE_CACHE_CAP`, default 256, clamp 1..=2048); the
-/// API path is O(1) regardless.
-fn raw_queue_cache_cap() -> usize {
-    std::env::var(lqos_dataplane_types::ENV_RAW_QUEUE_CACHE_CAP)
-        .ok()
-        .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(RAW_QUEUE_CACHE_DEFAULT_CAP)
-        .clamp(1, 2_048)
-}
-
-static RAW_QUEUE_CACHE: Lazy<parking_lot::Mutex<RawQueueCache>> =
-    Lazy::new(|| parking_lot::Mutex::new(RawQueueCache::new(raw_queue_cache_cap())));
-/// The actor poll interval, stamped at actor start (the cache refresh bound).
+/// `.115`: the queue snapshot is built from the actor's existing full-population
+/// bulk `QueueStats` poll. It is a first-class, always-on snapshot keyed by
+/// product circuit id — no demand-driven interest or per-circuit watcher.
+const RAW_QUEUE_STALE_FLOOR_MS: u64 = 2_000;
+/// The actor poll interval, stamped at actor start (the snapshot refresh bound).
 static RAW_QUEUE_REFRESH_MS: AtomicU64 = AtomicU64::new(1_000);
 
-struct RawQueueEntry {
-    row: QdiscDetailRow,
+#[derive(Clone, Debug)]
+struct QueueSampleProvenance {
     sampled_at_unix_ms: Option<u64>,
     elapsed_ms: Option<u64>,
     cadence_ms: u64,
@@ -1311,98 +1322,41 @@ struct RawQueueEntry {
     received_at: Instant,
 }
 
-struct RawQueueCache {
-    cap: usize,
-    entries: FxHashMap<String, Arc<RawQueueEntry>>,
-    order: VecDeque<String>,
-    interest: FxHashSet<String>,
-    interest_order: VecDeque<String>,
+#[derive(Clone, Debug)]
+struct QueueSnapshotEntry {
+    download: QueueSampleDirection,
+    upload: QueueSampleDirection,
+    acm: Option<lqos_bus::AcmCircuitSample>,
+    provenance: QueueSampleProvenance,
 }
 
-impl RawQueueCache {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            entries: FxHashMap::default(),
-            order: VecDeque::new(),
-            interest: FxHashSet::default(),
-            interest_order: VecDeque::new(),
-        }
-    }
-
-    /// The circuits worth caching: cached entries + request interest.
-    fn interesting_ids(&self) -> FxHashSet<String> {
-        let mut ids: FxHashSet<String> = self.entries.keys().cloned().collect();
-        ids.extend(self.interest.iter().cloned());
-        ids
-    }
+#[derive(Default)]
+struct QueueSnapshot {
+    entries: FxHashMap<String, Arc<QueueSnapshotEntry>>,
 }
 
-impl RawQueueCache {
-    fn get(&mut self, circuit_id: &str) -> Option<Arc<RawQueueEntry>> {
-        let entry = self.entries.get(circuit_id).cloned()?;
-        self.touch(circuit_id);
-        Some(entry)
-    }
-
-    fn touch(&mut self, circuit_id: &str) {
-        self.order.retain(|id| id != circuit_id);
-        self.order.push_back(circuit_id.to_string());
-    }
-
-    fn note_interest(&mut self, circuit_id: &str) {
-        if self.interest.insert(circuit_id.to_string()) {
-            self.interest_order.push_back(circuit_id.to_string());
-        }
-        while self.interest.len() > self.cap {
-            let Some(oldest) = self.interest_order.pop_front() else {
-                break;
-            };
-            if oldest != circuit_id {
-                self.interest.remove(&oldest);
-            }
-        }
-    }
-
-    fn put_entry(&mut self, circuit_id: &str, entry: Arc<RawQueueEntry>) {
-        if !self.entries.contains_key(circuit_id) && !self.interest.contains(circuit_id) {
-            return;
-        }
-        self.entries.insert(circuit_id.to_string(), entry);
-        self.touch(circuit_id);
-        while self.entries.len() > self.cap {
-            let Some(oldest) = self.order.pop_front() else {
-                break;
-            };
-            if oldest != circuit_id {
-                self.entries.remove(&oldest);
-            }
-        }
-    }
-
-    fn retain_live(&mut self, live: &FxHashSet<String>) {
-        self.entries.retain(|id, _| live.contains(id));
-        self.order.retain(|id| live.contains(id));
-        self.interest.retain(|id| live.contains(id));
-        self.interest_order.retain(|id| live.contains(id));
-    }
-}
+static QUEUE_SNAPSHOT: Lazy<ArcSwap<QueueSnapshot>> =
+    Lazy::new(|| ArcSwap::from_pointee(QueueSnapshot::default()));
 
 fn raw_queue_entry(
     row: &QdiscDetailRow,
     reply: &analytics_ipc::QueueStatsReply,
     received_at: Instant,
-) -> Arc<RawQueueEntry> {
-    Arc::new(RawQueueEntry {
-        row: row.clone(),
-        sampled_at_unix_ms: reply.sampled_at_unix_ms,
-        elapsed_ms: reply.elapsed_ms,
-        cadence_ms: reply.cadence_ms,
-        sample_epoch_unix_ms: reply.sample_epoch_unix_ms,
-        sample_seq: reply.sample_seq,
-        actor_gap: reply.actor_gap,
-        counter_reset: reply.counter_reset,
-        received_at,
+) -> Arc<QueueSnapshotEntry> {
+    Arc::new(QueueSnapshotEntry {
+        download: raw_queue_direction(&row.download),
+        upload: raw_queue_direction(&row.upload),
+        acm: row.acm.as_deref().map(acm_circuit),
+        provenance: QueueSampleProvenance {
+            sampled_at_unix_ms: reply.sampled_at_unix_ms,
+            elapsed_ms: reply.elapsed_ms,
+            cadence_ms: reply.cadence_ms,
+            sample_epoch_unix_ms: reply.sample_epoch_unix_ms,
+            sample_seq: reply.sample_seq,
+            actor_gap: reply.actor_gap,
+            counter_reset: reply.counter_reset,
+            received_at,
+        },
     })
 }
 
@@ -1411,14 +1365,6 @@ fn unix_now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
         .unwrap_or(0)
-}
-
-fn raw_queue_stale_floor_ms() -> u64 {
-    std::env::var(lqos_dataplane_types::ENV_RAW_QUEUE_STALE_MS)
-        .ok()
-        .and_then(|value| value.trim().parse::<u64>().ok())
-        .unwrap_or(RAW_QUEUE_STALE_DEFAULT_MS)
-        .clamp(500, 60_000)
 }
 
 /// ACM Phase-0: bridge detector row -> the bus/UI view. The bridge field is
@@ -1478,8 +1424,16 @@ fn acm_virtual_lane_state(
     }
 }
 
+fn acm_lane_direction(dir: analytics_ipc::AcmDirection) -> lqos_bus::AcmDirection {
+    match dir {
+        analytics_ipc::AcmDirection::Download => lqos_bus::AcmDirection::Download,
+        analytics_ipc::AcmDirection::Upload => lqos_bus::AcmDirection::Upload,
+    }
+}
+
 fn acm_virtual_lane(row: &analytics_ipc::AcmVirtualLaneRow) -> lqos_bus::AcmVirtualLaneSample {
     lqos_bus::AcmVirtualLaneSample {
+        direction: acm_lane_direction(row.direction),
         lane_epoch: row.lane_epoch,
         state: acm_virtual_lane_state(row.state),
         lane_rate_bps: row.lane_rate_bps,
@@ -1506,6 +1460,7 @@ fn acm_circuit(row: &analytics_ipc::AcmCircuitRow) -> lqos_bus::AcmCircuitSample
         download: acm_direction(&row.download),
         upload: acm_direction(&row.upload),
         virtual_lane: row.virtual_lane.as_ref().map(acm_virtual_lane),
+        virtual_lane_upload: row.virtual_lane_upload.as_ref().map(acm_virtual_lane),
     }
 }
 
@@ -1515,15 +1470,88 @@ pub(crate) fn acm_sample(row: &QdiscDetailRow) -> Option<lqos_bus::AcmCircuitSam
     row.acm.as_deref().map(acm_circuit)
 }
 
+fn queue_diffserv_mode(mode: analytics_ipc::QdiscDiffservMode) -> lqos_bus::QueueDiffservMode {
+    match mode {
+        analytics_ipc::QdiscDiffservMode::Unknown => lqos_bus::QueueDiffservMode::Unknown,
+        analytics_ipc::QdiscDiffservMode::Diffserv4 => lqos_bus::QueueDiffservMode::Diffserv4,
+        analytics_ipc::QdiscDiffservMode::Diffserv8 => lqos_bus::QueueDiffservMode::Diffserv8,
+    }
+}
+
+/// Representative estimate for a log2-bucket upper edge (0.75 * upper).
+///
+/// `cake_core` encodes a quantile as the bucket upper bound `2^(bin+1) - 1`
+/// (bin 0 is 0); only those edges are dequantized, while exact/non-edge
+/// readings pass through unchanged. Shared by the API snapshot, the CAKE
+/// watcher and Shaping Impact so every consumer agrees on the same value.
+pub(crate) fn representative_sojourn_ns(raw_upper_ns: u64) -> u64 {
+    if raw_upper_ns == 0 {
+        return 0;
+    }
+    let is_bucket_upper_edge =
+        raw_upper_ns == u64::MAX || raw_upper_ns.checked_add(1).is_some_and(|n| n.is_power_of_two());
+    if is_bucket_upper_edge {
+        raw_upper_ns.saturating_sub(raw_upper_ns / 4)
+    } else {
+        raw_upper_ns
+    }
+}
+
+/// Microseconds form of [`representative_sojourn_ns`].
+pub(crate) fn representative_sojourn_us(raw_sojourn_ns: u64) -> u32 {
+    (representative_sojourn_ns(raw_sojourn_ns) / 1_000).min(u64::from(u32::MAX)) as u32
+}
+
+/// Consumer value for a tin's wire `sojourn_p99_ns`: modern wires with a
+/// measured sample use the representative estimate; legacy/zero-sample wires
+/// keep the raw value.
+pub(crate) fn queue_tin_sojourn_ns(raw_sojourn_ns: u64, modern: bool, samples: u64) -> u64 {
+    if modern && samples > 0 {
+        representative_sojourn_ns(raw_sojourn_ns)
+    } else {
+        raw_sojourn_ns
+    }
+}
+
 fn raw_queue_direction(row: &analytics_ipc::QdiscDirectionRow) -> QueueSampleDirection {
     // The bridge wire carries cumulative sent bytes only per CAKE tin; a
     // non-CAKE direction has no cumulative counters (never a fake zero).
     let tins_available = !row.tins.is_empty();
     let counters_available = tins_available;
+    let modern = row.tin_count > 0;
+    let tins = if tins_available {
+        row.tins
+            .iter()
+            .enumerate()
+            .map(|(index, tin)| QueueSampleTin {
+                tin: if modern {
+                    tin.tin
+                } else {
+                    index.min(u8::MAX as usize) as u8
+                },
+                sent_bytes: tin.sent_bytes,
+                backlog_bytes: tin.backlog_bytes,
+                sojourn_p99_ns: queue_tin_sojourn_ns(
+                    tin.sojourn_p99_ns,
+                    modern,
+                    tin.sojourn_samples,
+                ),
+                sojourn_samples: modern.then_some(tin.sojourn_samples),
+                drop_pkts: modern.then_some(tin.drop_pkts),
+                aqm_marks: modern.then_some(tin.aqm_marks),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     QueueSampleDirection {
         kind: if tins_available { "cake" } else { "none" }.to_string(),
         tins_available,
         counters_available,
+        diffserv_mode: queue_diffserv_mode(row.diffserv_mode),
+        tin_count: row.tin_count,
+        sojourn_window_ms: row.sojourn_window_ms,
+        per_tin_counters: modern,
         sent_bytes: counters_available.then(|| {
             row.tins
                 .iter()
@@ -1537,66 +1565,53 @@ fn raw_queue_direction(row: &analytics_ipc::QdiscDirectionRow) -> QueueSampleDir
             .fold(0_u64, |sum, tin| sum.saturating_add(tin.backlog_bytes)),
         queue_depth_pkts: row.queue_depth_pkts,
         memory_used: row.memory_used,
-        tins: row
-            .tins
-            .iter()
-            .map(|tin| QueueSampleTin {
-                sent_bytes: tin.sent_bytes,
-                backlog_bytes: tin.backlog_bytes,
-                sojourn_p99_ns: tin.sojourn_p99_ns,
-            })
-            .collect(),
+        tins,
     }
 }
 
 /// `.115`: a bridge-analytics snapshot for one circuit, read **only** from the
-/// in-process last-reply cache. A miss records interest (bounded) and returns
-/// None; it never opens the analytics socket. The next actor poll fills it.
+/// in-process snapshot published by the actor's full-population poll. It never
+/// opens the analytics socket and never records demand/interest.
 pub fn raw_queue_snapshot(circuit_id: &str) -> Option<QueueStoreTransit> {
     if !is_active() {
         return None;
     }
-    let entry = {
-        let mut cache = RAW_QUEUE_CACHE.lock();
-        match cache.get(circuit_id) {
-            Some(entry) => entry,
-            None => {
-                cache.note_interest(circuit_id);
-                return None;
-            }
-        }
-    };
+    let snapshot = QUEUE_SNAPSHOT.load();
+    let entry = snapshot.entries.get(circuit_id)?.clone();
+    drop(snapshot);
+    let provenance = &entry.provenance;
     // A reply without sample provenance (old bridge) is explicitly unavailable.
-    let sampled_at = entry.sampled_at_unix_ms?;
+    let sampled_at = provenance.sampled_at_unix_ms?;
     let now = unix_now_ms();
-    let cadence_ms = entry.cadence_ms.max(1);
+    let cadence_ms = provenance.cadence_ms.max(1);
     let refresh_ms = RAW_QUEUE_REFRESH_MS.load(Ordering::Relaxed).max(cadence_ms);
-    let observed_ms = entry.elapsed_ms.unwrap_or(cadence_ms);
+    let observed_ms = provenance.elapsed_ms.unwrap_or(cadence_ms);
     let stale_after_ms = (observed_ms.saturating_mul(2))
         .max(cadence_ms.saturating_mul(2))
         .max(refresh_ms.saturating_mul(2))
-        .max(raw_queue_stale_floor_ms());
+        .max(RAW_QUEUE_STALE_FLOOR_MS);
     let sample_age_ms = now.checked_sub(sampled_at);
-    let cache_age_ms = u64::try_from(entry.received_at.elapsed().as_millis()).ok();
+    let cache_age_ms = u64::try_from(provenance.received_at.elapsed().as_millis()).ok();
     let clock_step = now < sampled_at;
     let stale = clock_step
         || sample_age_ms.is_none_or(|age| age > stale_after_ms)
         || cache_age_ms.is_none_or(|age| age > stale_after_ms);
-    let invalid_window = clock_step || entry.counter_reset;
-    let down = raw_queue_direction(&entry.row.download);
-    let up = raw_queue_direction(&entry.row.upload);
+    let invalid_window = clock_step || provenance.counter_reset;
+    let down = entry.download.clone();
+    let up = entry.upload.clone();
+    let per_direction = !(down.per_tin_counters || up.per_tin_counters);
     Some(QueueStoreTransit {
         history: Vec::new(),
         history_head: 0,
         current_download: CakeTransit {
-            memory_used: entry.row.download.memory_used,
+            memory_used: down.memory_used,
         },
         current_upload: CakeTransit {
-            memory_used: entry.row.upload.memory_used,
+            memory_used: up.memory_used,
         },
         kind_down: down.kind.clone(),
         kind_up: up.kind.clone(),
-        per_direction: true,
+        per_direction,
         snapshot: Some(QueueSampleSnapshot {
             sampled_at_unix_ms: sampled_at,
             now_unix_ms: now,
@@ -1604,20 +1619,20 @@ pub fn raw_queue_snapshot(circuit_id: &str) -> Option<QueueStoreTransit> {
             cache_age_ms,
             clock_step,
             invalid_window,
-            elapsed_ms: entry.elapsed_ms,
+            elapsed_ms: provenance.elapsed_ms,
             cadence_ms,
             stale_after_ms,
-            sample_epoch_unix_ms: entry.sample_epoch_unix_ms,
-            sample_seq: entry.sample_seq,
-            actor_gap: entry.actor_gap,
+            sample_epoch_unix_ms: provenance.sample_epoch_unix_ms,
+            sample_seq: provenance.sample_seq,
+            actor_gap: provenance.actor_gap,
             stale,
-            counter_reset: entry.counter_reset,
+            counter_reset: provenance.counter_reset,
             download: down,
             upload: up,
         }),
         history_len: 0,
         watch_expires_at_unix_ms: None,
-        acm: entry.row.acm.as_deref().map(acm_circuit),
+        acm: entry.acm.clone(),
     })
 }
 
@@ -1777,6 +1792,7 @@ fn refresh_queue_stats(socket: &Path) {
         Vec::with_capacity(slots.len());
     let mut counts = QueueCounts::default();
     let mut failed = false;
+    let mut fresh_entries: FxHashMap<String, Arc<QueueSnapshotEntry>> = FxHashMap::default();
     // §lqos-74t.8.1 LIVE-GAP localizer (env-gated, diagnostic-only): the raw
     // cumulative `drop_pkts`/`aqm_marks`/`drop_pkts_queue_full` the bridge wire
     // carries vs the differenced `TOTAL_QUEUE_STATS` `GetQueueStatsTotal` reads.
@@ -1811,27 +1827,17 @@ fn refresh_queue_stats(socket: &Path) {
                 let (batch, batch_counts) = fold_queue_stats_rows(&reply.rows, &slot_to_circuit);
                 counts.cake += batch_counts.cake;
                 per_circuit.extend(batch);
-                // `.115`: fill the bounded interest/last-reply cache from this
-                // SAME reply (row + provenance). Build the Arc entries OUTSIDE
-                // the cache mutex (no row clone under the lock), then insert.
-                let interested = RAW_QUEUE_CACHE.lock().interesting_ids();
+                // `.115`: build the per-circuit queue snapshot from this SAME
+                // reply (row + that chunk's provenance). Nothing is gated on
+                // demand/interest; every live circuit in the reply is kept.
                 let received_at = Instant::now();
-                let mut to_cache: Vec<(String, Arc<RawQueueEntry>)> = Vec::new();
                 for row in &reply.rows {
                     if let Some(circuit_id) = slot_to_circuit.get(&row.slot_id) {
                         impact_qdisc_rows.push((circuit_id.clone(), row.clone()));
-                        if interested.contains(circuit_id) {
-                            to_cache.push((
-                                circuit_id.clone(),
-                                raw_queue_entry(row, &reply, received_at),
-                            ));
-                        }
-                    }
-                }
-                if !to_cache.is_empty() {
-                    let mut cache = RAW_QUEUE_CACHE.lock();
-                    for (circuit_id, entry) in to_cache {
-                        cache.put_entry(&circuit_id, entry);
+                        fresh_entries.insert(
+                            circuit_id.clone(),
+                            raw_queue_entry(row, &reply, received_at),
+                        );
                     }
                 }
             }
@@ -1841,9 +1847,15 @@ fn refresh_queue_stats(socket: &Path) {
     // A truncated read must not present as a full one.
     let read_empty = !slots.is_empty() && per_circuit.is_empty();
     let rows = per_circuit.len();
-    // `.115`: drop cache entries/interest for circuits that left the snapshot.
-    let live: FxHashSet<String> = slot_to_circuit.values().cloned().collect();
-    RAW_QUEUE_CACHE.lock().retain_live(&live);
+    // Publish atomically only when the whole population was read cleanly;
+    // a partial/failed poll keeps the previous snapshot (age makes it stale).
+    if slots.is_empty() {
+        QUEUE_SNAPSHOT.store(Arc::new(QueueSnapshot::default()));
+    } else if !failed && fresh_entries.len() == slot_to_circuit.len() {
+        QUEUE_SNAPSHOT.store(Arc::new(QueueSnapshot {
+            entries: fresh_entries,
+        }));
+    }
     ALL_QUEUE_SUMMARY.update(per_circuit, counts);
     let q_stale = failed || read_empty;
     set_queue_stats_stale(q_stale);
@@ -1920,6 +1932,20 @@ fn refresh_queue_stats(socket: &Path) {
             stormguard_enabled,
             ethernet_caps: eth_summary,
         });
+        // P4a–c transport-only rows: emitted at most once per 60 s after this
+        // fold, only when protocol v3 is negotiated. Pure projections; the
+        // tracker/UI outputs above are unchanged.
+        let availability = p4_transport::ImpactAvailability {
+            qoo: qoo_snap.is_some(),
+            acm: acm_snap.as_ref().is_some(),
+            stormguard: stormguard_enabled,
+        };
+        p4_transport::maybe_emit_p4(
+            now_unix_secs,
+            &snapshot,
+            &impact_qdisc_rows,
+            availability,
+        );
     }
     if trace {
         let (
@@ -2357,7 +2383,7 @@ fn poll_and_store_with(
             rate_memory
                 .rows
                 .retain(|_, (_, seen_at)| captured.saturating_sub(*seen_at) <= LAST_GOOD_WINDOW_MS);
-            let by_ip = build_by_ip_rates(&deltas, &next.hosts);
+            let by_ip = build_by_ip_rates(&deltas, &next.hosts, next.captured_at_millis);
             // `.49.1`: the SEPARATE best-effort host map (never `by_ip`).
             let best_effort_by_ip =
                 build_best_effort_by_ip(&next.best_effort_hosts, next.captured_at_millis);
@@ -2612,6 +2638,7 @@ fn poll_and_store_with(
                             .unwrap_or(raw_parent);
                         AcmV2ResolvedLane {
                             bridge_circuit_id: entry.circuit_id,
+                            direction: acm_lane_direction(entry.direction),
                             circuit_id,
                             circuit_name,
                             parent_node,
@@ -2631,6 +2658,7 @@ fn poll_and_store_with(
                             .unwrap_or(node.node_name);
                         AcmV2ResolvedSharedNode {
                             node_id: node.node_id,
+                            direction: acm_lane_direction(node.direction),
                             node_name: friendly,
                             signals: node.signals,
                         }
@@ -2754,6 +2782,7 @@ fn interval_rate(
 fn build_by_ip_rates(
     deltas: &FxHashMap<HostKey, translate::HostDelta>,
     hosts: &[analytics_ipc::HostRow],
+    captured_at_millis: u64,
 ) -> FxHashMap<IpAddr, IpLiveRow> {
     let mut by_ip: FxHashMap<IpAddr, IpLiveRow> = FxHashMap::default();
     for (key, delta) in deltas {
@@ -2770,15 +2799,27 @@ fn build_by_ip_rates(
         entry.tcp_packets += delta.tcp_packets;
         entry.tcp_retransmits += delta.tcp_retransmits;
     }
-    // K2 slice 1: per-IP RTT p50 (nanos) from the host rows' raw samples.
+    // K2 slice 1: per-IP RTT p50 (nanos) from the host rows' raw samples, plus
+    // the same last-seen age math as the unknown-IP surface so device overlays
+    // can aggregate a real age across subnets.
     let mut samples: FxHashMap<IpAddr, Vec<u32>> = FxHashMap::default();
+    let mut last_seen: FxHashMap<IpAddr, u64> = FxHashMap::default();
     for row in hosts {
+        let ip = row.id.subscriber_ip;
+        let age = translate::age_nanos(captured_at_millis, row);
+        last_seen
+            .entry(ip)
+            .and_modify(|current| *current = (*current).min(age))
+            .or_insert(age);
         if !row.rtt_samples_us.is_empty() {
             samples
-                .entry(row.id.subscriber_ip)
+                .entry(ip)
                 .or_default()
                 .extend_from_slice(&row.rtt_samples_us);
         }
+    }
+    for (ip, age) in last_seen {
+        by_ip.entry(ip).or_default().last_seen_nanos = age;
     }
     for (ip, samples) in samples {
         if let Some(p50) = translate::percentile_nanos(&samples) {
@@ -4420,7 +4461,7 @@ mod tests {
             ..AnalyticsSnapshot::default()
         };
         let (deltas, _) = translate::difference(&prev_seeds, 0, &next);
-        let by_ip = build_by_ip_rates(&deltas, &next.hosts);
+        let by_ip = build_by_ip_rates(&deltas, &next.hosts, next.captured_at_millis);
         assert_eq!(
             total_sent_packets_per_second(&by_ip),
             protocol.total(),
@@ -4480,7 +4521,7 @@ mod tests {
             ..AnalyticsSnapshot::default()
         };
         let (deltas, _) = translate::difference(&prev_seeds, 0, &next);
-        let by_ip = build_by_ip_rates(&deltas, &next.hosts);
+        let by_ip = build_by_ip_rates(&deltas, &next.hosts, next.captured_at_millis);
         let all_protocol = total_sent_packets_per_second(&by_ip);
         assert_eq!(
             all_protocol,
@@ -5438,7 +5479,7 @@ mod tree_live_tests {
                 tcp_retransmits: 0,
             },
         );
-        let by_ip = build_by_ip_rates(&deltas, &[]);
+        let by_ip = build_by_ip_rates(&deltas, &[], 0);
         let a = by_ip.get(&ip_a).expect("ip a present");
         assert_eq!(a.bytes_per_second.down, 11, "two hosts on one IP sum");
         assert_eq!(a.shaped_bytes_per_second.up, 20);
@@ -6372,9 +6413,11 @@ mod w1_do_not_track_tests {
 #[cfg(test)]
 mod raw_queue_tests {
     use super::*;
-    use analytics_ipc::{QdiscDetailRow, QdiscDirectionRow, QdiscTinRow, QueueStatsReply};
+    use analytics_ipc::{
+        QdiscDetailRow, QdiscDiffservMode, QdiscDirectionRow, QdiscTinRow, QueueStatsReply,
+    };
 
-    /// The cache is process-global; serialize the tests that seed/evict it.
+    /// The snapshot is process-global; serialize the tests that seed it.
     static RAW_QUEUE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn test_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -6392,6 +6435,7 @@ mod raw_queue_tests {
                         sent_bytes: sent,
                         backlog_bytes: 11,
                         sojourn_p99_ns: 22,
+                        ..Default::default()
                     }]
                 } else {
                     Vec::new()
@@ -6401,8 +6445,7 @@ mod raw_queue_tests {
                 drop_pkts: 5,
                 drop_pkts_queue_full: 1,
                 aqm_marks: 6,
-                refused_pkts: 0,
-                refused_bytes: 0,
+                ..Default::default()
             },
             upload: QdiscDirectionRow::default(),
             rtt_histogram: Default::default(),
@@ -6425,9 +6468,9 @@ mod raw_queue_tests {
 
     fn seed(circuit_id: &str, reply: &QueueStatsReply) {
         let entry = raw_queue_entry(&reply.rows[0], reply, Instant::now());
-        let mut cache = RAW_QUEUE_CACHE.lock();
-        cache.note_interest(circuit_id);
-        cache.put_entry(circuit_id, entry);
+        let mut entries = FxHashMap::default();
+        entries.insert(circuit_id.to_string(), entry);
+        QUEUE_SNAPSHOT.store(Arc::new(QueueSnapshot { entries }));
     }
 
     #[test]
@@ -6449,6 +6492,7 @@ mod raw_queue_tests {
                 ..Default::default()
             },
             virtual_lane: None,
+            virtual_lane_upload: None,
         }));
         let mapped = acm_sample(&r).expect("acm row");
         assert_eq!(mapped.class, lqos_bus::AcmClass::Local);
@@ -6465,7 +6509,7 @@ mod raw_queue_tests {
     }
 
     #[test]
-    fn snapshot_is_cache_only_zero_socket_on_hit_and_miss() {
+    fn snapshot_is_always_on_and_zero_socket_on_hit_and_miss() {
         let _mode = with_bridge_mode(true);
         let _guard = test_lock();
         let before = analytics_ipc::queue_stats_socket_calls();
@@ -6475,14 +6519,10 @@ mod raw_queue_tests {
             before,
             "a miss must not call the analytics socket"
         );
-        assert!(
-            RAW_QUEUE_CACHE.lock().interest.contains("cold-circuit"),
-            "a miss records bounded interest for the next actor poll"
-        );
         let now = unix_now_ms();
         let r = reply(Some(now.saturating_sub(100)), 42, 4_242, true);
         seed("c1", &r);
-        let transit = raw_queue_snapshot("c1").expect("cache hit");
+        let transit = raw_queue_snapshot("c1").expect("snapshot hit");
         assert_eq!(
             analytics_ipc::queue_stats_socket_calls(),
             before,
@@ -6500,6 +6540,77 @@ mod raw_queue_tests {
         assert!(transit.watch_expires_at_unix_ms.is_none());
         assert!(!snapshot.stale);
         assert!(!snapshot.clock_step);
+    }
+
+    #[test]
+    fn modern_wire_maps_tin_identity_and_per_tin_counters() {
+        let _mode = with_bridge_mode(true);
+        let _guard = test_lock();
+        let mut r = row(1_000, true);
+        r.download.diffserv_mode = QdiscDiffservMode::Diffserv4;
+        r.download.tin_count = 4;
+        r.download.sojourn_window_ms = 1_000;
+        r.download.tins = vec![
+            QdiscTinRow {
+                sent_bytes: 1_000,
+                backlog_bytes: 10,
+                sojourn_p99_ns: 268_435_455,
+                tin: 0,
+                drop_pkts: 3,
+                aqm_marks: 2,
+                sojourn_samples: 9,
+            },
+            QdiscTinRow {
+                sent_bytes: 0,
+                backlog_bytes: 0,
+                sojourn_p99_ns: 268_435_455,
+                tin: 1,
+                drop_pkts: 0,
+                aqm_marks: 0,
+                sojourn_samples: 0,
+            },
+        ];
+        let reply = QueueStatsReply {
+            rows: vec![r],
+            sampled_at_unix_ms: Some(unix_now_ms()),
+            elapsed_ms: Some(200),
+            cadence_ms: 200,
+            sample_epoch_unix_ms: 1,
+            sample_seq: 2,
+            actor_gap: false,
+            counter_reset: false,
+        };
+        seed("modern", &reply);
+        let transit = raw_queue_snapshot("modern").expect("modern hit");
+        assert!(!transit.per_direction, "modern wire has per-tin drops/marks");
+        let snap = transit.snapshot.unwrap();
+        assert_eq!(snap.download.diffserv_mode, lqos_bus::QueueDiffservMode::Diffserv4);
+        assert_eq!(snap.download.tin_count, 4);
+        assert_eq!(snap.download.sojourn_window_ms, 1_000);
+        assert!(snap.download.per_tin_counters);
+        assert_eq!(snap.download.tins[0].tin, 0);
+        assert_eq!(snap.download.tins[0].drop_pkts, Some(3));
+        assert_eq!(snap.download.tins[0].aqm_marks, Some(2));
+        assert_eq!(snap.download.tins[0].sojourn_samples, Some(9));
+        assert_eq!(snap.download.tins[0].sojourn_p99_ns, 201_326_592);
+        assert_eq!(snap.download.tins[1].tin, 1);
+        assert_eq!(snap.download.tins[1].sojourn_samples, Some(0));
+    }
+
+    #[test]
+    fn legacy_wire_keeps_positional_tins_and_no_per_tin_counters() {
+        let _mode = with_bridge_mode(true);
+        let _guard = test_lock();
+        let r = reply(Some(unix_now_ms()), 7, 10, true);
+        seed("legacy", &r);
+        let transit = raw_queue_snapshot("legacy").expect("legacy hit");
+        assert!(transit.per_direction);
+        let snap = transit.snapshot.unwrap();
+        assert_eq!(snap.download.tins[0].tin, 0);
+        assert_eq!(snap.download.tins[0].sojourn_samples, None);
+        assert_eq!(snap.download.tins[0].drop_pkts, None);
+        assert_eq!(snap.download.tins[0].aqm_marks, None);
+        assert_eq!(snap.download.tins[0].sojourn_p99_ns, 22);
     }
 
     #[test]
@@ -6550,39 +6661,7 @@ mod raw_queue_tests {
     }
 
     #[test]
-    fn entries_and_interest_are_dropped_when_a_circuit_leaves() {
-        let _mode = with_bridge_mode(true);
-        let _guard = test_lock();
-        let r = reply(Some(unix_now_ms()), 3, 1, true);
-        seed("gone", &r);
-        RAW_QUEUE_CACHE.lock().retain_live(&FxHashSet::default());
-        assert!(
-            !RAW_QUEUE_CACHE.lock().entries.contains_key("gone"),
-            "the entry is dropped when the circuit leaves the snapshot"
-        );
-        assert!(
-            !RAW_QUEUE_CACHE.lock().interest.contains("gone"),
-            "the interest is dropped too"
-        );
-        // A later request is an explicit miss (and re-records interest).
-        assert!(raw_queue_snapshot("gone").is_none());
-    }
-
-    #[test]
-    fn the_last_reply_cache_is_bounded() {
-        let _mode = with_bridge_mode(true);
-        let _guard = test_lock();
-        let r = reply(Some(unix_now_ms()), 1, 1, true);
-        let cap = raw_queue_cache_cap();
-        for index in 0..(cap + 50) {
-            seed(&format!("cap-{index}"), &r);
-        }
-        assert!(RAW_QUEUE_CACHE.lock().entries.len() <= cap);
-        assert!(RAW_QUEUE_CACHE.lock().interest.len() <= cap);
-    }
-
-    #[test]
-    fn an_old_payload_decodes_with_snapshot_none() {
+    fn old_payload_decodes_with_snapshot_none() {
         let old = r#"{"history":[],"history_head":0,
             "current_download":{"memory_used":1},
             "current_upload":{"memory_used":2},

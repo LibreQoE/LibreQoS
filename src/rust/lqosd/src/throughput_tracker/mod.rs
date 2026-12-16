@@ -342,12 +342,14 @@ fn bridge_live_ip_stats(
     row: &crate::bridge_analytics::IpLiveRow,
     catalog: &lqos_network_devices::NetworkDevicesCatalog,
 ) -> IpStats {
-    let slots = crate::bridge_broker::applied_slot_circuits_snapshot();
     let circuit_id = catalog
         .device_longest_match_for_ip(&XdpIpAddress::from_ip(*ip))
         .map(|(_, device)| device.circuit_id.clone())
         .filter(|id| !id.trim().is_empty())
-        .or_else(|| slot_circuit_id(&slots, row.slot))
+        .or_else(|| {
+            let slots = crate::bridge_broker::applied_slot_circuits_snapshot();
+            slot_circuit_id(&slots, row.slot)
+        })
         .unwrap_or_default();
     IpStats {
         ip_address: ip.to_string(),

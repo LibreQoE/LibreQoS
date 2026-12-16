@@ -33,6 +33,7 @@ v2.0.
 - [Splynx](integrations-splynx-es.md)
 - [UISP](integrations-uisp-es.md)
 - [Netzur](integrations-netzur-es.md)
+- [ISPBox](integrations-ispbox-es.md)
 - [VISP](integrations-visp-es.md)
 - [WISPGate](integrations-wispgate-es.md)
 - [Powercode](integrations-powercode-es.md)
@@ -44,6 +45,7 @@ v2.0.
 integrations-splynx-es
 integrations-uisp-es
 integrations-netzur-es
+integrations-ispbox-es
 integrations-visp-es
 integrations-wispgate-es
 integrations-powercode-es
@@ -96,6 +98,7 @@ siendo únicos.
 | Splynx | Sí | Network sites y nodos AP/sitio. |
 | Sonar | Sí | Nodos de sitio y AP. |
 | Netzur | Parcial | Solo cuando los datos de zona tienen un ID de zona estable. |
+| ISPBox | Sí | Nodos de sitio, AP y router con IDs estables (`ispbox:*`). |
 | VISP | Parcial | Cuando las relaciones IRM de VISP están completas; si no, conexión plana. |
 | Powercode | No | No genera nodos de topología. |
 | WISPGate | No | No genera nodos de topología. |

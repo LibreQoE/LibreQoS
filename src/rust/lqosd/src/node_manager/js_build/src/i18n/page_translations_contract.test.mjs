@@ -299,6 +299,20 @@ const PAGES = [
         ],
     },
     {
+        // Peer coordination: the shared key status and validation sentences are
+        // rendered by the bundle, while the labels and help live in the markup.
+        name: "config_peer_coordination",
+        markup: [new URL("../../../static2/config_peer_coordination.html", import.meta.url)],
+        bundles: [new URL("../config_peer_coordination.js", import.meta.url)],
+        pinned: [
+            "config.peer_coordination.title",
+            "config.peer_coordination.peers_help",
+            "config.peer_coordination.validation.key_required",
+            "config.peer_coordination.validation.peer_invalid",
+            "config.peer_coordination.saved",
+        ],
+    },
+    {
         // S3d: the UISP screen keeps the product name literal but translates
         // everything around it, so the pin names the page title, one <code>
         // paragraph the bundle writes, the shared Clear action and the two
@@ -468,6 +482,17 @@ const PAGES = [
             "config.netzur.api_url_help",
             "config.netzur.validation.timeout_positive",
             "config.netzur.saved",
+        ],
+    },
+    {
+        name: "config_ispbox",
+        markup: [new URL("../../../static2/config_ispbox.html", import.meta.url)],
+        bundles: [new URL("../config_ispbox.js", import.meta.url)],
+        pinned: [
+            "config.ispbox.title",
+            "config.ispbox.api_url_help",
+            "config.ispbox.validation.timeout_positive",
+            "config.ispbox.saved",
         ],
     },
     {
@@ -796,21 +821,21 @@ test("the dashlet menu carries catalog keys and keeps its key count", async () =
 
 // The config menu is rendered by `config_helper.renderConfigMenu`, which every
 // config page imports, so its labels are pinned here instead of on one page.
-// Nineteen sections carry catalog keys and the integration product names beside
+// Twenty sections carry catalog keys and the integration product names beside
 // them stay literal; the count is the ratchet, so a new section adds a key to
 // this list, to both catalogs and to the menu.
 test("the config menu carries catalog keys and keeps its key count", async () => {
     const helper = await readFile(new URL("../config/config_helper.js", import.meta.url), "utf8");
     const menu = helper.slice(helper.indexOf("const INTEGRATION_PAGES"), helper.indexOf("function configMenuItemActive"));
     const labels = keysOf(menu, /\bt\("(config\.common\.menu\.[a-z_]+)"\)/g);
-    assert.equal(labels.size, 19, "the config menu's label key count is the ratchet");
+    assert.equal(labels.size, 20, "the config menu's label key count is the ratchet");
     for (const key of labels) {
         assert.ok(key in EN && key in ES, `config menu key "${key}" is not in both catalogs`);
     }
     // `text:` values that are not a key must be a product name: a new English
     // section label would otherwise slip in beside the translated rows.
     assert.equal(
-        /\btext: "(?!StormGuard|Splynx|Netzur|VISP|UISP|Powercode|Sonar|WispGate)/.test(menu),
+        /\btext: "(?!StormGuard|Splynx|Netzur|ISPBox|VISP|UISP|Powercode|Sonar|WispGate)/.test(menu),
         false,
         "the config menu must not carry an English label beside the catalog keys",
     );

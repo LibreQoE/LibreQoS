@@ -75,6 +75,7 @@ strum = {  version = "0.26.3", features = ["derive"] }
 default-net = {  workspace = true }
 rand = { version = "0.8.6", default-features = false, features = ["std", "std_rng"] }
 serde_cbor = { workspace = true }
+serde_bytes = { workspace = true }
 timerfd = {  workspace = true }
 crossbeam-channel = { workspace = true }
 arc-swap = {  workspace = true }
@@ -105,6 +106,11 @@ futures-util = "0.3.31"
 [dev-dependencies]
 tokio = { version = "1", features = [ "full", "test-util" ] }
 toml = { workspace = true }
+# Test-only: the suggestion-client HTTPS fixture runs a self-signed rustls
+# listener on loopback. The production client already reaches the same crate
+# through lqos_utils; this makes the server side available to `mcp.rs` tests
+# without changing the shipped dependency graph.
+rustls = { workspace = true }
 # Test-only: counts `WebUsers::load_or_create` at the file-read seam, so the
 # tests can witness that the per-request account question never re-reads the
 # users file. The shipped dependency above is the same crate without the

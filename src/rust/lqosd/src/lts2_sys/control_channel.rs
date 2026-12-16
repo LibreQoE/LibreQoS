@@ -14,8 +14,11 @@ use crate::bridge_analytics::lts2_flow_export::{circuit_hash_for_flow, median_us
 use crate::lts2_sys::capabilities;
 use crate::lts2_sys::license_grant;
 use crate::lts2_sys::lts2_client::{LicenseStatus, set_license_status};
+use crate::lts2_sys::protocol_v3::WIRE_VERSION_V3;
 use lqos_probe::ProbeClass;
 use lqos_utils::units::DownUpOrder;
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 
 mod messages;
 use crate::throughput_tracker::{
@@ -30,6 +33,235 @@ const SOCKET_SENDER_QUEUE_DEPTH: usize = 32;
 const STREAMING_CIRCUIT_FLOW_WINDOW: Duration = Duration::from_secs(300);
 
 type ControlSocketWriter = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+
+/// The negotiated ingest wire protocol snapshot.
+///
+/// `protocol == None` is the initial state and serializes v2 before the first
+/// Welcome. `Some(2)` is the sticky fallback for this process; `Some(3)` is
+/// negotiated v3 (cleared on disconnect) and enables every populated family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WireProtocolSnapshot {
+    pub protocol: Option<u8>,
+}
+
+impl WireProtocolSnapshot {
+    pub const FRESH: Self = Self { protocol: None };
+
+    /// The wire protocol actually used for a session: unnegotiated state and
+    /// the sticky fallback both use v2.
+    pub fn effective_protocol(self) -> u8 {
+        self.protocol.unwrap_or(2)
+    }
+}
+
+impl Default for WireProtocolSnapshot {
+    fn default() -> Self {
+        Self::FRESH
+    }
+}
+
+/// Local encoding tag carried with queued ingest chunks so a stale v3 queue
+/// can never be transmitted on a connection that negotiated v2.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WireEncoding {
+    V2,
+    V3,
+}
+
+impl WireEncoding {
+    pub(crate) fn protocol(self) -> u8 {
+        match self {
+            Self::V2 => 2,
+            Self::V3 => WIRE_VERSION_V3,
+        }
+    }
+}
+
+/// Result of applying one Welcome to the protocol state machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WelcomeTransition {
+    /// An invalid Welcome never authorizes or changes negotiation state.
+    Ignored,
+    NegotiatedV3,
+    StayedV3,
+    /// The first transition into sticky v2 fallback.
+    FallbackV2,
+    StayedV2,
+}
+
+/// Pure protocol negotiation state (isolated per test; one global instance in
+/// production).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct ProtocolNegotiation {
+    snapshot: WireProtocolSnapshot,
+}
+
+impl ProtocolNegotiation {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn snapshot(&self) -> WireProtocolSnapshot {
+        self.snapshot
+    }
+
+    pub(crate) fn apply_welcome(&mut self, valid: bool, protocol: Option<u8>) -> WelcomeTransition {
+        if !valid {
+            return WelcomeTransition::Ignored;
+        }
+        if self.snapshot.protocol == Some(2) {
+            return WelcomeTransition::StayedV2;
+        }
+        if protocol == Some(WIRE_VERSION_V3) {
+            let transition = if self.snapshot.protocol == Some(3) {
+                WelcomeTransition::StayedV3
+            } else {
+                WelcomeTransition::NegotiatedV3
+            };
+            self.snapshot = WireProtocolSnapshot { protocol: Some(3) };
+            transition
+        } else {
+            self.snapshot = WireProtocolSnapshot { protocol: Some(2) };
+            WelcomeTransition::FallbackV2
+        }
+    }
+
+    /// Clear a transient v3 selection before reconnecting, preserving sticky
+    /// v2 and the initial `None` state.
+    pub(crate) fn on_disconnect(&mut self) {
+        if self.snapshot.protocol == Some(3) {
+            self.snapshot = WireProtocolSnapshot::FRESH;
+        }
+    }
+}
+
+static WIRE_PROTOCOL: Lazy<Mutex<ProtocolNegotiation>> =
+    Lazy::new(|| Mutex::new(ProtocolNegotiation::new()));
+
+#[cfg(test)]
+thread_local! {
+    /// Per-thread test override; `None` means "read the global state".
+    static TEST_WIRE_PROTOCOL_OVERRIDE: std::cell::Cell<Option<WireProtocolSnapshot>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test-only RAII guard restoring the thread-local snapshot override on drop
+/// (including panic unwind).
+#[cfg(test)]
+pub(crate) struct WireProtocolSnapshotOverride {
+    previous: Option<WireProtocolSnapshot>,
+}
+
+#[cfg(test)]
+impl Drop for WireProtocolSnapshotOverride {
+    fn drop(&mut self) {
+        TEST_WIRE_PROTOCOL_OVERRIDE.with(|slot| slot.set(self.previous));
+    }
+}
+
+/// Override the protocol snapshot for the current test thread until the
+/// returned guard drops. Other threads (and the global negotiation state) are
+/// unaffected.
+#[cfg(test)]
+pub(crate) fn override_wire_protocol_snapshot_for_test(
+    snapshot: WireProtocolSnapshot,
+) -> WireProtocolSnapshotOverride {
+    let previous = TEST_WIRE_PROTOCOL_OVERRIDE.with(|slot| slot.replace(Some(snapshot)));
+    WireProtocolSnapshotOverride { previous }
+}
+
+/// The current negotiated protocol snapshot for logging and capabilities.
+pub(crate) fn wire_protocol_snapshot() -> WireProtocolSnapshot {
+    #[cfg(test)]
+    if let Some(snapshot) = TEST_WIRE_PROTOCOL_OVERRIDE.with(|slot| slot.get()) {
+        return snapshot;
+    }
+    WIRE_PROTOCOL.lock().snapshot()
+}
+
+fn apply_welcome(
+    negotiation: &Mutex<ProtocolNegotiation>,
+    valid: bool,
+    protocol: Option<u8>,
+) -> bool {
+    let transition = negotiation.lock().apply_welcome(valid, protocol);
+    match transition {
+        WelcomeTransition::Ignored => {}
+        WelcomeTransition::NegotiatedV3 | WelcomeTransition::StayedV3 => {
+            info!(
+                target: "lqos_lts_volume",
+                "LTS2 wire protocol negotiated: protocol={}",
+                WIRE_VERSION_V3
+            );
+        }
+        WelcomeTransition::FallbackV2 => {
+            warn!(
+                target: "lqos_lts_volume",
+                "LTS2 wire protocol fallback: server did not advertise protocol 3; using protocol=2 for this process"
+            );
+        }
+        WelcomeTransition::StayedV2 => {
+            debug!(target: "lqos_lts_volume", "LTS2 wire protocol stays at protocol=2 (sticky)");
+        }
+    }
+    valid
+}
+
+fn on_control_channel_disconnect(negotiation: &Mutex<ProtocolNegotiation>) {
+    negotiation.lock().on_disconnect();
+}
+
+/// Whether a queued session may be sent on a connection with this snapshot.
+/// Queued v2 stays compatible with every connection; a v3 payload is only
+/// valid on a connection that negotiated v3.
+pub(crate) fn chunks_permitted_on_connection(
+    encoding: WireEncoding,
+    snapshot: WireProtocolSnapshot,
+) -> bool {
+    match encoding {
+        WireEncoding::V2 => true,
+        WireEncoding::V3 => snapshot.protocol == Some(WIRE_VERSION_V3),
+    }
+}
+
+/// Map a control-channel `SubmitChunks` command to the connection-channel
+/// command handed to `persistent_connection`; every other command returns
+/// `None` so the remaining arms stay unchanged.
+pub(crate) fn submit_chunks_to_connection(
+    command: ControlChannelCommand,
+) -> Option<ConnectionCommand> {
+    match command {
+        ControlChannelCommand::SubmitChunks {
+            serial,
+            chunks,
+            encoding,
+        } => Some(ConnectionCommand::SubmitChunks {
+            serial,
+            chunks,
+            encoding,
+        }),
+        _ => None,
+    }
+}
+
+/// Decide whether one queued ingest session may be transmitted on the
+/// connection snapshot. Permitted chunks are returned unchanged for
+/// `send_ingest_batch`; a stale payload returns a warning diagnostic.
+fn prepare_chunks_for_send(
+    chunks: Vec<Vec<u8>>,
+    serial: usize,
+    encoding: WireEncoding,
+    snapshot: WireProtocolSnapshot,
+) -> std::result::Result<Vec<Vec<u8>>, String> {
+    if !chunks_permitted_on_connection(encoding, snapshot) {
+        return Err(format!(
+            "LTS2 ingest session DROPPED: stale protocol={} payload on a protocol={} connection (serial={serial})",
+            encoding.protocol(),
+            snapshot.effective_protocol()
+        ));
+    }
+    Ok(chunks)
+}
 
 /// The shaper's build version, shared by the `License` message and the
 /// Insight sign-up start request so both report the same string.
@@ -78,6 +310,7 @@ pub enum ControlChannelCommand {
     SubmitChunks {
         serial: usize,
         chunks: Vec<Vec<u8>>,
+        encoding: WireEncoding,
     },
     FetchHistory {
         request: messages::RemoteInsightRequest,
@@ -120,6 +353,7 @@ pub enum ConnectionCommand {
     SubmitChunks {
         serial: usize,
         chunks: Vec<Vec<u8>>,
+        encoding: WireEncoding,
     },
     FetchHistory {
         request: messages::RemoteInsightRequest,
@@ -185,8 +419,10 @@ async fn control_channel_loop(mut builder: ControlChannelBuilder) -> Result<()> 
 
     while let Some(cmd) = builder.rx.recv().await {
         match cmd {
-            ControlChannelCommand::SubmitChunks { serial, chunks } => {
-                let _ = tx.try_send(ConnectionCommand::SubmitChunks { serial, chunks });
+            command @ ControlChannelCommand::SubmitChunks { .. } => {
+                if let Some(command) = submit_chunks_to_connection(command) {
+                    let _ = tx.try_send(command);
+                }
             }
             ControlChannelCommand::FetchHistory { request, responder } => {
                 if let Err(err) =
@@ -453,17 +689,29 @@ async fn persistent_connection(
                     command = rx.recv() => {
                         debug!("Got command");
                         match command {
-                            Some(ConnectionCommand::SubmitChunks { serial, chunks }) => {
+                            Some(ConnectionCommand::SubmitChunks {
+                                serial,
+                                chunks,
+                                encoding,
+                            }) => {
                                 if !permitted {
                                     debug!("Not permitted to send chunks yet");
                                     continue 'message_pump;
                                 }
-                                let Ok(byte_count) =
-                                    send_ingest_batch(&mut write, serial, chunks).await
-                                else {
-                                    break 'message_pump;
-                                };
-                                debug!("Submitted {} bytes for ingestion", byte_count);
+                                let snapshot = wire_protocol_snapshot();
+                                match prepare_chunks_for_send(chunks, serial, encoding, snapshot) {
+                                    Ok(chunks) => {
+                                        let Ok(byte_count) =
+                                            send_ingest_batch(&mut write, serial, chunks).await
+                                        else {
+                                            break 'message_pump;
+                                        };
+                                        debug!("Submitted {} bytes for ingestion", byte_count);
+                                    }
+                                    Err(diagnostic) => {
+                                        warn!(target: "lqos_lts_volume", "{diagnostic}");
+                                    }
+                                }
                             }
                             Some(ConnectionCommand::FetchHistory { request, responder }) => {
                                 if !permitted {
@@ -824,16 +1072,20 @@ async fn persistent_connection(
                                 };
                                 // TODO: Handle incoming messages here
                                 match msg {
-                                    messages::WsMessage::Welcome { valid, license_state, expiration_date } => {
+                                    messages::WsMessage::Welcome { valid, license_state, expiration_date, protocol } => {
                                         info!("Control channel connected. License valid={valid}, state={license_state}, expires_unix={expiration_date}");
-                                        if valid {
+                                        permitted = apply_welcome(
+                                            &WIRE_PROTOCOL,
+                                            valid,
+                                            protocol,
+                                        );
+                                        if permitted {
                                             set_license_status(LicenseStatus {
                                                 license_type: license_state,
                                                 trial_expires: expiration_date as i32,
                                             });
                                             capabilities::clear_bootstrap_suppression();
                                             capabilities::set_control_service_reachable(true);
-                                            permitted = true;
                                             sleep_seconds = 60;
                                             // Flush any pending chatbot messages now that we're permitted
                                             if !pending_chatbot_messages.is_empty() {
@@ -1160,6 +1412,7 @@ async fn persistent_connection(
                 }
             }
         }
+        on_control_channel_disconnect(&WIRE_PROTOCOL);
         capabilities::set_control_service_reachable(false);
         debug!("Sleeping before reconnecting the persistent channel");
         capabilities::wait_for_control_channel_retry(Duration::from_secs(sleep_seconds)).await;
@@ -2581,5 +2834,393 @@ mod tests {
                 "license key {malformed:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn fresh_protocol_state_serializes_v2() {
+        let state = ProtocolNegotiation::new();
+        assert_eq!(state.snapshot(), WireProtocolSnapshot::FRESH);
+        assert_eq!(state.snapshot().protocol, None);
+        assert_eq!(state.snapshot().effective_protocol(), 2);
+    }
+
+    #[test]
+    fn valid_welcome_without_protocol_falls_back_to_sticky_v2_once() {
+        let mut state = ProtocolNegotiation::new();
+        assert_eq!(
+            state.apply_welcome(true, None),
+            WelcomeTransition::FallbackV2
+        );
+        assert_eq!(state.snapshot(), WireProtocolSnapshot { protocol: Some(2) });
+        // A second legacy reconnect must not log another fallback transition.
+        assert_eq!(state.apply_welcome(true, None), WelcomeTransition::StayedV2);
+    }
+
+    #[test]
+    fn invalid_welcome_cannot_authorize_or_negotiate_v3() {
+        let mut state = ProtocolNegotiation::new();
+        assert_eq!(
+            state.apply_welcome(false, Some(3)),
+            WelcomeTransition::Ignored
+        );
+        assert_eq!(state.snapshot(), WireProtocolSnapshot::FRESH);
+        assert_ne!(state.snapshot().protocol, Some(3));
+    }
+
+    #[test]
+    fn protocol_three_alone_negotiates_v3() {
+        let mut state = ProtocolNegotiation::new();
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::NegotiatedV3
+        );
+        assert_eq!(state.snapshot().protocol, Some(3));
+        assert_eq!(state.snapshot().effective_protocol(), 3);
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::StayedV3
+        );
+    }
+
+    #[test]
+    fn other_protocol_values_fall_back_to_sticky_v2() {
+        for other in [Some(0u8), Some(2), Some(4), Some(255)] {
+            let mut state = ProtocolNegotiation::new();
+            assert_eq!(
+                state.apply_welcome(true, other),
+                WelcomeTransition::FallbackV2,
+                "protocol {other:?} must fall back"
+            );
+            assert_eq!(state.snapshot().protocol, Some(2));
+        }
+    }
+
+    #[test]
+    fn v3_disconnect_clears_transient_state_then_legacy_locks_v2() {
+        let mut state = ProtocolNegotiation::new();
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::NegotiatedV3
+        );
+        state.on_disconnect();
+        assert_eq!(
+            state.snapshot(),
+            WireProtocolSnapshot::FRESH,
+            "transient v3 is cleared on disconnect"
+        );
+
+        assert_eq!(
+            state.apply_welcome(true, None),
+            WelcomeTransition::FallbackV2
+        );
+        state.on_disconnect();
+        assert_eq!(
+            state.snapshot().protocol,
+            Some(2),
+            "sticky v2 survives disconnect"
+        );
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::StayedV2,
+            "a later v3 server cannot upgrade a sticky v2 process"
+        );
+        assert_eq!(state.snapshot().protocol, Some(2));
+    }
+
+    #[test]
+    fn legacy_then_v3_stays_v2() {
+        let mut state = ProtocolNegotiation::new();
+        assert_eq!(
+            state.apply_welcome(true, Some(2)),
+            WelcomeTransition::FallbackV2
+        );
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::StayedV2
+        );
+        assert_eq!(state.snapshot().protocol, Some(2));
+        assert_eq!(state.snapshot().effective_protocol(), 2);
+    }
+
+    #[test]
+    fn v3_reconnect_reaches_v3_again_without_sticky_v2() {
+        let mut state = ProtocolNegotiation::new();
+        state.apply_welcome(true, Some(3));
+        state.on_disconnect();
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::NegotiatedV3
+        );
+        assert_eq!(state.snapshot().protocol, Some(3));
+    }
+
+    #[test]
+    fn reconnect_downgrade_drops_queued_v3_and_same_protocol_reconnect_allows_it() {
+        let chunks = vec![vec![0x03, 0xaa]];
+        let mut state = ProtocolNegotiation::new();
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::NegotiatedV3
+        );
+        assert!(chunks_permitted_on_connection(
+            WireEncoding::V3,
+            state.snapshot()
+        ));
+
+        // A transient disconnect clears v3, so queued v3 is not permitted.
+        state.on_disconnect();
+        assert!(!chunks_permitted_on_connection(
+            WireEncoding::V3,
+            state.snapshot()
+        ));
+
+        // Same-protocol reconnect re-enables the queued v3 payload.
+        assert_eq!(
+            state.apply_welcome(true, Some(3)),
+            WelcomeTransition::NegotiatedV3
+        );
+        assert!(chunks_permitted_on_connection(
+            WireEncoding::V3,
+            state.snapshot()
+        ));
+
+        // A reconnect that negotiates v2 locks sticky v2 and drops queued v3.
+        state.on_disconnect();
+        assert_eq!(
+            state.apply_welcome(true, Some(2)),
+            WelcomeTransition::FallbackV2
+        );
+        assert!(!chunks_permitted_on_connection(
+            WireEncoding::V3,
+            state.snapshot()
+        ));
+        assert!(chunks_permitted_on_connection(
+            WireEncoding::V2,
+            state.snapshot()
+        ));
+        let diagnostic = prepare_chunks_for_send(chunks, 9, WireEncoding::V3, state.snapshot())
+            .expect_err("queued v3 must be dropped on a non-v3 connection");
+        assert!(diagnostic.to_lowercase().contains("stale"), "{diagnostic}");
+    }
+
+    #[test]
+    fn queued_encoding_guard_rejects_stale_v3_on_v2_and_keeps_v2_compatible() {
+        let v3 = WireProtocolSnapshot { protocol: Some(3) };
+        let v2 = WireProtocolSnapshot { protocol: Some(2) };
+        assert!(chunks_permitted_on_connection(WireEncoding::V3, v3));
+        assert!(!chunks_permitted_on_connection(WireEncoding::V3, v2));
+        assert!(!chunks_permitted_on_connection(
+            WireEncoding::V3,
+            WireProtocolSnapshot::FRESH
+        ));
+        for snapshot in [WireProtocolSnapshot::FRESH, v2, v3] {
+            assert!(
+                chunks_permitted_on_connection(WireEncoding::V2, snapshot),
+                "queued v2 stays compatible with protocol {:?}",
+                snapshot.protocol
+            );
+        }
+    }
+
+    #[test]
+    fn send_guard_keeps_permitted_chunks_unchanged_and_diagnoses_stale_drops() {
+        let chunks = vec![vec![1u8, 2, 3], vec![4, 5]];
+        let v3 = WireProtocolSnapshot { protocol: Some(3) };
+        let v2 = WireProtocolSnapshot { protocol: Some(2) };
+
+        for (encoding, snapshot) in [
+            (WireEncoding::V3, v3),
+            (WireEncoding::V2, v2),
+            (WireEncoding::V2, v3),
+        ] {
+            let prepared = prepare_chunks_for_send(chunks.clone(), 17, encoding, snapshot)
+                .expect("permitted payload should be sendable");
+            assert_eq!(
+                prepared, chunks,
+                "permitted chunks must pass through unchanged ({encoding:?}/{:?})",
+                snapshot.protocol
+            );
+        }
+
+        for snapshot in [v2, WireProtocolSnapshot::FRESH] {
+            let diagnostic =
+                prepare_chunks_for_send(chunks.clone(), 17, WireEncoding::V3, snapshot)
+                    .expect_err("stale v3 payload must not be sent");
+            let lowered = diagnostic.to_lowercase();
+            assert!(
+                lowered.contains("stale"),
+                "diagnostic must say stale: {diagnostic}"
+            );
+            assert!(
+                lowered.contains("drop"),
+                "diagnostic must say dropped: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("protocol=3"),
+                "diagnostic must name the payload protocol: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("protocol=2"),
+                "diagnostic must name the effective connection protocol: {diagnostic}"
+            );
+            assert!(
+                diagnostic.contains("serial=17"),
+                "diagnostic must include the serial: {diagnostic}"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_permission_and_disconnect() {
+        let negotiation = Mutex::new(ProtocolNegotiation::new());
+
+        // Invalid Welcome advertising v3 returns false and leaves fresh state.
+        assert!(!apply_welcome(&negotiation, false, Some(3)));
+        assert_eq!(negotiation.lock().snapshot(), WireProtocolSnapshot::FRESH);
+
+        // Valid Welcome advertising v3 permits and negotiates v3.
+        assert!(apply_welcome(&negotiation, true, Some(3)));
+        assert_eq!(
+            negotiation.lock().snapshot(),
+            WireProtocolSnapshot { protocol: Some(3) }
+        );
+
+        // A repeated invalid Welcome still returns false and is ignored.
+        assert!(!apply_welcome(&negotiation, false, Some(3)));
+        assert_eq!(negotiation.lock().snapshot().protocol, Some(3));
+
+        // Disconnect clears the transient v3 protocol.
+        on_control_channel_disconnect(&negotiation);
+        assert_eq!(negotiation.lock().snapshot(), WireProtocolSnapshot::FRESH);
+
+        // Disconnect directly after a valid v3 Welcome also clears it.
+        let direct = Mutex::new(ProtocolNegotiation::new());
+        assert!(apply_welcome(&direct, true, Some(3)));
+        assert_eq!(direct.lock().snapshot().protocol, Some(3));
+        on_control_channel_disconnect(&direct);
+        assert_eq!(direct.lock().snapshot(), WireProtocolSnapshot::FRESH);
+
+        // Sticky v2 survives disconnect.
+        let sticky = Mutex::new(ProtocolNegotiation::new());
+        assert!(apply_welcome(&sticky, true, None));
+        assert_eq!(sticky.lock().snapshot().protocol, Some(2));
+        on_control_channel_disconnect(&sticky);
+        assert_eq!(
+            sticky.lock().snapshot(),
+            WireProtocolSnapshot { protocol: Some(2) }
+        );
+    }
+
+    #[test]
+    fn non_submit_command_maps_to_none() {
+        let command = ControlChannelCommand::ChatSend {
+            request_id: 7,
+            text: "hello".to_string(),
+        };
+        assert!(
+            submit_chunks_to_connection(command).is_none(),
+            "non-SubmitChunks commands must not map to a connection command"
+        );
+    }
+
+    /// Decode one raw Welcome CBOR map, optionally carrying the removed
+    /// `features` key as a legacy compatibility input.
+    fn decode_welcome_protocol(
+        protocol: Option<serde_cbor::Value>,
+        legacy_features: Option<serde_cbor::Value>,
+    ) -> Option<u8> {
+        use serde_cbor::Value;
+        use std::collections::BTreeMap;
+        let mut fields = BTreeMap::from([
+            (Value::Text("valid".to_string()), Value::Bool(true)),
+            (Value::Text("license_state".to_string()), Value::Integer(5)),
+            (
+                Value::Text("expiration_date".to_string()),
+                Value::Integer(1_800_000_000),
+            ),
+        ]);
+        if let Some(protocol) = protocol {
+            fields.insert(Value::Text("protocol".to_string()), protocol);
+        }
+        if let Some(features) = legacy_features {
+            fields.insert(Value::Text("features".to_string()), features);
+        }
+        let outer = Value::Map(BTreeMap::from([(
+            Value::Text("Welcome".to_string()),
+            Value::Map(fields),
+        )]));
+        let raw_bytes = serde_cbor::to_vec(&outer).expect("Welcome map encodes");
+        let bytes = miniz_oxide::deflate::compress_to_vec(&raw_bytes, 1);
+        match messages::WsMessage::from_bytes(&bytes).expect("Welcome map decodes") {
+            messages::WsMessage::Welcome { protocol, .. } => protocol,
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn protocol_only_and_legacy_features_welcome_both_enable_v3() {
+        use serde_cbor::Value;
+        for legacy_features in [
+            None,
+            Some(Value::Integer(0)),
+            Some(Value::Text("ignored".to_string())),
+            Some(Value::Integer(0xdead_beef_cafe_f0ff_i128)),
+        ] {
+            let mut state = ProtocolNegotiation::new();
+            let protocol =
+                decode_welcome_protocol(Some(Value::Integer(3)), legacy_features.clone());
+            assert_eq!(protocol, Some(3));
+            assert_eq!(
+                state.apply_welcome(true, protocol),
+                WelcomeTransition::NegotiatedV3,
+                "legacy features {legacy_features:?} must not gate v3"
+            );
+            assert_eq!(state.snapshot().protocol, Some(3));
+        }
+        assert_eq!(decode_welcome_protocol(None, None), None);
+        assert_eq!(
+            decode_welcome_protocol(Some(Value::Integer(3)), None),
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn decoded_welcome_fields_drive_protocol_transitions() {
+        use serde_cbor::Value;
+        let mut state = ProtocolNegotiation::new();
+        let protocol = decode_welcome_protocol(Some(Value::Integer(3)), None);
+        assert_eq!(protocol, Some(3));
+        assert_eq!(
+            state.apply_welcome(true, protocol),
+            WelcomeTransition::NegotiatedV3
+        );
+        assert_eq!(state.snapshot().protocol, Some(3));
+
+        // Malformed protocol decodes as None and downgrades negotiated v3 to
+        // sticky v2, which then resists a later valid protocol 3.
+        let protocol = decode_welcome_protocol(Some(Value::Integer(256)), Some(Value::Integer(0)));
+        assert_eq!(protocol, None);
+        assert_eq!(
+            state.apply_welcome(true, protocol),
+            WelcomeTransition::FallbackV2
+        );
+        assert_eq!(state.snapshot().protocol, Some(2));
+        let protocol = decode_welcome_protocol(Some(Value::Integer(3)), Some(Value::Integer(0)));
+        assert_eq!(protocol, Some(3));
+        assert_eq!(
+            state.apply_welcome(true, protocol),
+            WelcomeTransition::StayedV2
+        );
+        assert_eq!(state.snapshot().protocol, Some(2));
+
+        // Legacy missing protocol decodes as None and also falls back.
+        let mut fresh = ProtocolNegotiation::new();
+        let protocol = decode_welcome_protocol(None, Some(Value::Integer(0)));
+        assert_eq!(protocol, None);
+        assert_eq!(
+            fresh.apply_welcome(true, protocol),
+            WelcomeTransition::FallbackV2
+        );
+        assert_eq!(fresh.snapshot().protocol, Some(2));
     }
 }

@@ -190,6 +190,33 @@ test("the License & Services page wires the alert element to the helper", async 
         /const alert = document\.getElementById\("licenseAvailabilityAlert"\);[\s\S]*?renderAvailabilityAlert\(alert, capabilities\);/,
         "renderAvailability must fetch the #licenseAvailabilityAlert element and pass it to the helper",
     );
+    assert.match(
+        body,
+        /renderCapabilityBadges\(capabilities\);/,
+        "every refresh of the capability payload must re-render the badges",
+    );
+});
+
+test("the capability badges show a known wire protocol and omit unknown states", async () => {
+    const page = await readFile(new URL("../config_lts.js", import.meta.url), "utf8");
+    const start = page.indexOf("function renderCapabilityBadges(");
+    assert.ok(start >= 0, "the page must keep the renderCapabilityBadges function");
+    const body = page.slice(start, page.indexOf("function renderAvailability", start));
+    assert.match(
+        body,
+        /capabilities\.wire_protocol === 2 \|\| capabilities\.wire_protocol === 3/,
+        "only protocol v2 and v3 render a badge; missing/unknown values are omitted",
+    );
+    assert.match(
+        body,
+        /t\("circuit\.traffic\.protocol"\)/,
+        "the protocol badge reuses the existing Protocol catalog key",
+    );
+    assert.match(
+        body,
+        /label: `\$\{t\("circuit\.traffic\.protocol"\)\} v\$\{capabilities\.wire_protocol\}`/,
+        "the badge label carries the negotiated version suffix",
+    );
 });
 
 test("a present fingerprint fills the row and enables copying", () => {

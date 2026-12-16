@@ -16,6 +16,7 @@ pub enum TopologySource {
     Uisp,
     Splynx,
     Netzur,
+    Ispbox,
     Visp,
     Sonar,
     Powercode,
@@ -26,10 +27,11 @@ pub enum TopologySource {
 
 impl TopologySource {
     /// Every accepted source, in card order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Uisp,
         Self::Splynx,
         Self::Netzur,
+        Self::Ispbox,
         Self::Visp,
         Self::Sonar,
         Self::Powercode,
@@ -38,11 +40,12 @@ impl TopologySource {
         Self::LibreqosNetwork,
     ];
 
-    /// The seven integration sources (the two file sources are excluded).
-    pub const INTEGRATION_SOURCES: [Self; 7] = [
+    /// The eight integration sources (the two file sources are excluded).
+    pub const INTEGRATION_SOURCES: [Self; 8] = [
         Self::Uisp,
         Self::Splynx,
         Self::Netzur,
+        Self::Ispbox,
         Self::Visp,
         Self::Sonar,
         Self::Powercode,
@@ -55,6 +58,7 @@ impl TopologySource {
             Self::Uisp => "uisp",
             Self::Splynx => "splynx",
             Self::Netzur => "netzur",
+            Self::Ispbox => "ispbox",
             Self::Visp => "visp",
             Self::Sonar => "sonar",
             Self::Powercode => "powercode",
@@ -70,6 +74,7 @@ impl TopologySource {
             Self::Uisp => "UISP",
             Self::Splynx => "Splynx",
             Self::Netzur => "Netzur",
+            Self::Ispbox => "ISPBox",
             Self::Visp => "VISP",
             Self::Sonar => "Sonar",
             Self::Powercode => "Powercode",
@@ -91,6 +96,7 @@ impl TopologySource {
             Self::Uisp => Some("uisp_integration"),
             Self::Splynx => Some("splynx_integration"),
             Self::Netzur => Some("netzur_integration"),
+            Self::Ispbox => Some("ispbox_integration"),
             Self::Visp => Some("visp_integration"),
             Self::Sonar => Some("sonar_integration"),
             Self::Powercode => Some("powercode_integration"),
@@ -105,6 +111,7 @@ impl TopologySource {
             Self::Uisp => Some("enable_uisp"),
             Self::Splynx => Some("enable_splynx"),
             Self::Netzur => Some("enable_netzur"),
+            Self::Ispbox => Some("enable_ispbox"),
             Self::Visp => Some("enable_visp"),
             Self::Sonar => Some("enable_sonar"),
             Self::Powercode => Some("enable_powercode"),
@@ -121,7 +128,9 @@ impl TopologySource {
             | Self::ShapedDevices
             | Self::LibreqosNetwork => ALL_COMPILE_MODES,
             Self::Sonar => SONAR_COMPILE_MODES,
-            Self::Netzur | Self::Visp | Self::Powercode | Self::Wispgate => FULL_COMPILE_MODE,
+            Self::Netzur | Self::Ispbox | Self::Visp | Self::Powercode | Self::Wispgate => {
+                FULL_COMPILE_MODE
+            }
         }
     }
 
@@ -131,6 +140,7 @@ impl TopologySource {
             "uisp" => Some(Self::Uisp),
             "splynx" => Some(Self::Splynx),
             "netzur" => Some(Self::Netzur),
+            "ispbox" => Some(Self::Ispbox),
             "visp" => Some(Self::Visp),
             "sonar" => Some(Self::Sonar),
             "powercode" => Some(Self::Powercode),
@@ -143,7 +153,7 @@ impl TopologySource {
 
     /// Accepted values for fail-loud messages.
     pub fn accepted_list() -> &'static str {
-        "uisp, splynx, netzur, visp, sonar, powercode, wispgate, shaped_devices, libreqos_network"
+        "uisp, splynx, netzur, ispbox, visp, sonar, powercode, wispgate, shaped_devices, libreqos_network"
     }
 }
 

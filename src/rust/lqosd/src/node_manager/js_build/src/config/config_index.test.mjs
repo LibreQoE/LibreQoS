@@ -162,7 +162,7 @@ const entryOf = (index, key) => index.entries.filter((entry) => entry.key === ke
 
 test("every config page is in the index, vendor pages included", () => {
     const pages = configMenuPageList((key) => key);
-    assert.equal(pages.length, 27, "the rail structure lists all 27 config pages");
+    assert.equal(pages.length, 29, "the rail structure lists all 29 config pages");
     assert.deepEqual(Object.keys(CONFIG_INDEX.pages).sort(), pages.map((page) => page.id).sort());
 
     const files = readdirSync(STATIC_DIR)
@@ -174,7 +174,7 @@ test("every config page is in the index, vendor pages included", () => {
         "the index covers exactly the pages static2 ships, including the vendor pages",
     );
 
-    for (const vendor of ["uisp", "splynx", "visp", "netzur", "powercode", "sonar", "wispgate"]) {
+    for (const vendor of ["uisp", "splynx", "visp", "netzur", "ispbox", "powercode", "sonar", "wispgate"]) {
         assert.ok(
             CONFIG_INDEX.entries.some((entry) => entry.page === vendor),
             `${vendor} must be searchable even though the rail hides it off the integration pages`,
@@ -214,7 +214,7 @@ test("the index holds labels, not prose", () => {
     // surviving field row can show it as context.
     assert.ok(CONFIG_INDEX.entries.some((entry) => entry.key === "config.general.node.listen"));
     assert.ok(!CONFIG_INDEX.entries.some((entry) => entry.key === "config.general.node.listen_help"));
-    assert.ok(Object.keys(CONFIG_INDEX.pages).length >= 27);
+    assert.ok(Object.keys(CONFIG_INDEX.pages).length >= 29);
     assert.ok(Object.keys(CONFIG_INDEX.sections).length >= 50);
     assert.ok(CONFIG_INDEX.sections["config.general.node.title"]);
 });

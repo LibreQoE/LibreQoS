@@ -35,7 +35,7 @@ const EN = CATALOGS.get(FALLBACK_LOCALE);
 const TOPOLOGY_EDITORS = ["libreqos_network", "network", "devices"];
 
 /**
- * A config page shaped like the 27 templates: `<body>` holds
+ * A config page shaped like the 28 templates: `<body>` holds
  * `<div class="lqos-config-page">`, which holds the page's form, the
  * `#configMenuContainer` rail container and the page script. `withContainer:
  * false` builds a page that never had a rail container, for the fallback mount.
@@ -301,7 +301,7 @@ test("every rail label is the catalogue message for its id", async () => {
         }
     }
 
-    assert.equal(labelled.length, 19, "the 19 catalogue-labelled rail items");
+    assert.equal(labelled.length, 20, "the 20 catalogue-labelled rail items");
     assert.equal(new Set(labelled).size, labelled.length, "every labelled item appears once");
     // Product names are literals in the inventory, so the only item without a
     // catalogue key must be StormGuard: a new unlabelled id fails here.

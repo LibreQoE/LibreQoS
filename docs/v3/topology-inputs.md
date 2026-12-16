@@ -16,7 +16,7 @@ Configure the active source in the WebUI under **Configuration → Data Sources*
 
 | Source | Input Files (`lqos_directory`) | Best For |
 |---|---|---|
-| **Built-in CRM/NMS Integration** | Generated `<state_directory>/topology/topology_import.json` via `libreqos-scheduler` | ISPs using UISP, Splynx, Sonar, Powercode, VISP, Netzur, or WISPGate. See [CRM/NMS Integrations](integrations.md). |
+| **Built-in CRM/NMS Integration** | Generated `<state_directory>/topology/topology_import.json` via `libreqos-scheduler` | ISPs using UISP, Splynx, Sonar, Powercode, VISP, Netzur, ISPBox, or WISPGate. See [CRM/NMS Integrations](integrations.md). |
 | **LibreQoS Network (`libreqos_network.json`)** | `/opt/libreqos/src/libreqos_network.json` | **Preferred manual/DIY source** for IP, VLAN, VXLAN, and MPLS matching. See [Tunnel circuits](tunnel-circuits.md) and the WebUI **LibreQoS Network** editor. |
 | **Classic Files (`network.json` + `ShapedDevices.csv`)** | `/opt/libreqos/src/network.json` + `/opt/libreqos/src/ShapedDevices.csv` | **Legacy ingest format** for existing DIY sync scripts. Supported for import, but read-only in the WebUI. |
 

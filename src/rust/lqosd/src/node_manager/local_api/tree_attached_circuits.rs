@@ -1,4 +1,6 @@
-use crate::shaped_devices_tracker::circuit_live::fresh_circuit_live_snapshot;
+use crate::shaped_devices_tracker::circuit_live::{
+    CircuitLiveSnapshot, fresh_circuit_live_snapshot,
+};
 use crate::shaped_devices_tracker::effective_parent_for_circuit;
 use fxhash::{FxHashMap, FxHashSet};
 use lqos_api::api::{EthernetCapBadge, ethernet_cap_badge_map};
@@ -301,8 +303,100 @@ fn aggregate_attached_circuit_rows<'a>(
     rows
 }
 
+/// What the loaded network map says about one selected node id.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeCircuitNodeLookup {
+    /// No network map has been loaded yet, so the id cannot be judged.
+    NotReady,
+    /// A network map is loaded and no node carries this stable id.
+    Unknown,
+    /// A node in the loaded map carries this stable id.
+    Known,
+}
+
+/// The classification decision, pure over the stable ids a loaded map carries.
+///
+/// No ids at all means the map has not loaded (a loaded `network.json` always has
+/// at least its synthetic root), which is "not ready" — never "unknown", because
+/// answering 404 at boot would be wrong. Node identity is the stable id only,
+/// exactly as [`build_selected_node_matcher`] tests it.
+pub fn classify_node<'a>(
+    mut known_ids: impl Iterator<Item = Option<&'a str>>,
+    node_id: &str,
+) -> TreeCircuitNodeLookup {
+    let Some(first) = known_ids.next() else {
+        return TreeCircuitNodeLookup::NotReady;
+    };
+    if first == Some(node_id) || known_ids.any(|id| id == Some(node_id)) {
+        TreeCircuitNodeLookup::Known
+    } else {
+        TreeCircuitNodeLookup::Unknown
+    }
+}
+
+/// Classifies a selected node id against the loaded network map.
+///
+/// The attached-circuits page cannot answer this itself: an unknown id and a node
+/// with no attached circuits both produce an empty row list, and the API must
+/// answer 404 for the first and an empty page for the second.
+pub fn tree_node_lookup(node_id: &str) -> TreeCircuitNodeLookup {
+    lqos_network_devices::with_network_json_read(|net_json| {
+        classify_node(
+            net_json
+                .get_nodes_when_ready()
+                .iter()
+                .map(|node| node.id.as_deref()),
+            node_id,
+        )
+    })
+}
+
+/// One page of the selected node's attached circuits, plus which of its circuits
+/// the daemon's live snapshot actually carried a row for.
+///
+/// The page's columns default an absent live row to zero (the table renders a
+/// dash), so presence cannot be recovered from the page. A consumer that must
+/// publish "not measured" as `null` — the `/api/v3` tree document — reads it here,
+/// from the same snapshot the rows were built from.
+pub struct TreeAttachedCircuitsPageWithLive {
+    /// The page exactly as the tree table receives it.
+    pub page: TreeAttachedCircuitsPage,
+    /// Circuit ids among `page.rows` that had a live row in the snapshot.
+    pub live_circuit_ids: FxHashSet<String>,
+}
+
 /// Returns one filtered, sorted page of circuits attached to the selected tree node.
 pub fn tree_attached_circuits(query: TreeAttachedCircuitsQuery) -> TreeAttachedCircuitsPage {
+    let snapshot = fresh_circuit_live_snapshot();
+    build_attached_page(query, &snapshot)
+}
+
+/// [`tree_attached_circuits`], with the live presence of each published row.
+///
+/// Side effects: may refresh the shared circuit-live snapshot if it is stale, as
+/// the page does.
+pub fn tree_attached_circuits_with_live(
+    query: TreeAttachedCircuitsQuery,
+) -> TreeAttachedCircuitsPageWithLive {
+    let snapshot = fresh_circuit_live_snapshot();
+    let page = build_attached_page(query, &snapshot);
+    let live_circuit_ids = page
+        .rows
+        .iter()
+        .map(|row| row.circuit_id.as_str())
+        .filter(|circuit_id| snapshot.by_circuit_id.contains_key(*circuit_id))
+        .map(ToOwned::to_owned)
+        .collect();
+    TreeAttachedCircuitsPageWithLive {
+        page,
+        live_circuit_ids,
+    }
+}
+
+fn build_attached_page(
+    query: TreeAttachedCircuitsQuery,
+    snapshot: &CircuitLiveSnapshot,
+) -> TreeAttachedCircuitsPage {
     let page = query.page.unwrap_or(0);
     let page_size = normalized_page_size(&query);
     let search = query.search.as_deref().unwrap_or("").trim().to_lowercase();
@@ -313,7 +407,6 @@ pub fn tree_attached_circuits(query: TreeAttachedCircuitsQuery) -> TreeAttachedC
     let descending = query.descending.unwrap_or(false);
     let matcher = build_selected_node_matcher(&query);
 
-    let snapshot = fresh_circuit_live_snapshot();
     let ethernet_badges = ethernet_cap_badge_map();
     let catalog = lqos_network_devices::network_devices_catalog();
     let mut rows: Vec<TreeAttachedCircuitRow> = matcher
@@ -466,6 +559,34 @@ mod tests {
             upload_max_mbps: 50.0,
             ..ShapedDevice::default()
         }
+    }
+
+    /// An unloaded map is `NotReady`, never `Unknown`: the API must not answer
+    /// 404 for a valid node during startup or a `network.json` reload.
+    #[test]
+    fn an_unloaded_map_is_not_ready_and_never_unknown() {
+        let empty: [Option<&str>; 0] = [];
+        assert_eq!(
+            classify_node(empty.iter().copied(), "site-1"),
+            TreeCircuitNodeLookup::NotReady
+        );
+
+        let loaded = [None, Some("site-1"), Some("site-2")];
+        assert_eq!(
+            classify_node(loaded.iter().copied(), "site-1"),
+            TreeCircuitNodeLookup::Known
+        );
+        assert_eq!(
+            classify_node(loaded.iter().copied(), "site-9"),
+            TreeCircuitNodeLookup::Unknown,
+            "a loaded map that lacks the id is a genuine unknown"
+        );
+        let nameless_root = [None];
+        assert_eq!(
+            classify_node(nameless_root.iter().copied(), "site-1"),
+            TreeCircuitNodeLookup::Unknown,
+            "a map with no ids is still loaded, so the id is genuinely absent"
+        );
     }
 
     #[test]

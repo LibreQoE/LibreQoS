@@ -844,6 +844,7 @@ fn runtime_onboarding_exempt_path(path: &str) -> bool {
             | "/config_integrations.html"
             | "/config_splynx.html"
             | "/config_netzur.html"
+            | "/config_ispbox.html"
             | "/config_visp.html"
             | "/config_uisp.html"
             | "/config_powercode.html"

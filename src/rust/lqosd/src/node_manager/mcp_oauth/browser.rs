@@ -539,14 +539,17 @@ fn expired() -> Response {
 }
 
 /// The login form, optionally carrying a failure message.
-fn login_form(return_to: &str, failure: Option<&str>, status: StatusCode) -> Response {
+pub(super) fn login_form(return_to: &str, failure: Option<&str>, status: StatusCode) -> Response {
     let failure_html = failure
         .map(|message| format!("<p class=\"error\">{}</p>", escape_html(message)))
         .unwrap_or_default();
     let body = format!(
         "<h1>LibreQoS MCP sign-in</h1>\
          <p>Sign in with your LibreQoS web account to authorize this MCP client. \
-         It will be able to read this node's current status.</p>\
+         It will be able to read this node's current status and very recent measurements, \
+         and to submit anonymous suggestions to the Insight team when you direct it. \
+         It cannot change shaping or configuration, and suggestions read or write no \
+         account data.</p>\
          {failure_html}\
          <form method=\"post\" action=\"{MOUNT}/login\">\
          <input type=\"hidden\" name=\"return_to\" value=\"{return_to}\">\
@@ -562,7 +565,7 @@ fn login_form(return_to: &str, failure: Option<&str>, status: StatusCode) -> Res
 }
 
 /// The consent screen: what is being asked, by whom, and two equal buttons.
-fn consent_form(
+pub(super) fn consent_form(
     client_id: &str,
     scope: &str,
     redirect_uri: &str,
@@ -572,9 +575,11 @@ fn consent_form(
     let body = format!(
         "<h1>Authorize MCP access</h1>\
          <p>The application <strong>{client}</strong> is asking to read this LibreQoS node's \
-         current status and very recent measurements.</p>\
-         <p>It will be allowed to:</p><ul><li><code>{scope}</code> — read-only access to the \
-         tools this node publishes</li></ul>\
+         current status and very recent measurements, and to submit anonymous suggestions to the \
+         Insight team when you direct it.</p>\
+         <p>It will be allowed to:</p><ul><li><code>{scope}</code> — read-only access to this \
+         node's measurements, plus submitting an anonymous suggestion; it cannot change shaping \
+         or configuration, and suggestions read or write no account data</li></ul>\
          <p>It will return to <code>{redirect}</code>.</p>\
          <form method=\"post\" action=\"{MOUNT}/consent\">\
          <input type=\"hidden\" name=\"pending_id\" value=\"{pending}\">\

@@ -27,12 +27,14 @@ LibreQoS—while leaving healthy flows on the full plan lane.
 
 ## How It Works
 
-1. **Multi-protocol downstream RTT measurement (no DPI, no TCP proxy):**
+1. **Multi-protocol subscriber-leg RTT measurement (no DPI, no TCP proxy):**
    The DPDK dataplane timestamps packets at wire egress (`observe_tx`) so local
-   shaper sojourn never contaminates the measurement. It tracks access-leg
-   download RTT (`Bridge -> Subscriber -> Bridge`) across:
+   shaper sojourn never contaminates the measurement. For both **Download** and
+   **Upload** directions, it evaluates strictly the subscriber-leg RTT
+   (`Bridge -> Subscriber -> Bridge`, never remote WAN-leg RTT) across:
    - **TCP** (Cubic ECT and Not-ECT, BBR) using TCP Timestamps (`TSval`/`TSecr`)
-     with a Seq/ACK backup.
+     with a Seq/ACK backup on Download and pure-ACK `TSval` wire-stamping (with
+     RFC 7323 burst-overwrite and app-idle guards) on Upload.
    - **QUIC v1** using RFC 9000 Spin-Bit transitions (with holdoff, phase-slip
      recovery, and grease detection) and handshake RTT, plus wire-verified QUIC
      co-membership.
@@ -109,6 +111,7 @@ a drop-in under `/etc/libreqos/bridge.env.d/`:
 | Variable | Default | Purpose |
 |---|---|---|
 | `LIBREQOS_DPDK_ACM_V2` | `0` | Optional boot-time enablement (`1`) before `lqosd` pushes live `[tuning] virtual_lanes_enabled` state. |
+| `LIBREQOS_DPDK_ACM_V2_UPLOAD` | `1` | Upload Virtual Lanes enablement whenever Virtual Lanes is active (set `0` as a kill-switch to restrict Virtual Lanes to Download only). |
 | `LIBREQOS_DPDK_ACM_V2_MAX_LANES_PER_WORKER` | `256` | Hard cap on simultaneously active virtual lanes per DPDK worker thread. |
 
 ```{note}
@@ -151,9 +154,16 @@ and neighboring circuits (median of 3 × 30 s runs, steady-state `t >= 7 s`):
 
 ## Scope and Design Boundaries
 
-- **Download direction only:** Virtual Lanes evaluates downstream access-leg RTT
-  (`Bridge -> Subscriber -> Bridge`) so remote WAN-side upload delay never
-  triggers local shaping.
+- **Bidirectional (Download & Upload) with strict WAN-RTT isolation:** Virtual
+  Lanes evaluates subscriber-leg RTT (`Bridge -> Subscriber -> Bridge`) in both
+  directions so remote WAN-side delay never triggers local shaping. On Upload,
+  LibreQoS sits downstream of the subscriber's Wi-Fi/router TX queue and uses
+  upload-tuned cooldowns and COBALT parameters to guide TCP/QUIC congestion
+  control without false Floor-Oracle re-anchoring. Upload telemetry requires
+  RFC 7323 TCP Timestamps (default-on on Linux, macOS, iOS, Android) or
+  non-greased QUIC Spin Bit / IPv6 host correlation; non-timestamp TCP upload
+  clients behind IPv4 NAT (such as default Windows TCP uploads) remain on the
+  Plan Lane to preserve IPv4 NAT safety.
 - **IPv4 NAT safety:** On IPv4 NAT circuits, lane membership is strictly
   per-flow (never grouped by shared NAT IP) so one congested device behind NAT
   cannot pull unrelated wired flows into the virtual lane. On IPv6, confirmed

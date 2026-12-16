@@ -1,3 +1,5 @@
+use crate::lts2_sys::p3_extras::P3RttExtras;
+use crate::lts2_sys::protocol_v3::{CakeTin, DeviceTelemetry, DnsLatency, ImpactKpi};
 use crate::lts2_sys::shared_types::{
     CircuitCakeDrops, CircuitCakeMarks, CircuitRetransmits, CircuitRtt, CircuitThroughput,
     SiteCakeDrops, SiteCakeMarks, SiteRetransmits, SiteRtt, SiteThroughput,
@@ -86,6 +88,16 @@ pub(crate) enum IngestorCommand {
     AllowSubnet(String),
     IgnoreSubnet(String),
     BlackboardFragments(Vec<Vec<u8>>),
+    DeviceTelemetry(Vec<DeviceTelemetry>),
+    /// Inline P3 RTT p95 extras for the rows of this flush window. Absent
+    /// entries attach nothing; duplicate keys are suppressed.
+    P3RttExtras(P3RttExtras),
+    /// P4a fleet Impact/KPI rows (transport-only, 60 s cadence at the source).
+    ImpactKpiBatch(Vec<ImpactKpi>),
+    /// P4b DNS latency rows (transport-only).
+    DnsLatencyBatch(Vec<DnsLatency>),
+    /// P4c per-circuit CAKE tin rows (transport-only).
+    CakeTinBatch(Vec<CakeTin>),
     FlowCount {
         timestamp: u64,
         flow_count: u64,

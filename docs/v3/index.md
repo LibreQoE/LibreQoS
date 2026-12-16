@@ -50,6 +50,7 @@ topology-inputs
 bridge-conf-env
 queue-modes-and-sqm
 virtual-lanes
+peer-coordination
 power
 tunnel-circuits
 ```

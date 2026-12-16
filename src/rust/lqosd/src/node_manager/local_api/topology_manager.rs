@@ -12,7 +12,7 @@ use lqos_topology::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::net::IpAddr;
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// Update payload for persisting one topology-manager branch move.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -266,7 +266,7 @@ pub fn set_topology_manager_override(
     }
 
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -305,7 +305,7 @@ pub fn clear_topology_manager_override(
     }
 
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -365,7 +365,7 @@ pub fn set_topology_manager_probe_policy(
         )?;
     }
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -445,7 +445,7 @@ pub fn set_topology_manager_attachment_rate_override(
     }
 
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -490,7 +490,7 @@ pub fn clear_topology_manager_attachment_rate_override(
     }
 
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -579,7 +579,7 @@ pub fn set_topology_manager_manual_attachment_group(
     }
 
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -644,7 +644,7 @@ pub fn clear_topology_manager_manual_attachment_group(
     }
 
     Ok(build_topology_manager_state_from_inputs(
-        login,
+        login == LoginResult::Admin,
         config.as_ref(),
         &canonical,
         &candidate_overrides,
@@ -652,25 +652,106 @@ pub fn clear_topology_manager_manual_attachment_group(
     ))
 }
 
-fn build_topology_manager_state(
-    login: LoginResult,
-) -> Result<TopologyManagerStateData, StatusCode> {
+/// The read-only topology read model plus the health-read outcome the API
+/// publishes.
+pub(crate) struct ReadOnlyTopologyState {
+    /// The same node view the Topology Manager page renders, with `writable`
+    /// forced false.
+    pub state: TopologyManagerStateData,
+    /// Whether the attachment-health artifact could be read. `false` means the
+    /// document was built without it, which the API reports as a partial state.
+    pub attachment_health_available: bool,
+}
+
+/// How one topology load treats an unreadable attachment-health artifact.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HealthPolicy {
+    /// The page's historical behaviour: build without it.
+    TolerateMissing,
+    /// Report the failure so the caller can flag a partial document.
+    Report,
+}
+
+/// The policy the read-only API path selects.
+///
+/// A named constant so the choice itself can be asserted: the API publishes the
+/// health-read outcome, so it must not inherit the page's tolerate-and-ignore
+/// behaviour.
+const READ_ONLY_HEALTH_POLICY: HealthPolicy = HealthPolicy::Report;
+
+/// Whether one attachment-health read counts as available, under a policy. PURE.
+///
+/// `TolerateMissing` answers `true` for an unreadable file because that caller
+/// ignores the flag and keeps the page's historical behaviour; `Report` answers
+/// `false`, which is what makes the API's `partial` state possible.
+fn health_availability<T, E>(result: &Result<T, E>, policy: HealthPolicy) -> bool {
+    match (result, policy) {
+        (Ok(_), _) => true,
+        (Err(_), HealthPolicy::TolerateMissing) => true,
+        (Err(_), HealthPolicy::Report) => false,
+    }
+}
+
+/// Loads the four topology inputs and merges them, once.
+///
+/// Both entry points below are thin wrappers over this: the file set and the
+/// merge exist here only, so a new topology input cannot be added to one surface
+/// and missed by the other. A required file that exists but cannot be read is an
+/// error for the caller to turn into a 500.
+fn load_topology_state(
+    writable: bool,
+    health_policy: HealthPolicy,
+) -> Result<ReadOnlyTopologyState, StatusCode> {
     let config = load_config().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let canonical = TopologyEditorStateFile::load_with_legacy_fallback(config.as_ref())
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let overrides = TopologyOverridesFile::load().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let health = TopologyAttachmentHealthStateFile::load(config.as_ref()).unwrap_or_default();
-    Ok(build_topology_manager_state_from_inputs(
-        login,
-        config.as_ref(),
-        &canonical,
-        &overrides,
-        &health,
-    ))
+    let health_result = TopologyAttachmentHealthStateFile::load(config.as_ref());
+    let attachment_health_available = health_availability(&health_result, health_policy);
+    let health = match health_result {
+        Ok(health) => health,
+        Err(err) => {
+            match health_policy {
+                HealthPolicy::TolerateMissing => {
+                    debug!("Topology attachment health is unreadable: {err}")
+                }
+                HealthPolicy::Report => {
+                    warn!("Topology attachment health is unreadable: {err}")
+                }
+            }
+            TopologyAttachmentHealthStateFile::default()
+        }
+    };
+    Ok(ReadOnlyTopologyState {
+        state: build_topology_manager_state_from_inputs(
+            writable,
+            config.as_ref(),
+            &canonical,
+            &overrides,
+            &health,
+        ),
+        attachment_health_available,
+    })
+}
+
+/// Loads the topology read model for a caller with no session (the API mount).
+///
+/// The SAME construction the Topology Manager page uses — one file set, one
+/// merge — with `writable` false and no `LoginResult` anywhere near it. A failed
+/// attachment-health read is reported, never silently treated as a clean health
+/// file.
+pub(crate) fn read_only_topology_state() -> Result<ReadOnlyTopologyState, StatusCode> {
+    load_topology_state(false, READ_ONLY_HEALTH_POLICY)
+}
+
+fn build_topology_manager_state(
+    login: LoginResult,
+) -> Result<TopologyManagerStateData, StatusCode> {
+    Ok(load_topology_state(login == LoginResult::Admin, HealthPolicy::TolerateMissing)?.state)
 }
 
 fn build_topology_manager_state_from_inputs(
-    login: LoginResult,
+    writable: bool,
     config: &Config,
     canonical: &TopologyEditorStateFile,
     overrides: &TopologyOverridesFile,
@@ -858,7 +939,7 @@ fn build_topology_manager_state_from_inputs(
         .collect::<Vec<_>>();
 
     TopologyManagerStateData {
-        writable: login == LoginResult::Admin,
+        writable,
         source: state.source,
         schema_version: state.schema_version,
         nodes,
@@ -962,4 +1043,39 @@ fn manual_attachment_ids_conflict(
         .filter(|group| (group.child_node_id.as_str(), group.parent_node_id.as_str()) != group_key)
         .flat_map(|group| group.attachments.iter())
         .any(|attachment| submitted_ids.contains(attachment.attachment_id.as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HealthPolicy, READ_ONLY_HEALTH_POLICY, health_availability};
+
+    /// An unreadable health artifact is reported as unavailable only when the
+    /// caller publishes the outcome; the page's tolerate policy keeps the flag
+    /// true because it ignores the flag entirely.
+    #[test]
+    fn an_unreadable_health_file_is_reported_only_under_the_report_policy() {
+        let readable: Result<(), &str> = Ok(());
+        assert!(health_availability(
+            &readable,
+            HealthPolicy::TolerateMissing
+        ));
+        assert!(health_availability(&readable, HealthPolicy::Report));
+
+        let unreadable: Result<(), &str> = Err("health file is unreadable");
+        assert!(
+            health_availability(&unreadable, HealthPolicy::TolerateMissing),
+            "the page's historical behaviour: build without it and say nothing"
+        );
+        assert!(
+            !health_availability(&unreadable, HealthPolicy::Report),
+            "the API must publish the failure as a partial document"
+        );
+    }
+
+    /// The API's read-only path is the one that publishes the outcome, so it is
+    /// the one that must select the reporting policy.
+    #[test]
+    fn the_read_only_path_selects_the_reporting_policy() {
+        assert_eq!(READ_ONLY_HEALTH_POLICY, HealthPolicy::Report);
+    }
 }

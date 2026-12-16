@@ -40,6 +40,8 @@ function virtualLanesCatalogKeyRefs() {
         t("virtual_lanes.kpi.flagged_count", { count: 0 }),
         t("virtual_lanes.insight.ap_count", { count: 0 }),
         t("virtual_lanes.chart.hover_readout", { time: "", active: 0, entry: "", controlled: "" }),
+        t("common.table.download"),
+        t("common.table.upload"),
     ];
 }
 
@@ -456,6 +458,7 @@ function renderActiveLanesTable(summary) {
 
     const filters = {
         search: document.getElementById("vlActiveSearch")?.value || "",
+        direction: document.getElementById("vlDirectionFilter")?.value || "",
         state: document.getElementById("vlStateFilter")?.value || "",
         parent: document.getElementById("vlParentFilter")?.value || "",
         sortBy: document.getElementById("vlSortSelect")?.value || "saved_desc",
@@ -557,8 +560,18 @@ function renderActiveLanesTable(summary) {
             tdParent.title = item.parent_node || "";
             tr.appendChild(tdParent);
 
-            // State chip (plus subtle attention warning icon for non-overflow flags)
+            // State + direction chip (plus subtle attention warning icon for non-overflow flags)
             const tdState = document.createElement("td");
+            const isUp = (item.direction || lane.direction) === "upload";
+            const dirBadge = document.createElement("span");
+            dirBadge.className = isUp
+                ? "lqos-chip lqos-chip-info me-1"
+                : "lqos-chip lqos-chip-neutral me-1";
+            dirBadge.textContent = isUp ? "↑" : "↓";
+            dirBadge.title = isUp
+                ? t("common.table.upload")
+                : t("common.table.download");
+            tdState.appendChild(dirBadge);
             const stateBadge = document.createElement("span");
             stateBadge.className = `lqos-chip ${acmLaneStateChipClass(lane.state)}`;
             stateBadge.textContent = acmLaneStateLabel(lane.state, t);
@@ -1168,7 +1181,13 @@ function bindEvents() {
     });
 
     // Active lanes table filters
-    for (const id of ["vlActiveSearch", "vlStateFilter", "vlParentFilter", "vlSortSelect"]) {
+    for (const id of [
+        "vlActiveSearch",
+        "vlDirectionFilter",
+        "vlStateFilter",
+        "vlParentFilter",
+        "vlSortSelect",
+    ]) {
         const el = document.getElementById(id);
         const evt = id === "vlActiveSearch" ? "input" : "change";
         el?.addEventListener(evt, () => {

@@ -1,4 +1,5 @@
-use crate::{DynamicCircuit, ShapedDevicesCatalog};
+use crate::catalog::circuit_rate_caps_for_devices;
+use crate::{CircuitRateCaps, DynamicCircuit, ShapedDevicesCatalog};
 use fxhash::FxHashMap;
 use ip_network::IpNetwork;
 use ip_network_table::IpNetworkTable;
@@ -7,6 +8,7 @@ use lqos_utils::{
     XdpIpAddress, is_valid_ipv4_prefix, is_valid_ipv6_prefix, normalize_circuit_id_key,
     unique_mapped_circuit_hashes,
 };
+use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
 
@@ -91,6 +93,11 @@ impl NetworkDevicesCatalog {
     pub fn iter_all_devices(&self) -> impl Iterator<Item = &ShapedDevice> {
         self.iter_static_devices()
             .chain(self.iter_dynamic_devices())
+    }
+
+    /// Per-circuit configured plan caps (MAX across every static/dynamic device).
+    pub fn circuit_rate_caps_by_circuit_id(&self) -> HashMap<String, CircuitRateCaps> {
+        circuit_rate_caps_for_devices(self.iter_all_devices())
     }
 
     /// Returns the longest-prefix match entry for an IP address.

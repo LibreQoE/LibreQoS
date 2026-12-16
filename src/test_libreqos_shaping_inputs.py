@@ -68,6 +68,7 @@ def install_libreqos_stubs():
     lqlib.automatic_import_sonar = lambda: False
     lqlib.automatic_import_wispgate = lambda: False
     lqlib.automatic_import_netzur = lambda: False
+    lqlib.automatic_import_ispbox = lambda: False
     lqlib.automatic_import_visp = lambda: False
     lqlib.persist_topology_canonical_state = lambda _payload: None
     lqlib.validated_runtime_shaping_inputs_path = lambda: None

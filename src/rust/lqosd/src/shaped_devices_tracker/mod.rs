@@ -1053,8 +1053,8 @@ fn resolve_pending_circuit_parents(pending: Vec<PendingCircuitParent>) -> Vec<Ci
 }
 
 /// Identity rows from the shaped-devices catalog (CSV plan included); rates
-/// stay ZERO here — [`overlay_device_rates`] fills them from the analytics
-/// actor's by-IP join. Devices whose IP has no rate row this interval keep the
+/// stay ZERO here — [`overlay_device_rates_with_catalog`] fills them from the
+/// analytics actor's by-IP join. Devices whose IP has no rate row this interval keep the
 /// honest zeros. Shared by the circuit WS/dashlet path and the bus arms.
 pub(crate) fn catalog_rows_to_circuits(devices: &[ShapedDevice]) -> Vec<Circuit> {
     devices
@@ -1095,18 +1095,86 @@ pub(crate) fn catalog_rows_to_circuits(devices: &[ShapedDevice]) -> Vec<Circuit>
         .collect()
 }
 
-/// Per-device rates from the analytics actor's by-IP rows. A single-device
-/// tunnel circuit (no catalog IP) falls back to its circuit row; any other
-/// device without a rate row stays zero (honest idle).
-pub(crate) fn overlay_device_rates(
+#[derive(Default, Clone, Copy)]
+struct DeviceRateAccumulator {
+    bytes_per_second: DownUpOrder<u64>,
+    actual_bytes_per_second: DownUpOrder<u64>,
+    tcp_packets: u64,
+    tcp_retransmits: u64,
+    rtt_sum_nanos: u128,
+    rtt_samples: u64,
+    last_seen_nanos: Option<u64>,
+}
+
+#[derive(Default)]
+struct DeviceRateOverlayCache {
+    snapshot: Option<Arc<crate::bridge_analytics::BridgeStatsSnapshot>>,
+    catalog_generation: u64,
+    by_device: FxHashMap<(String, String), DeviceRateAccumulator>,
+}
+
+/// Per-device aggregates derived from one bridge snapshot and one catalog
+/// generation. The cache is invalidated by snapshot pointer identity (which
+/// changes each actor poll) or catalog reload.
+static DEVICE_RATE_OVERLAY_CACHE: Lazy<Mutex<DeviceRateOverlayCache>> =
+    Lazy::new(|| Mutex::new(DeviceRateOverlayCache::default()));
+
+/// One pass over `by_ip` longest-prefix-matching each observed host IP to its
+/// owning catalog device and accumulating rates/packets/retransmits/RTT/
+/// last-seen per `(circuit_id, device_id)`.
+fn build_device_rate_aggregates(
+    by_ip: &FxHashMap<std::net::IpAddr, crate::bridge_analytics::IpLiveRow>,
+    catalog: &lqos_network_devices::ShapedDevicesCatalog,
+) -> FxHashMap<(String, String), DeviceRateAccumulator> {
+    let mut by_device: FxHashMap<(String, String), DeviceRateAccumulator> = FxHashMap::default();
+    for (ip, row) in by_ip {
+        if ip.is_unspecified() {
+            continue;
+        }
+        let Some((_, device)) = catalog
+            .device_longest_match_for_ip(&lqos_utils::XdpIpAddress::from_ip(*ip))
+        else {
+            continue;
+        };
+        let acc = by_device
+            .entry((device.circuit_id.clone(), device.device_id.clone()))
+            .or_default();
+        acc.bytes_per_second.down = acc
+            .bytes_per_second
+            .down
+            .saturating_add(row.shaped_bytes_per_second.down);
+        acc.bytes_per_second.up = acc
+            .bytes_per_second
+            .up
+            .saturating_add(row.shaped_bytes_per_second.up);
+        acc.actual_bytes_per_second.down = acc
+            .actual_bytes_per_second
+            .down
+            .saturating_add(row.bytes_per_second.down);
+        acc.actual_bytes_per_second.up = acc
+            .actual_bytes_per_second
+            .up
+            .saturating_add(row.bytes_per_second.up);
+        acc.tcp_packets = acc.tcp_packets.saturating_add(row.tcp_packets);
+        acc.tcp_retransmits = acc.tcp_retransmits.saturating_add(row.tcp_retransmits);
+        if let Some(rtt) = row.rtt_current_p50_nanos {
+            acc.rtt_sum_nanos = acc.rtt_sum_nanos.saturating_add(u128::from(rtt));
+            acc.rtt_samples = acc.rtt_samples.saturating_add(1);
+        }
+        acc.last_seen_nanos = Some(match acc.last_seen_nanos {
+            Some(current) => current.min(row.last_seen_nanos),
+            None => row.last_seen_nanos,
+        });
+    }
+    by_device
+}
+
+fn apply_device_rate_overlay(
     devices: &mut [Circuit],
     by_ip: &FxHashMap<std::net::IpAddr, crate::bridge_analytics::IpLiveRow>,
     by_circuit_id: &FxHashMap<String, crate::bridge_analytics::translate::CircuitLiveRow>,
+    by_device: &FxHashMap<(String, String), DeviceRateAccumulator>,
 ) {
-    // A tunnel-only circuit has no catalog IP, so every device row in it
-    // misses the by-IP overlay. The circuit aggregate is only a valid
-    // per-device rate when the circuit has exactly one device; with more than
-    // one we must not copy the same aggregate onto every row.
     let mut device_count_by_circuit: FxHashMap<String, usize> = FxHashMap::default();
     for device in devices.iter() {
         if let Some(circuit_id) = device.circuit_id.as_deref() {
@@ -1117,11 +1185,43 @@ pub(crate) fn overlay_device_rates(
     }
 
     for device in devices.iter_mut() {
-        // Unspecified IPs (`0.0.0.0` / `::`) are the catalog sentinel for
-        // IP-less tunnel devices — never match them against `by_ip` (which
-        // legitimately holds `0.0.0.0` host rows from DHCP Discover / ARP / L2
-        // frames and would otherwise shadow the single-device tunnel fallback
-        // and leak cross-circuit traffic).
+        let key = match (
+            device.circuit_id.as_deref(),
+            device.device_id.as_deref(),
+        ) {
+            (Some(circuit_id), Some(device_id)) => Some((circuit_id.to_string(), device_id.to_string())),
+            _ => None,
+        };
+        if let Some(acc) = key.as_ref().and_then(|key| by_device.get(key)) {
+            device.bytes_per_second = acc.bytes_per_second;
+            device.actual_bytes_per_second = acc.actual_bytes_per_second;
+            device.tcp_retransmit_sample = down_up_retransmit_sample(
+                DownUpOrder {
+                    down: acc.tcp_retransmits,
+                    up: acc.tcp_retransmits,
+                },
+                DownUpOrder {
+                    down: acc.tcp_packets,
+                    up: acc.tcp_packets,
+                },
+            );
+            if acc.rtt_samples > 0 {
+                // Mean of per-host p50s (kept deliberately simple; no raw
+                // per-host sample copies are retained in the snapshot).
+                let rtt = (acc.rtt_sum_nanos / u128::from(acc.rtt_samples)) as u64;
+                device.rtt_current_p50_nanos = DownUpOrder {
+                    down: Some(rtt),
+                    up: Some(rtt),
+                };
+            }
+            if let Some(age) = acc.last_seen_nanos {
+                device.last_seen_nanos = age;
+            }
+            continue;
+        }
+        // Legacy/fallback path for a row whose device_id is empty or whose
+        // observed host did not resolve through the LPM (preserve exact-IP
+        // behavior for direct synthetic rows).
         if !device.ip.is_unspecified()
             && let Some(row) = by_ip.get(&device.ip)
         {
@@ -1137,6 +1237,13 @@ pub(crate) fn overlay_device_rates(
                     up: row.tcp_packets,
                 },
             );
+            if let Some(rtt) = row.rtt_current_p50_nanos {
+                device.rtt_current_p50_nanos = DownUpOrder {
+                    down: Some(rtt),
+                    up: Some(rtt),
+                };
+            }
+            device.last_seen_nanos = row.last_seen_nanos;
             continue;
         }
         let Some(circuit_id) = device.circuit_id.as_deref() else {
@@ -1145,8 +1252,8 @@ pub(crate) fn overlay_device_rates(
         if device_count_by_circuit.get(circuit_id).copied() != Some(1) {
             continue;
         }
-        // `lqos-74t.219` follow-up: the single tunnel device is the whole
-        // circuit, so the circuit row is its rate, RTT and last-seen too.
+        // A single-device tunnel circuit has no catalog IP; the circuit row is
+        // exactly that device's rate, RTT and last-seen.
         let Some(row) = by_circuit_id.get(circuit_id) else {
             continue;
         };
@@ -1156,6 +1263,35 @@ pub(crate) fn overlay_device_rates(
         device.tcp_retransmit_sample = row.tcp_retransmit_sample;
         device.last_seen_nanos = row.last_seen_nanos;
     }
+}
+
+/// Multi-subnet device overlay: joins every observed host IP to its owning
+/// device through the catalog's longest-prefix match. The host->device fold
+/// is built once per bridge snapshot/catalog generation and reused by all
+/// device-shaped endpoints (never one full `by_ip` scan per WS/snapshot call),
+/// while preserving the single-device tunnel fallback.
+pub(crate) fn overlay_device_rates_with_catalog(
+    devices: &mut [Circuit],
+    snapshot: &Arc<crate::bridge_analytics::BridgeStatsSnapshot>,
+    catalog: &lqos_network_devices::ShapedDevicesCatalog,
+) {
+    let mut cache = DEVICE_RATE_OVERLAY_CACHE.lock();
+    let generation = catalog.generation();
+    let refresh = match cache.snapshot.as_ref() {
+        Some(cached) => !Arc::ptr_eq(cached, snapshot) || cache.catalog_generation != generation,
+        None => true,
+    };
+    if refresh {
+        cache.by_device = build_device_rate_aggregates(&snapshot.by_ip, catalog);
+        cache.snapshot = Some(Arc::clone(snapshot));
+        cache.catalog_generation = generation;
+    }
+    apply_device_rate_overlay(
+        devices,
+        &snapshot.by_ip,
+        &snapshot.by_circuit_id,
+        &cache.by_device,
+    );
 }
 
 /// K2 slice-3 3a: the bridge-box circuit snapshot for the two bus arms. The
@@ -1169,8 +1305,8 @@ fn snapshot_circuits_from_catalog(desired_circuit_id: Option<&str>) -> Vec<Pendi
         None => catalog.clone_all_devices(),
     };
     let mut rows = catalog_rows_to_circuits(&devices);
-    let snapshot = crate::bridge_analytics::snapshot();
-    overlay_device_rates(&mut rows, &snapshot.by_ip, &snapshot.by_circuit_id);
+    let snapshot = crate::bridge_analytics::snapshot_arc();
+    overlay_device_rates_with_catalog(&mut rows, &snapshot, &catalog);
     pending_from_catalog_rows(rows)
 }
 
@@ -1759,11 +1895,84 @@ mod bridge_catalog_tests {
         }
     }
 
-    /// The catalog rows carry IDENTITY + plan and HONEST ZERO rates; the by_ip
-    /// overlay fills the live shaped headline + actual companion.
+    fn overlay_for_test(
+        rows: &mut [Circuit],
+        catalog_devices: &[ShapedDevice],
+        by_ip: &FxHashMap<IpAddr, IpLiveRow>,
+        by_circuit_id: &FxHashMap<
+            String,
+            crate::bridge_analytics::translate::CircuitLiveRow,
+        >,
+    ) {
+        let mut shaped = ConfigShapedDevices::default();
+        shaped.replace_with_new_data(catalog_devices.to_vec());
+        let catalog = lqos_network_devices::ShapedDevicesCatalog::from_shaped_devices(Arc::new(shaped));
+        let snapshot = Arc::new(crate::bridge_analytics::BridgeStatsSnapshot {
+            by_ip: by_ip.clone(),
+            by_circuit_id: by_circuit_id.clone(),
+            ..Default::default()
+        });
+        overlay_device_rates_with_catalog(rows, &snapshot, &catalog);
+    }
+
+    fn live_ip(
+        shaped_down: u64,
+        shaped_up: u64,
+        actual_down: u64,
+        actual_up: u64,
+        packets: u64,
+        rtt_nanos: Option<u64>,
+        last_seen_nanos: u64,
+    ) -> IpLiveRow {
+        IpLiveRow {
+            bytes_per_second: DownUpOrder {
+                down: actual_down,
+                up: actual_up,
+            },
+            shaped_bytes_per_second: DownUpOrder {
+                down: shaped_down,
+                up: shaped_up,
+            },
+            tcp_packets: packets,
+            rtt_current_p50_nanos: rtt_nanos,
+            last_seen_nanos,
+            ..Default::default()
+        }
+    }
+
+    fn circuit_live_row(
+        shaped_down: u64,
+        shaped_up: u64,
+        last_seen_nanos: u64,
+    ) -> crate::bridge_analytics::translate::CircuitLiveRow {
+        crate::bridge_analytics::translate::CircuitLiveRow {
+            bytes_per_second: DownUpOrder {
+                down: shaped_down + 150,
+                up: shaped_up + 75,
+            },
+            shaped_bytes_per_second: DownUpOrder {
+                down: shaped_down,
+                up: shaped_up,
+            },
+            rtt_current_p50_nanos: DownUpOrder {
+                down: Some(2_807_000),
+                up: Some(1_500_000),
+            },
+            tcp_retransmit_sample: down_up_retransmit_sample(
+                DownUpOrder { down: 4, up: 2 },
+                DownUpOrder { down: 140, up: 90 },
+            ),
+            last_seen_nanos,
+            ..Default::default()
+        }
+    }
+
+    /// The catalog rows carry IDENTITY + plan and HONEST ZERO rates; the
+    /// production overlay fills the live shaped headline + actual companion.
     #[test]
     fn catalog_rows_carry_identity_and_overlay_fills_rates() {
-        let mut rows = catalog_rows_to_circuits(&[catalog_device("c1", "100.97.0.1")]);
+        let devices = [catalog_device("c1", "100.97.0.1")];
+        let mut rows = catalog_rows_to_circuits(&devices);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].ip, "100.97.0.1".parse::<IpAddr>().unwrap());
         assert_eq!(rows[0].circuit_id.as_deref(), Some("c1"));
@@ -1781,20 +1990,9 @@ mod bridge_catalog_tests {
         let mut by_ip = FxHashMap::default();
         by_ip.insert(
             "100.97.0.1".parse::<IpAddr>().unwrap(),
-            IpLiveRow {
-                slot: 0,
-                bytes_per_second: DownUpOrder { down: 1000, up: 500 },
-                shaped_bytes_per_second: DownUpOrder { down: 800, up: 400 },
-                tcp_packets: 31_399,
-                tcp_retransmits: 0,
-                packets_per_second: DownUpOrder::zeroed(),
-                packets_sent_per_second: DownUpOrder::zeroed(),
-                rtt_current_p50_nanos: None,
-                last_seen_nanos: 0,
-                total_bytes: DownUpOrder::zeroed(),
-            },
+            live_ip(800, 400, 1000, 500, 31_399, None, 7_000_000),
         );
-        overlay_device_rates(&mut rows, &by_ip, &fxhash::FxHashMap::default());
+        overlay_for_test(&mut rows, &devices, &by_ip, &FxHashMap::default());
         assert_eq!(
             rows[0].bytes_per_second.down, 800,
             "shaped headline from by_ip"
@@ -1805,44 +2003,108 @@ mod bridge_catalog_tests {
         );
         assert_eq!(rows[0].tcp_retransmit_sample.down.packets.get(), 31_399);
         assert_eq!(rows[0].tcp_retransmit_sample.down.retransmits.get(), 0);
+        assert_eq!(rows[0].last_seen_nanos, 7_000_000);
 
         // An unknown-IP device keeps the honest zeros (no fabrication).
-        let mut unmapped = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
-        overlay_device_rates(&mut unmapped, &by_ip, &fxhash::FxHashMap::default());
+        let unmapped_devices = [catalog_device("c1", "0.0.0.0")];
+        let mut unmapped = catalog_rows_to_circuits(&unmapped_devices);
+        overlay_for_test(&mut unmapped, &unmapped_devices, &by_ip, &FxHashMap::default());
         assert_eq!(unmapped[0].bytes_per_second.down, 0);
+    }
+
+    /// Multiple subnets owned by one device aggregate into the device row:
+    /// rates, packets, retransmits, RTT and freshest last-seen.
+    #[test]
+    fn multi_subnet_device_aggregates_all_subnets_and_last_seen() {
+        let device = ShapedDevice {
+            circuit_id: "c1".to_string(),
+            circuit_name: "Multi Subnet".to_string(),
+            device_id: "d1".to_string(),
+            device_name: "dev1".to_string(),
+            parent_node: "s10-a-ap0".to_string(),
+            ipv4: vec![
+                (Ipv4Addr::new(100, 97, 0, 10), 32),
+                (Ipv4Addr::new(10, 20, 0, 0), 24),
+            ],
+            download_max_mbps: 200.0,
+            upload_max_mbps: 100.0,
+            ..Default::default()
+        };
+        let devices = [device];
+        let mut rows = catalog_rows_to_circuits(&devices);
+        let mut by_ip = FxHashMap::default();
+        by_ip.insert(
+            "100.97.0.10".parse().unwrap(),
+            live_ip(100, 50, 120, 60, 10, Some(2_000_000), 9_000_000),
+        );
+        by_ip.insert(
+            "10.20.0.55".parse().unwrap(),
+            live_ip(300, 150, 340, 170, 20, Some(4_000_000), 4_000_000),
+        );
+        overlay_for_test(&mut rows, &devices, &by_ip, &FxHashMap::default());
+        assert_eq!(rows[0].bytes_per_second, DownUpOrder { down: 400, up: 200 });
+        assert_eq!(
+            rows[0].actual_bytes_per_second,
+            DownUpOrder { down: 460, up: 230 }
+        );
+        assert_eq!(rows[0].tcp_retransmit_sample.down.packets.get(), 30);
+        assert_eq!(rows[0].rtt_current_p50_nanos.down, Some(3_000_000));
+        assert_eq!(
+            rows[0].last_seen_nanos, 4_000_000,
+            "the freshest (smallest age) host wins"
+        );
+    }
+
+    /// Longest-prefix precedence: a /32 host belongs to its own device while
+    /// another host under the same /24 belongs to the /24 device.
+    #[test]
+    fn lpm_overlap_precedence_attributes_hosts_to_the_longest_prefix() {
+        let specific = ShapedDevice {
+            circuit_id: "c1".to_string(),
+            device_id: "d-specific".to_string(),
+            ipv4: vec![(Ipv4Addr::new(10, 0, 0, 5), 32)],
+            ..Default::default()
+        };
+        let network = ShapedDevice {
+            circuit_id: "c1".to_string(),
+            device_id: "d-network".to_string(),
+            ipv4: vec![(Ipv4Addr::new(10, 0, 0, 0), 24)],
+            ..Default::default()
+        };
+        let devices = [specific, network];
+        let mut rows = catalog_rows_to_circuits(&devices);
+        let mut by_ip = FxHashMap::default();
+        by_ip.insert(
+            "10.0.0.5".parse().unwrap(),
+            live_ip(500, 0, 500, 0, 1, None, 1_000_000),
+        );
+        by_ip.insert(
+            "10.0.0.6".parse().unwrap(),
+            live_ip(600, 0, 600, 0, 1, None, 1_000_000),
+        );
+        overlay_for_test(&mut rows, &devices, &by_ip, &FxHashMap::default());
+        let specific_row = rows
+            .iter()
+            .find(|row| row.device_id.as_deref() == Some("d-specific"))
+            .unwrap();
+        let network_row = rows
+            .iter()
+            .find(|row| row.device_id.as_deref() == Some("d-network"))
+            .unwrap();
+        assert_eq!(specific_row.bytes_per_second.down, 500);
+        assert_eq!(network_row.bytes_per_second.down, 600);
     }
 
     /// A single-device tunnel circuit has no catalog IP; the circuit row is
     /// exactly that device's rate, RTT and last-seen.
     #[test]
     fn single_device_tunnel_circuit_uses_circuit_row() {
-        let mut rows = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
+        let devices = [catalog_device("c1", "0.0.0.0")];
+        let mut rows = catalog_rows_to_circuits(&devices);
         let mut by_circuit_id = FxHashMap::default();
-        by_circuit_id.insert(
-            "c1".to_string(),
-            crate::bridge_analytics::translate::CircuitLiveRow {
-                bytes_per_second: DownUpOrder {
-                    down: 1400,
-                    up: 700,
-                },
-                shaped_bytes_per_second: DownUpOrder {
-                    down: 1250,
-                    up: 625,
-                },
-                rtt_current_p50_nanos: DownUpOrder {
-                    down: Some(2_807_000),
-                    up: Some(1_500_000),
-                },
-                tcp_retransmit_sample: down_up_retransmit_sample(
-                    DownUpOrder { down: 4, up: 2 },
-                    DownUpOrder { down: 140, up: 90 },
-                ),
-                last_seen_nanos: 1_000_000,
-                ..Default::default()
-            },
-        );
+        by_circuit_id.insert("c1".to_string(), circuit_live_row(1250, 625, 1_000_000));
 
-        overlay_device_rates(&mut rows, &FxHashMap::default(), &by_circuit_id);
+        overlay_for_test(&mut rows, &devices, &FxHashMap::default(), &by_circuit_id);
         assert_eq!(rows[0].bytes_per_second.down, 1250);
         assert_eq!(rows[0].bytes_per_second.up, 625);
         assert_eq!(rows[0].actual_bytes_per_second.down, 1400);
@@ -1863,32 +2125,15 @@ mod bridge_catalog_tests {
     /// would invent per-device rates. Leave them at honest zero.
     #[test]
     fn multi_device_tunnel_circuit_does_not_duplicate_circuit_row() {
-        let mut rows = catalog_rows_to_circuits(&[
+        let devices = [
             catalog_device("c1", "0.0.0.0"),
             catalog_device("c1", "0.0.0.0"),
-        ]);
+        ];
+        let mut rows = catalog_rows_to_circuits(&devices);
         let mut by_circuit_id = FxHashMap::default();
-        by_circuit_id.insert(
-            "c1".to_string(),
-            crate::bridge_analytics::translate::CircuitLiveRow {
-                bytes_per_second: DownUpOrder {
-                    down: 1400,
-                    up: 700,
-                },
-                shaped_bytes_per_second: DownUpOrder {
-                    down: 1250,
-                    up: 625,
-                },
-                rtt_current_p50_nanos: DownUpOrder {
-                    down: Some(2_807_000),
-                    up: Some(1_500_000),
-                },
-                last_seen_nanos: 1_000_000,
-                ..Default::default()
-            },
-        );
+        by_circuit_id.insert("c1".to_string(), circuit_live_row(1250, 625, 1_000_000));
 
-        overlay_device_rates(&mut rows, &FxHashMap::default(), &by_circuit_id);
+        overlay_for_test(&mut rows, &devices, &FxHashMap::default(), &by_circuit_id);
         for row in &rows {
             assert_eq!(row.bytes_per_second.down, 0);
             assert_eq!(row.bytes_per_second.up, 0);
@@ -1907,53 +2152,25 @@ mod bridge_catalog_tests {
         for addr in ["0.0.0.0", "::"] {
             by_ip.insert(
                 addr.parse().expect("unspecified ip"),
-                crate::bridge_analytics::IpLiveRow {
-                    bytes_per_second: DownUpOrder { down: 0, up: 632 },
-                    shaped_bytes_per_second: DownUpOrder { down: 0, up: 632 },
-                    ..Default::default()
-                },
+                live_ip(0, 632, 0, 632, 0, None, 0),
             );
         }
         let mut by_circuit_id = FxHashMap::default();
-        by_circuit_id.insert(
-            "c1".to_string(),
-            crate::bridge_analytics::translate::CircuitLiveRow {
-                bytes_per_second: DownUpOrder {
-                    down: 736_287,
-                    up: 18_884,
-                },
-                shaped_bytes_per_second: DownUpOrder {
-                    down: 739_204,
-                    up: 19_425,
-                },
-                rtt_current_p50_nanos: DownUpOrder {
-                    down: Some(8_686_000),
-                    up: Some(1_770_000),
-                },
-                tcp_retransmit_sample: down_up_retransmit_sample(
-                    DownUpOrder { down: 1, up: 0 },
-                    DownUpOrder { down: 50, up: 40 },
-                ),
-                last_seen_nanos: 46_000_000,
-                ..Default::default()
-            },
-        );
+        by_circuit_id.insert("c1".to_string(), circuit_live_row(1250, 625, 46_000_000));
 
-        let mut v4_rows = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
-        overlay_device_rates(&mut v4_rows, &by_ip, &by_circuit_id);
-        assert_eq!(v4_rows[0].bytes_per_second.down, 739_204);
-        assert_eq!(v4_rows[0].bytes_per_second.up, 19_425);
-        assert_eq!(v4_rows[0].actual_bytes_per_second.down, 736_287);
-        assert_eq!(v4_rows[0].rtt_current_p50_nanos.down, Some(8_686_000));
-        assert_eq!(v4_rows[0].rtt_current_p50_nanos.up, Some(1_770_000));
-        assert_eq!(v4_rows[0].tcp_retransmit_sample.down.packets.get(), 50);
+        let devices = [catalog_device("c1", "0.0.0.0")];
+        let mut v4_rows = catalog_rows_to_circuits(&devices);
+        overlay_for_test(&mut v4_rows, &devices, &by_ip, &by_circuit_id);
+        assert_eq!(v4_rows[0].bytes_per_second.down, 1250);
+        assert_eq!(v4_rows[0].bytes_per_second.up, 625);
+        assert_eq!(v4_rows[0].rtt_current_p50_nanos.down, Some(2_807_000));
         assert_eq!(v4_rows[0].last_seen_nanos, 46_000_000);
 
         // IPv6 unspecified (`::`) must also bypass `by_ip`.
-        let mut v6_rows = catalog_rows_to_circuits(&[catalog_device("c1", "0.0.0.0")]);
+        let mut v6_rows = catalog_rows_to_circuits(&devices);
         v6_rows[0].ip = "::".parse().expect("ipv6 unspecified");
-        overlay_device_rates(&mut v6_rows, &by_ip, &by_circuit_id);
-        assert_eq!(v6_rows[0].bytes_per_second.down, 739_204);
+        overlay_for_test(&mut v6_rows, &devices, &by_ip, &by_circuit_id);
+        assert_eq!(v6_rows[0].bytes_per_second.down, 1250);
         assert_eq!(v6_rows[0].last_seen_nanos, 46_000_000);
     }
 
@@ -1964,34 +2181,17 @@ mod bridge_catalog_tests {
         let mut by_ip = FxHashMap::default();
         by_ip.insert(
             "0.0.0.0".parse().expect("unspecified ip"),
-            crate::bridge_analytics::IpLiveRow {
-                bytes_per_second: DownUpOrder { down: 0, up: 632 },
-                shaped_bytes_per_second: DownUpOrder { down: 0, up: 632 },
-                ..Default::default()
-            },
+            live_ip(0, 632, 0, 632, 0, None, 0),
         );
         let mut by_circuit_id = FxHashMap::default();
-        by_circuit_id.insert(
-            "c1".to_string(),
-            crate::bridge_analytics::translate::CircuitLiveRow {
-                bytes_per_second: DownUpOrder {
-                    down: 1400,
-                    up: 700,
-                },
-                shaped_bytes_per_second: DownUpOrder {
-                    down: 1250,
-                    up: 625,
-                },
-                last_seen_nanos: 1_000_000,
-                ..Default::default()
-            },
-        );
+        by_circuit_id.insert("c1".to_string(), circuit_live_row(1250, 625, 1_000_000));
 
-        let mut rows = catalog_rows_to_circuits(&[
+        let devices = [
             catalog_device("c1", "0.0.0.0"),
             catalog_device("c1", "0.0.0.0"),
-        ]);
-        overlay_device_rates(&mut rows, &by_ip, &by_circuit_id);
+        ];
+        let mut rows = catalog_rows_to_circuits(&devices);
+        overlay_for_test(&mut rows, &devices, &by_ip, &by_circuit_id);
         for row in &rows {
             assert_eq!(row.bytes_per_second.down, 0);
             assert_eq!(row.bytes_per_second.up, 0);

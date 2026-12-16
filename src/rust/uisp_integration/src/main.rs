@@ -3,6 +3,7 @@
 //! faster in Rust.
 
 mod blackboard;
+mod device_telemetry;
 #[warn(missing_docs)]
 mod errors;
 mod ethernet_advisory;

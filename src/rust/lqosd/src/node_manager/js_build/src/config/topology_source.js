@@ -28,6 +28,14 @@ export const TOPOLOGY_SOURCES = [
         description: t("config.common.topology_source.producer", {integration: "Netzur"}),
     },
     {
+        value: "ispbox",
+        label: "ISPBox",
+        integration: true,
+        domId: "enableIspbox",
+        modes: ["full"],
+        description: t("config.common.topology_source.producer", {integration: "ISPBox"}),
+    },
+    {
         value: "visp",
         label: "VISP",
         integration: true,

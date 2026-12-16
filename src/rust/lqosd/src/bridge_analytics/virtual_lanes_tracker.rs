@@ -84,12 +84,16 @@ pub struct VirtualLanesImpactSummary {
     pub history_uptime_secs: u64,
 }
 
+/// Composite per-lane tracker key `(circuit_id, direction, lane_epoch)` so
+/// simultaneous Download and Upload lanes on one circuit never collide.
+pub type VirtualLaneKey = (String, lqos_bus::AcmDirection, u64);
+
 /// Combined read view returned by [`virtual_lanes_impact_snapshot`].
 #[derive(Clone, Debug, Default)]
 pub struct VirtualLanesTrackerSnapshot {
-    pub entry_peak_by_key: HashMap<(String, u64), u32>,
-    pub active_secs_by_key: HashMap<(String, u64), u64>,
-    pub attention_reason_by_key: HashMap<(String, u64), String>,
+    pub entry_peak_by_key: HashMap<VirtualLaneKey, u32>,
+    pub active_secs_by_key: HashMap<VirtualLaneKey, u64>,
+    pub attention_reason_by_key: HashMap<VirtualLaneKey, String>,
     pub flagged_lanes_now: u32,
     pub impact: VirtualLanesImpactSummary,
 }
@@ -155,7 +159,7 @@ impl OpenBucket {
 pub(crate) struct VirtualLanesTracker {
     started_unix_secs: Option<u64>,
     last_unix_secs: u64,
-    active_episodes: HashMap<(String, u64), ActiveEpisode>,
+    active_episodes: HashMap<VirtualLaneKey, ActiveEpisode>,
     recent_episodes: VecDeque<(u64, String)>,
     recent_shared_veto_nodes: HashMap<String, u64>,
     fine_open: Option<OpenBucket>,
@@ -246,16 +250,16 @@ impl VirtualLanesTracker {
         self.recent_shared_veto_nodes
             .retain(|_, last_seen| *last_seen >= cutoff_24h);
 
-        let mut seen_keys: HashSet<(String, u64)> = HashSet::new();
+        let mut seen_keys: HashSet<VirtualLaneKey> = HashSet::new();
         let mut entry_peaks_now: Vec<u32> = Vec::new();
         let mut current_deltas_now: Vec<u32> = Vec::new();
         let mut preserved_plan_bps: u64 = 0;
         let mut active_count: u32 = 0;
         let mut shared_veto_now: u32 = 0;
         let mut flagged_lanes_now: u32 = 0;
-        let mut entry_peak_by_key: HashMap<(String, u64), u32> = HashMap::new();
-        let mut active_secs_by_key: HashMap<(String, u64), u64> = HashMap::new();
-        let mut attention_reason_by_key: HashMap<(String, u64), String> = HashMap::new();
+        let mut entry_peak_by_key: HashMap<VirtualLaneKey, u32> = HashMap::new();
+        let mut active_secs_by_key: HashMap<VirtualLaneKey, u64> = HashMap::new();
+        let mut attention_reason_by_key: HashMap<VirtualLaneKey, String> = HashMap::new();
 
         if let Some(snap) = snapshot {
             active_count = snap.active_lanes.len() as u32;
@@ -271,7 +275,7 @@ impl VirtualLanesTracker {
             }
 
             for row in &snap.active_lanes {
-                let key = (row.circuit_id.clone(), row.lane.lane_epoch);
+                let key = (row.circuit_id.clone(), row.direction, row.lane.lane_epoch);
                 seen_keys.insert(key.clone());
                 let delta_us = row.lane.delta_rtt_us;
                 preserved_plan_bps = preserved_plan_bps.saturating_add(row.lane.plan_rate_bps);
@@ -453,14 +457,34 @@ mod tests {
         delta_rtt_us: u32,
         plan_rate_bps: u64,
     ) -> AcmV2ResolvedLane {
+        make_lane_dir(
+            circuit_id,
+            lqos_bus::AcmDirection::Download,
+            lane_epoch,
+            state,
+            delta_rtt_us,
+            plan_rate_bps,
+        )
+    }
+
+    fn make_lane_dir(
+        circuit_id: &str,
+        direction: lqos_bus::AcmDirection,
+        lane_epoch: u64,
+        state: AcmVirtualLaneState,
+        delta_rtt_us: u32,
+        plan_rate_bps: u64,
+    ) -> AcmV2ResolvedLane {
         AcmV2ResolvedLane {
             bridge_circuit_id: 1,
+            direction,
             circuit_id: circuit_id.to_string(),
             circuit_name: format!("Name {circuit_id}"),
             parent_node: "AP-North".to_string(),
             reason: "LocalMultiFlowSiblingFlow".to_string(),
             member_flow_hashes: Vec::new(),
             lane: AcmVirtualLaneSample {
+                direction,
                 lane_epoch,
                 state,
                 lane_rate_bps: 20_000_000,
@@ -548,6 +572,7 @@ mod tests {
                 )],
                 shared_nodes: vec![AcmV2ResolvedSharedNode {
                     node_id: 7,
+                    direction: lqos_bus::AcmDirection::Download,
                     node_name: "AP-West-1".to_string(),
                     signals: 3,
                 }],
@@ -555,7 +580,11 @@ mod tests {
         );
 
         let snap = tracker.snapshot();
-        assert_eq!(snap.entry_peak_by_key.get(&("c1".to_string(), 1)), Some(&120_000));
+        assert_eq!(
+            snap.entry_peak_by_key
+                .get(&("c1".to_string(), lqos_bus::AcmDirection::Download, 1)),
+            Some(&120_000)
+        );
         assert_eq!(snap.impact.median_entry_delta_us, 120_000);
         assert_eq!(snap.impact.median_current_delta_us, 24_000);
         let pct = snap.impact.latency_reduction_pct.expect("measured reduction");
@@ -585,6 +614,7 @@ mod tests {
                 )],
                 shared_nodes: vec![AcmV2ResolvedSharedNode {
                     node_id: 1,
+                    direction: lqos_bus::AcmDirection::Download,
                     node_name: "AP-Old".to_string(),
                     signals: 2,
                 }],
@@ -714,17 +744,68 @@ mod tests {
         let snap = tracker.snapshot();
         assert_eq!(snap.flagged_lanes_now, 1);
         assert_eq!(
-            snap.attention_reason_by_key.get(&("comm-nat".to_string(), 2)).map(String::as_str),
+            snap.attention_reason_by_key
+                .get(&("comm-nat".to_string(), lqos_bus::AcmDirection::Download, 2))
+                .map(String::as_str),
             Some("overflow_drops")
         );
         assert!(
-            !snap.attention_reason_by_key.contains_key(&("healthy-wifi".to_string(), 1))
+            !snap
+                .attention_reason_by_key
+                .contains_key(&("healthy-wifi".to_string(), lqos_bus::AcmDirection::Download, 1))
         );
-        assert_eq!(snap.active_secs_by_key.get(&("healthy-wifi".to_string(), 1)), Some(&20));
+        assert_eq!(
+            snap.active_secs_by_key
+                .get(&("healthy-wifi".to_string(), lqos_bus::AcmDirection::Download, 1)),
+            Some(&20)
+        );
         // Only the healthy lane (100ms -> 6ms = 94% reduction) should feed median_entry/current!
         assert_eq!(snap.impact.median_entry_delta_us, 100_000);
         assert_eq!(snap.impact.median_current_delta_us, 6_000);
         let pct = snap.impact.latency_reduction_pct.expect("healthy reduction");
         assert!((pct - 94.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn simultaneous_download_and_upload_lanes_on_same_circuit_do_not_collide() {
+        let mut tracker = VirtualLanesTracker::default();
+        let t0 = 1_700_000_000;
+        let dl = make_lane_dir(
+            "c1",
+            lqos_bus::AcmDirection::Download,
+            1,
+            AcmVirtualLaneState::Hold,
+            80_000,
+            500_000_000,
+        );
+        let ul = make_lane_dir(
+            "c1",
+            lqos_bus::AcmDirection::Upload,
+            1,
+            AcmVirtualLaneState::Drain,
+            140_000,
+            100_000_000,
+        );
+        tracker.record(
+            t0,
+            Some(&AcmV2ResolvedSnapshot {
+                enabled: true,
+                active_lanes: vec![dl, ul],
+                ..Default::default()
+            }),
+        );
+        let snap = tracker.snapshot();
+        assert_eq!(
+            snap.entry_peak_by_key
+                .get(&("c1".to_string(), lqos_bus::AcmDirection::Download, 1)),
+            Some(&80_000)
+        );
+        assert_eq!(
+            snap.entry_peak_by_key
+                .get(&("c1".to_string(), lqos_bus::AcmDirection::Upload, 1)),
+            Some(&140_000)
+        );
+        assert_eq!(snap.impact.unique_circuits_24h, 1);
+        assert_eq!(snap.impact.episodes_24h, 2);
     }
 }

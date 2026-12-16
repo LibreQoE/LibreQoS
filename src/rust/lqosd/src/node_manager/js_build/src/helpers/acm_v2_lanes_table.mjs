@@ -33,6 +33,8 @@ function acmV2TableCatalogKeyRefs() {
         t("dashlet.acm_v2_lanes.col.rtt"),
         t("dashlet.acm_v2_lanes.col.flows"),
         t("dashlet.acm_v2_lanes.col.aqm"),
+        t("common.table.download"),
+        t("common.table.upload"),
     ];
 }
 
@@ -156,6 +158,16 @@ export function renderAcmV2SummaryView(container, rawData, doc = document, trans
         badge.className = `badge ${acmLaneStateBadge(lane.state)}`;
         badge.textContent = acmLaneStateLabel(lane.state, translate);
         tdState.appendChild(badge);
+        const isUp = (item.direction || lane.direction) === "upload";
+        const dirBadge = doc.createElement("span");
+        dirBadge.className = isUp
+            ? "badge text-bg-info ms-1"
+            : "badge text-bg-secondary ms-1";
+        dirBadge.textContent = isUp ? "↑" : "↓";
+        dirBadge.title = isUp
+            ? translate("common.table.upload")
+            : translate("common.table.download");
+        tdState.appendChild(dirBadge);
         tr.appendChild(tdState);
 
         const tdRate = doc.createElement("td");

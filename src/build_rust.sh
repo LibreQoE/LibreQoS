@@ -72,7 +72,7 @@ CP_BINARIES=(
 # complete; the behavior suite asserts the installed payload.
 CP_SOURCE_FILES=(
   csvToNetworkJSON.py configMigrator.py integrationCommon.py
-  integrationPowercode.py integrationNetzur.py integrationRestHttp.py
+  integrationPowercode.py integrationNetzur.py integrationISPBox.py integrationRestHttp.py
   integrationSonar.py integrationUtils.py integrationSplynx.py
   integrationVISP.py integrationWISPGate.py LibreQoS.py lqos.example
   lqTools.py mikrotikFindIPv6.py mikrotik_ipv6.example.toml

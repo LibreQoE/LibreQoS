@@ -10,6 +10,7 @@ pub(crate) mod circuit_override;
 pub(crate) mod config;
 pub(crate) mod libreqos_network_editor;
 pub(crate) mod cpu_workers;
+pub(crate) mod coverage;
 pub(crate) mod dashboard_themes;
 pub(crate) mod device_counts;
 pub(crate) mod directories;

@@ -751,6 +751,43 @@ pub struct QdiscTinRow {
     pub sent_bytes: u64,
     pub backlog_bytes: u64,
     pub sojourn_p99_ns: u64,
+    /// Stable CAKE tin id (0..=7). Additive; old bridges omit it (0) and the
+    /// lqosd consumer falls back to `tin_count == 0` legacy positional rows.
+    #[serde(default)]
+    pub tin: u8,
+    /// Cumulative queue-limit + AQM drops for this tin. Additive; absent on
+    /// old bridges (0), gated by `QdiscDirectionRow::tin_count`.
+    #[serde(default)]
+    pub drop_pkts: u64,
+    /// Cumulative AQM/ECN marks for this tin. Additive.
+    #[serde(default)]
+    pub aqm_marks: u64,
+    /// Sojourn samples in the current collector window. Additive; an old
+    /// bridge omits it (0) and has no window provenance.
+    #[serde(default)]
+    pub sojourn_samples: u64,
+}
+
+/// The CAKE diffserv mode configured on a leaf. Additive wire enum; old
+/// bridges omit it (`Unknown`) and keep the legacy positional tin rows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QdiscDiffservMode {
+    #[default]
+    Unknown,
+    Diffserv4,
+    Diffserv8,
+}
+
+impl QdiscDiffservMode {
+    /// Number of active tins in this mode (`0` for an unknown legacy wire).
+    pub const fn tin_count(self) -> u8 {
+        match self {
+            Self::Unknown => 0,
+            Self::Diffserv4 => 4,
+            Self::Diffserv8 => 8,
+        }
+    }
 }
 
 /// K2 slice 2 §7: one direction's per-circuit qdisc detail. A circuit has two
@@ -763,6 +800,17 @@ pub struct QdiscDirectionRow {
     pub drop_pkts: u64,
     pub drop_pkts_queue_full: u64,
     pub aqm_marks: u64,
+    /// Configured CAKE diffserv mode (0/empty on old bridges). Additive.
+    #[serde(default)]
+    pub diffserv_mode: QdiscDiffservMode,
+    /// Active tin count (4 for diffserv4, 8 for diffserv8, 0 on old bridges).
+    /// `0` selects the legacy positional-tin fallback in lqosd.
+    #[serde(default)]
+    pub tin_count: u8,
+    /// Duration of the sojourn sample window represented by this row's
+    /// sojourn statistics, in milliseconds. Additive; 0 on old bridges.
+    #[serde(default)]
+    pub sojourn_window_ms: u64,
     /// lqos-74t.204: cumulative packets/bytes refused at scheduler admission
     /// (parked by a move, or unowned). Additive; older peers read zero.
     #[serde(default)]
@@ -824,6 +872,18 @@ pub struct AcmDirectionRow {
     pub leaf_memory_bytes: u64,
 }
 
+/// Traffic direction for an ACM v2 virtual lane or shared-node signal.
+/// Additive wire enum (`serde(default)` -> `Download`) for backward compatibility.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AcmDirection {
+    #[default]
+    Download,
+    Upload,
+}
+
 /// ACM v2 virtual-lane rate-controller state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AcmVirtualLaneState {
@@ -841,6 +901,8 @@ pub enum AcmVirtualLaneState {
 /// on `QdiscDetailRow`, so `size_of::<QdiscDetailRow>()` stays unchanged).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmVirtualLaneRow {
+    #[serde(default)]
+    pub direction: AcmDirection,
     pub lane_epoch: u64,
     #[serde(default)]
     pub state: AcmVirtualLaneState,
@@ -865,6 +927,8 @@ pub struct AcmVirtualLaneRow {
 pub struct AcmV2GlobalLaneRow {
     pub circuit_id: u64,
     #[serde(default)]
+    pub direction: AcmDirection,
+    #[serde(default)]
     pub parent_node: String,
     #[serde(default)]
     pub reason: String,
@@ -878,6 +942,8 @@ pub struct AcmV2GlobalLaneRow {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcmV2SharedNodeRow {
     pub node_id: u32,
+    #[serde(default)]
+    pub direction: AcmDirection,
     #[serde(default)]
     pub node_name: String,
     pub signals: u64,
@@ -920,9 +986,12 @@ pub struct AcmCircuitRow {
     pub confidence: u8,
     pub download: AcmDirectionRow,
     pub upload: AcmDirectionRow,
-    /// ACM v2 active virtual-lane snapshot (`None` when idle or `ACM_V2=0`).
+    /// ACM v2 active download virtual-lane snapshot (`None` when idle or `ACM_V2=0`).
     #[serde(default)]
     pub virtual_lane: Option<AcmVirtualLaneRow>,
+    /// ACM v2 active upload virtual-lane snapshot (`None` when idle or upload disabled).
+    #[serde(default)]
+    pub virtual_lane_upload: Option<AcmVirtualLaneRow>,
 }
 
 /// K2 slice 2 §7: one requested slot's qdisc detail. `rtt_histogram` is the
@@ -1617,6 +1686,7 @@ mod tests {
     #[test]
     fn acm_v2_virtual_lane_and_global_summary_round_trip_and_default() {
         let lane = AcmVirtualLaneRow {
+            direction: AcmDirection::Download,
             lane_epoch: 3,
             state: AcmVirtualLaneState::Hold,
             lane_rate_bps: 34_200_000,
@@ -1634,31 +1704,61 @@ mod tests {
             drain_pulses: 2,
             probe_steps: 9,
         };
+        let upload_lane = AcmVirtualLaneRow {
+            direction: AcmDirection::Upload,
+            lane_epoch: 4,
+            lane_rate_bps: 12_500_000,
+            plan_rate_bps: 100_000_000,
+            achieved_bps: 11_900_000,
+            ..lane
+        };
         let circuit = AcmCircuitRow {
             class: AcmClassification::Local,
             confidence: 100,
             download: AcmDirectionRow::default(),
             upload: AcmDirectionRow::default(),
             virtual_lane: Some(lane),
+            virtual_lane_upload: Some(upload_lane),
         };
         let c_bytes = serde_cbor::to_vec(&circuit).unwrap();
         let c_dec: AcmCircuitRow = serde_cbor::from_slice(&c_bytes).unwrap();
         assert_eq!(c_dec.virtual_lane, Some(lane));
+        assert_eq!(c_dec.virtual_lane_upload, Some(upload_lane));
+
+        // Backward-compat: stripped additive keys default to Download / None.
+        let mut c_val: serde_cbor::Value = serde_cbor::from_slice(&c_bytes).unwrap();
+        if let serde_cbor::Value::Map(ref mut m) = c_val {
+            m.remove(&serde_cbor::Value::Text("virtual_lane_upload".to_string()));
+        }
+        let legacy_c: AcmCircuitRow = serde_cbor::value::from_value(c_val).unwrap();
+        assert_eq!(legacy_c.virtual_lane_upload, None);
 
         let snap = AnalyticsSnapshot {
             acm_v2: Some(AcmV2GlobalSummary {
                 enabled: true,
                 tracked_dirs: 12,
                 shared_node_signals: 4,
-                active_lanes: vec![AcmV2GlobalLaneRow {
-                    circuit_id: 7,
-                    parent_node: "ap_1".to_string(),
-                    reason: "LocalMultiFlowSiblingFlow".to_string(),
-                    lane,
-                    member_flow_hashes: vec![0x1111_2222, 0x3333_4444],
-                }],
+                active_lanes: vec![
+                    AcmV2GlobalLaneRow {
+                        circuit_id: 7,
+                        direction: AcmDirection::Download,
+                        parent_node: "ap_1".to_string(),
+                        reason: "LocalMultiFlowSiblingFlow".to_string(),
+                        lane,
+                        member_flow_hashes: vec![0x1111_2222, 0x3333_4444],
+                    },
+                    AcmV2GlobalLaneRow {
+                        circuit_id: 7,
+                        direction: AcmDirection::Upload,
+                        parent_node: "ap_1".to_string(),
+                        reason: "LocalMultiFlowSiblingFlow".to_string(),
+                        lane: upload_lane,
+                        member_flow_hashes: vec![0x5555_6666],
+                    },
+                ],
                 shared_nodes: vec![AcmV2SharedNodeRow {
                     node_id: 2,
+                    direction: AcmDirection::Upload,
                     node_name: "ap_2".to_string(),
                     signals: 4,
                 }],
@@ -1718,6 +1818,7 @@ mod queue_stats_metadata_tests {
                     sent_bytes: u64::MAX - index,
                     backlog_bytes: u64::MAX,
                     sojourn_p99_ns: u64::MAX,
+                    ..Default::default()
                 })
                 .collect(),
             memory_used: u64::MAX,
@@ -1725,8 +1826,7 @@ mod queue_stats_metadata_tests {
             drop_pkts: u64::MAX,
             drop_pkts_queue_full: u64::MAX,
             aqm_marks: u64::MAX,
-            refused_pkts: 0,
-            refused_bytes: 0,
+            ..Default::default()
         };
         let rows = (0..64)
             .map(|slot| QdiscDetailRow {

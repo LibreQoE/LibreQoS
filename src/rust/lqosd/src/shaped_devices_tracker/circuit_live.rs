@@ -127,6 +127,103 @@ fn kernel_age_from_last_seen(kernel_now: std::time::Duration, last_seen: u64) ->
     since_boot.saturating_sub(last_seen as u128) as u64
 }
 
+fn build_bridge_circuit_live_snapshot(
+    snapshot: &crate::bridge_analytics::BridgeStatsSnapshot,
+    catalog: &lqos_network_devices::NetworkDevicesCatalog,
+) -> CircuitLiveSnapshot {
+    let caps = catalog.circuit_rate_caps_by_circuit_id();
+    let mut by_circuit_id: FxHashMap<String, CircuitAccumulator> = FxHashMap::default();
+    for ip in snapshot.by_ip.keys() {
+        let Some((_, device)) = catalog
+            .device_longest_match_for_ip(&lqos_utils::XdpIpAddress::from_ip(*ip))
+        else {
+            continue;
+        };
+        if device.circuit_id.trim().is_empty() {
+            continue;
+        }
+        let entry = by_circuit_id.entry(device.circuit_id.clone()).or_default();
+        if entry.circuit_hash.is_none() {
+            entry.circuit_hash = Some(device.circuit_hash);
+        }
+        if entry.circuit_name.is_empty() {
+            entry.circuit_name = device.circuit_name.clone();
+        }
+        if entry.parent_node.is_empty() {
+            entry.parent_node = device.parent_node.clone();
+        }
+        if !device.device_name.trim().is_empty() {
+            entry.device_names.insert(device.device_name.clone());
+        }
+        entry.ip_addrs.insert(ip.to_string());
+    }
+
+    let mut finalized: FxHashMap<String, CircuitLiveRollup> = FxHashMap::default();
+    for (circuit_id, live) in snapshot.by_circuit_id.iter() {
+        // `lqos-74t.219` follow-up: a tunnel-only circuit has no `by_ip`
+        // row (no catalog IP), but the catalog still carries its plan and
+        // device identity by circuit id. Rate stays `live` (by_circuit_id).
+        let acc = match by_circuit_id.remove(circuit_id) {
+            Some(acc) => acc,
+            None => {
+                let mut acc = CircuitAccumulator::default();
+                let key = lqos_utils::normalize_circuit_id_key(circuit_id);
+                if let Some(device) = catalog
+                    .iter_all_devices()
+                    .find(|device| {
+                        lqos_utils::normalize_circuit_id_key(&device.circuit_id) == key
+                    })
+                {
+                    acc.circuit_hash = Some(device.circuit_hash);
+                    acc.circuit_name = device.circuit_name.clone();
+                    acc.parent_node = device.parent_node.clone();
+                    if !device.device_name.trim().is_empty() {
+                        acc.device_names.insert(device.device_name.clone());
+                    }
+                }
+                acc
+            }
+        };
+        let parent_node = super::effective_parent_for_circuit(circuit_id)
+            .map(|parent| parent.name)
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(acc.parent_node);
+        let plan_mbps = caps
+            .get(circuit_id)
+            .map(|cap| DownUpOrder {
+                down: cap.download_max_mbps,
+                up: cap.upload_max_mbps,
+            })
+            .unwrap_or(acc.plan_mbps);
+        finalized.insert(
+            circuit_id.clone(),
+            CircuitLiveRollup {
+                circuit_id: circuit_id.clone(),
+                circuit_name: if acc.circuit_name.is_empty() {
+                    circuit_id.clone()
+                } else {
+                    acc.circuit_name
+                },
+                parent_node,
+                device_names: sort_string_set(acc.device_names),
+                ip_addrs: sort_string_set(acc.ip_addrs),
+                plan_mbps,
+                // 3b (rev 861) demand-source sweep: the rollup's
+                // customer-facing throughput is the DELIVERED series
+                // (`live.bytes_per_second` is the bridge demand).
+                bytes_per_second: live.shaped_bytes_per_second,
+                rtt_current_p50_nanos: live.rtt_current_p50_nanos,
+                qoo: circuit_current_qoo(lqos_utils::hash_to_i64(circuit_id)),
+                tcp_retransmit_sample: live.tcp_retransmit_sample,
+                last_seen_nanos: live.last_seen_nanos,
+            },
+        );
+    }
+    CircuitLiveSnapshot {
+        by_circuit_id: finalized,
+    }
+}
+
 /// Rebuilds the shared circuit-live snapshot from current tracker state.
 ///
 /// Side effects: stores the rebuilt snapshot in the global `CIRCUIT_LIVE_SNAPSHOT`
@@ -137,99 +234,13 @@ pub fn rebuild_circuit_live_snapshot() -> Arc<CircuitLiveSnapshot> {
     // QoO has no bridge source yet (honest-empty `qoo`); the kernel path
     // below reads the now-unwritten tracker + RTT/qoo caches.
     if crate::bridge_analytics::is_active() {
-        let snapshot = crate::bridge_analytics::snapshot();
+        let snapshot = crate::bridge_analytics::snapshot_arc();
         let catalog = lqos_network_devices::network_devices_catalog();
-
-        let mut by_circuit_id: FxHashMap<String, CircuitAccumulator> = FxHashMap::default();
-        for ip in snapshot.by_ip.keys() {
-            let Some((_, device)) = catalog
-                .device_longest_match_for_ip(&lqos_utils::XdpIpAddress::from_ip(*ip))
-            else {
-                continue;
-            };
-            if device.circuit_id.trim().is_empty() {
-                continue;
-            }
-            let entry = by_circuit_id.entry(device.circuit_id.clone()).or_default();
-            if entry.circuit_hash.is_none() {
-                entry.circuit_hash = Some(device.circuit_hash);
-            }
-            if entry.circuit_name.is_empty() {
-                entry.circuit_name = device.circuit_name.clone();
-            }
-            if entry.parent_node.is_empty() {
-                entry.parent_node = device.parent_node.clone();
-            }
-            if !device.device_name.trim().is_empty() {
-                entry.device_names.insert(device.device_name.clone());
-            }
-            entry.ip_addrs.insert(ip.to_string());
-            entry.plan_mbps.down = entry.plan_mbps.down.max(device.download_max_mbps);
-            entry.plan_mbps.up = entry.plan_mbps.up.max(device.upload_max_mbps);
-        }
-
-        let mut finalized: FxHashMap<String, CircuitLiveRollup> = FxHashMap::default();
-        for (circuit_id, live) in snapshot.by_circuit_id.iter() {
-            // `lqos-74t.219` follow-up: a tunnel-only circuit has no `by_ip`
-            // row (no catalog IP), but the catalog still carries its plan and
-            // device identity by circuit id. Rate stays `live` (by_circuit_id).
-            let acc = match by_circuit_id.remove(circuit_id) {
-                Some(acc) => acc,
-                None => {
-                    let mut acc = CircuitAccumulator::default();
-                    if let Some(device) = lqos_network_devices::shaped_devices_catalog()
-                        .devices_for_circuit_id(circuit_id)
-                        .into_iter()
-                        .next()
-                    {
-                        acc.circuit_hash = Some(device.circuit_hash);
-                        acc.circuit_name = device.circuit_name.clone();
-                        acc.parent_node = device.parent_node.clone();
-                        if !device.device_name.trim().is_empty() {
-                            acc.device_names.insert(device.device_name.clone());
-                        }
-                        acc.plan_mbps.down = device.download_max_mbps;
-                        acc.plan_mbps.up = device.upload_max_mbps;
-                    }
-                    acc
-                }
-            };
-            let parent_node = super::effective_parent_for_circuit(circuit_id)
-                .map(|parent| parent.name)
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or(acc.parent_node);
-            finalized.insert(
-                circuit_id.clone(),
-                CircuitLiveRollup {
-                    circuit_id: circuit_id.clone(),
-                    circuit_name: if acc.circuit_name.is_empty() {
-                        circuit_id.clone()
-                    } else {
-                        acc.circuit_name
-                    },
-                    parent_node,
-                    device_names: sort_string_set(acc.device_names),
-                    ip_addrs: sort_string_set(acc.ip_addrs),
-                    plan_mbps: acc.plan_mbps,
-                    // 3b (rev 861) demand-source sweep: the rollup's
-                    // customer-facing throughput is the DELIVERED series
-                    // (`live.bytes_per_second` is the bridge demand).
-                    bytes_per_second: live.shaped_bytes_per_second,
-                    rtt_current_p50_nanos: live.rtt_current_p50_nanos,
-                    qoo: circuit_current_qoo(lqos_utils::hash_to_i64(circuit_id)),
-                    tcp_retransmit_sample: live.tcp_retransmit_sample,
-                    last_seen_nanos: live.last_seen_nanos,
-                },
-            );
-        }
-
-        let snapshot = Arc::new(CircuitLiveSnapshot {
-            by_circuit_id: finalized,
-        });
-        CIRCUIT_LIVE_SNAPSHOT.store(snapshot.clone());
+        let rebuilt = Arc::new(build_bridge_circuit_live_snapshot(&snapshot, &catalog));
+        CIRCUIT_LIVE_SNAPSHOT.store(rebuilt.clone());
         CIRCUIT_LIVE_LAST_REFRESH_SECS
             .store(current_epoch_secs(), std::sync::atomic::Ordering::Release);
-        return snapshot;
+        return rebuilt;
     }
 
     let Ok(kernel_now) = time_since_boot() else {
@@ -428,6 +439,64 @@ mod tests {
         assert_eq!(rollup.bytes_per_second.down, 300);
         assert!(rollup_from_snapshot(&snapshot, "circuit-1").is_none());
         assert!(rollup_from_snapshot(&snapshot, " ").is_none());
+    }
+
+    #[test]
+    fn bridge_rollup_plan_matches_catalog_max_even_when_one_subnet_is_unobserved() {
+        use super::build_bridge_circuit_live_snapshot;
+        use lqos_config::{ConfigShapedDevices, ShapedDevice};
+        use lqos_network_devices::{NetworkDevicesCatalog, ShapedDevicesCatalog};
+        use std::net::Ipv4Addr;
+        use std::sync::Arc;
+
+        let mut shaped = ConfigShapedDevices::default();
+        shaped.replace_with_new_data(vec![
+            ShapedDevice {
+                circuit_id: "c1".to_string(),
+                circuit_name: "Circuit 1".to_string(),
+                device_id: "d1".to_string(),
+                ipv4: vec![(Ipv4Addr::new(10, 0, 0, 1), 32)],
+                download_max_mbps: 100.0,
+                upload_max_mbps: 50.0,
+                ..Default::default()
+            },
+            ShapedDevice {
+                circuit_id: "c1".to_string(),
+                circuit_name: "Circuit 1".to_string(),
+                device_id: "d2".to_string(),
+                ipv4: vec![(Ipv4Addr::new(10, 0, 0, 2), 32)],
+                download_max_mbps: 300.0,
+                upload_max_mbps: 120.0,
+                ..Default::default()
+            },
+        ]);
+        let catalog = NetworkDevicesCatalog::from_snapshots(
+            ShapedDevicesCatalog::from_shaped_devices(Arc::new(shaped)),
+            Arc::new(Vec::new()),
+        );
+        let caps = catalog.circuit_rate_caps_by_circuit_id();
+        assert_eq!(caps["c1"].download_max_mbps, 300.0);
+        assert_eq!(caps["c1"].upload_max_mbps, 120.0);
+
+        let mut stats = crate::bridge_analytics::BridgeStatsSnapshot::default();
+        stats.by_ip.insert(
+            "10.0.0.1".parse().unwrap(),
+            crate::bridge_analytics::IpLiveRow::default(),
+        );
+        stats.by_circuit_id.insert(
+            "c1".to_string(),
+            crate::bridge_analytics::translate::CircuitLiveRow::default(),
+        );
+        let rebuilt = build_bridge_circuit_live_snapshot(&stats, &catalog);
+        let rollup = &rebuilt.by_circuit_id["c1"];
+        assert_eq!(
+            rollup.plan_mbps,
+            DownUpOrder {
+                down: 300.0,
+                up: 120.0,
+            },
+            "rollup plan uses the shared catalog-max policy, not only observed subnets"
+        );
     }
 }
 

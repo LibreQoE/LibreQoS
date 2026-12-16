@@ -1,6 +1,8 @@
 #![allow(dead_code)] // K3-B carve-out: LTS2/Insight stats payload builders are retained for 3a/GA; the kernel feed that invoked them is retired.
 use crate::bridge_analytics::BridgeStatsSnapshot;
+use crate::bridge_analytics::circuit_heatmap::{CircuitHeatmapSnapshot, CircuitRttSamples};
 use crate::bridge_analytics::translate::CircuitLiveRow;
+use crate::lts2_sys::p3_extras::{P3RttExtras, nearest_rank_p95_ms};
 use crate::lts2_sys::shared_types::{CircuitCakeDrops, CircuitCakeMarks};
 use crate::system_stats::SystemStats;
 use crate::throughput_tracker::flow_data::{FlowbeeEffectiveDirection, live_active_flow_count};
@@ -18,6 +20,7 @@ use lqos_utils::XdpIpAddress;
 use lqos_utils::hash_to_i64;
 use lqos_utils::units::DownUpOrder;
 use lqos_utils::unix_time::unix_now;
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
@@ -556,6 +559,90 @@ fn lts_flow_count(snapshot: &BridgeStatsSnapshot) -> u64 {
 /// 1 s poll interval — which is why the Insight `tcp_retransmits / packets_tcp`
 /// and `cake_drops / packets_down` ratios hold — but the columns are NOT a
 /// partition and must not be summed.
+/// P3 inline p95 RTT extras for one bridge poll.
+///
+/// Uses the current poll's heatmap RTT samples when the heatmap snapshot was
+/// captured by the same poll (`captured_at_millis` matches), pools both legs
+/// (download + upload) for the shaper row and each circuit row, and pools the
+/// circuits of each effective ancestor chain for the site rows. Nearest-rank
+/// p95 in milliseconds; empty, stale or mismatched samples produce no entry
+/// (never a zero). Umbrella-attributed circuits are non-entities and
+/// contribute to no site chain, matching the tree RTT fold.
+fn bridge_p3_rtt_extras(
+    now: u64,
+    snapshot: &BridgeStatsSnapshot,
+    heatmap: Option<&CircuitHeatmapSnapshot>,
+    parent_by_circuit: &FxHashMap<String, String>,
+    nodes: &[lqos_config::NetworkJsonNode],
+) -> P3RttExtras {
+    let Some(heatmap) = heatmap else {
+        return P3RttExtras::default();
+    };
+    if heatmap.captured_at_millis != snapshot.captured_at_millis {
+        return P3RttExtras::default();
+    }
+    let index_by_name: FxHashMap<&str, usize> = nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, node)| (node.name.as_str(), idx))
+        .collect();
+    let mut extras = P3RttExtras::default();
+    let mut shaper_samples: Vec<u32> = Vec::new();
+    let mut site_samples: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
+    let mut circuits: Vec<(&str, &CircuitRttSamples)> = heatmap
+        .rtt_samples_by_circuit
+        .iter()
+        .map(|(circuit_id, samples)| (circuit_id.as_str(), samples))
+        .collect();
+    circuits.sort_unstable_by_key(|(circuit_id, _)| *circuit_id);
+    for (circuit_id, samples) in circuits {
+        let mut merged: Vec<u32> = Vec::with_capacity(samples.down.len() + samples.up.len());
+        merged.extend_from_slice(&samples.down);
+        merged.extend_from_slice(&samples.up);
+        if merged.is_empty() {
+            continue;
+        }
+        shaper_samples.extend_from_slice(&merged);
+        if let Some(p95) = nearest_rank_p95_ms(&merged) {
+            extras.circuit_p95_ms.push((now, hash_to_i64(circuit_id), p95));
+        }
+        let Some(parent) = parent_by_circuit.get(circuit_id) else {
+            continue;
+        };
+        let Some(&parent_idx) = index_by_name.get(parent.as_str()) else {
+            continue;
+        };
+        if nodes[parent_idx].id.as_deref() == Some(lqos_dataplane_types::ORPHANS_UMBRELLA_NODE_ID)
+        {
+            continue;
+        }
+        let add_to = |node_idx: usize, site_samples: &mut BTreeMap<usize, Vec<u32>>| {
+            site_samples
+                .entry(node_idx)
+                .or_default()
+                .extend_from_slice(&merged);
+        };
+        add_to(parent_idx, &mut site_samples);
+        for &ancestor_idx in &nodes[parent_idx].parents {
+            if ancestor_idx != parent_idx {
+                add_to(ancestor_idx, &mut site_samples);
+            }
+        }
+    }
+    if let Some(p95) = nearest_rank_p95_ms(&shaper_samples) {
+        extras.shaper_p95_ms.push((now, p95));
+    }
+    for (idx, samples) in site_samples {
+        let Some(node) = nodes.get(idx) else {
+            continue;
+        };
+        if let Some(p95) = nearest_rank_p95_ms(&samples) {
+            extras.site_p95_ms.push((now, hash_to_i64(&node.name), p95));
+        }
+    }
+    extras
+}
+
 fn submit_bridge_throughput_stats(
     config: &lqos_config::Config,
     scale: f64,
@@ -963,6 +1050,30 @@ fn submit_bridge_throughput_stats(
             && crate::lts2_sys::site_cake_marks(&site_cake_marks).is_err()
         {
             warn!("Error sending message to LTS2.");
+        }
+    }
+
+    // P3 optional p95 RTT extras ride beside this tick's rows and attach to the
+    // matching v3 rows at encode time. Compute whenever protocol v3 is
+    // negotiated; absent/stale heatmap samples add no entries.
+    let negotiation = crate::lts2_sys::control_channel::wire_protocol_snapshot();
+    if negotiation.protocol == Some(crate::lts2_sys::protocol_v3::WIRE_VERSION_V3) {
+        let heatmap = crate::bridge_analytics::circuit_heatmap_snapshot();
+        let parent_by_circuit = crate::bridge_analytics::circuit_parent_node_by_id();
+        let nodes = lqos_network_devices::with_network_json_read(|net_json| {
+            net_json.get_nodes_when_ready().clone()
+        });
+        let extras = bridge_p3_rtt_extras(
+            now,
+            &snapshot,
+            heatmap.as_deref(),
+            &parent_by_circuit,
+            &nodes,
+        );
+        if !extras.is_empty()
+            && let Err(error) = crate::lts2_sys::p3_rtt_extras(extras)
+        {
+            warn!("Error sending P3 RTT extras to LTS2: {error:?}");
         }
     }
 

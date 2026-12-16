@@ -42,3 +42,10 @@ test("preserves invalid input as strings so UI validation can reject it", () => 
         ["2001:::1", 32],
     ]);
 });
+
+test("rejects leading zeros in dotted IPv4 octets, including IPv6 tails", () => {
+    assert.equal(parseIpv4Address("192.0.2.01"), null);
+    assert.equal(parseIpv4Address("010.0.0.1"), null);
+    assert.equal(parseIpv6Address("::ffff:192.0.2.01"), null);
+    assert.equal(parseIpv6Address("2001:db8::010.0.0.1"), null);
+});

@@ -1,11 +1,7 @@
 use axum::{Json, http::StatusCode};
-use lqos_bus::{BusRequest, BusResponse, LibreqosBusClient};
+use lqos_bus::{BusRequest, BusResponse, CircuitRollup, LibreqosBusClient};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use utoipa::ToSchema;
-
-use crate::services::shaped_devices;
-use crate::transit_types::CircuitTransit;
 
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug)]
 pub struct CircuitCapacityData {
@@ -70,7 +66,9 @@ pub async fn circuits_at_capacity() -> Result<Json<CircuitsAtCapacityResponse>, 
     // Threshold for considering a circuit "at capacity" (default 85%)
     let capacity_threshold = 85.0;
 
-    // Get current circuit throughput data
+    // Get the circuit-level live rollups (whole-circuit totals across every
+    // device/subnet; plan uses the one circuit plan policy: max, matching
+    // CircuitLiveRollup.plan_mbps).
     let mut client = LibreqosBusClient::new().await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -79,7 +77,7 @@ pub async fn circuits_at_capacity() -> Result<Json<CircuitsAtCapacityResponse>, 
     })?;
 
     let responses = client
-        .request(vec![BusRequest::GetAllCircuits])
+        .request(vec![BusRequest::GetAllCircuitRollups])
         .await
         .map_err(|e| {
             (
@@ -88,16 +86,11 @@ pub async fn circuits_at_capacity() -> Result<Json<CircuitsAtCapacityResponse>, 
             )
         })?;
 
-    let circuits = responses
+    let rollups: Vec<CircuitRollup> = responses
         .into_iter()
         .find_map(|response| {
-            if let BusResponse::CircuitData(circuits) = response {
-                Some(
-                    circuits
-                        .into_iter()
-                        .map(CircuitTransit::from)
-                        .collect::<Vec<CircuitTransit>>(),
-                )
+            if let BusResponse::CircuitRollups(rollups) = response {
+                Some(rollups)
             } else {
                 None
             }
@@ -107,79 +100,36 @@ pub async fn circuits_at_capacity() -> Result<Json<CircuitsAtCapacityResponse>, 
             "No circuit data received from bus".to_string(),
         ))?;
 
-    // Get shaped device limits
-    let shaped_devices = shaped_devices::load_or_empty().map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to load shaped devices: {}", e),
-        )
-    })?;
-
-    // Group devices by circuit and calculate max capacity per circuit
-    let mut circuit_limits: HashMap<String, (f32, f32)> = HashMap::new();
-    let mut circuit_names: HashMap<String, String> = HashMap::new();
-
-    for device in &shaped_devices.devices {
-        let circuit_id = &device.circuit_id;
-        circuit_names.insert(circuit_id.clone(), device.circuit_name.clone());
-
-        let entry = circuit_limits
-            .entry(circuit_id.clone())
-            .or_insert((0.0, 0.0));
-        // Sum all device capacities in this circuit
-        entry.0 += device.download_max_mbps;
-        entry.1 += device.upload_max_mbps;
-    }
-
-    // Analyze each circuit
     let mut circuit_analysis: Vec<CircuitCapacityData> = Vec::new();
-
-    for circuit in circuits {
-        if let Some(circuit_id) = &circuit.circuit_id {
-            let (max_download_mbps, max_upload_mbps) = circuit_limits
-                .get(circuit_id)
-                .copied()
-                .unwrap_or((0.0, 0.0));
-
-            // Convert Mbps to bits per second
-            let max_download_bps = (max_download_mbps * 1_000_000.0) as u64;
-            let max_upload_bps = (max_upload_mbps * 1_000_000.0) as u64;
-
-            // Current throughput from circuit data (bytes_per_second * 8 = bits_per_second)
-            let current_download_bps = circuit.bytes_per_second.down * 8;
-            let current_upload_bps = circuit.bytes_per_second.up * 8;
-
-            // Calculate utilization percentages
-            let download_utilization_percent = if max_download_bps > 0 {
-                (current_download_bps as f32 / max_download_bps as f32) * 100.0
-            } else {
-                0.0
-            };
-
-            let upload_utilization_percent = if max_upload_bps > 0 {
-                (current_upload_bps as f32 / max_upload_bps as f32) * 100.0
-            } else {
-                0.0
-            };
-
-            let at_capacity = download_utilization_percent >= capacity_threshold
-                || upload_utilization_percent >= capacity_threshold;
-
-            circuit_analysis.push(CircuitCapacityData {
-                circuit_id: circuit_id.clone(),
-                circuit_name: circuit_names
-                    .get(circuit_id)
-                    .cloned()
-                    .or(circuit.circuit_name.clone()),
-                current_download_bps,
-                current_upload_bps,
-                max_download_bps,
-                max_upload_bps,
-                download_utilization_percent,
-                upload_utilization_percent,
-                at_capacity,
-            });
-        }
+    for rollup in rollups {
+        let max_download_bps =
+            (rollup.plan_mbps.down.max(0.0) as f64 * 1_000_000.0) as u64;
+        let max_upload_bps = (rollup.plan_mbps.up.max(0.0) as f64 * 1_000_000.0) as u64;
+        let current_download_bps = rollup.bytes_per_second.down * 8;
+        let current_upload_bps = rollup.bytes_per_second.up * 8;
+        let download_utilization_percent = if max_download_bps > 0 {
+            (current_download_bps as f32 / max_download_bps as f32) * 100.0
+        } else {
+            0.0
+        };
+        let upload_utilization_percent = if max_upload_bps > 0 {
+            (current_upload_bps as f32 / max_upload_bps as f32) * 100.0
+        } else {
+            0.0
+        };
+        let at_capacity = download_utilization_percent >= capacity_threshold
+            || upload_utilization_percent >= capacity_threshold;
+        circuit_analysis.push(CircuitCapacityData {
+            circuit_id: rollup.circuit_id,
+            circuit_name: Some(rollup.circuit_name),
+            current_download_bps,
+            current_upload_bps,
+            max_download_bps,
+            max_upload_bps,
+            download_utilization_percent,
+            upload_utilization_percent,
+            at_capacity,
+        });
     }
 
     // Sort by highest utilization first

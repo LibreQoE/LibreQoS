@@ -153,11 +153,16 @@ pub(crate) fn lock_config_update_blocking() -> MutexGuard<'static, ()> {
     CONFIG_UPDATE_LOCK.blocking_lock()
 }
 
-/// Replaces a proposed configuration's API credentials with the current
-/// authoritative local API section and Insight/API license key.
-pub(crate) fn preserve_api_credentials(mut proposed: Config, current: &Config) -> Config {
+/// Preserves server-owned credentials in a proposed configuration: replaces
+/// its local API section and Insight/API license key with the current
+/// authoritative values, and keeps the stored peer-coordination shared key
+/// when the proposed one is blank (for example a redacted config round-trip).
+pub(crate) fn preserve_server_owned_credentials(mut proposed: Config, current: &Config) -> Config {
     proposed.local_api = current.local_api.clone();
     proposed.long_term_stats.license_key = current.long_term_stats.license_key.clone();
+    if proposed.peer_coordination.shared_key.trim().is_empty() {
+        proposed.peer_coordination.shared_key = current.peer_coordination.shared_key.clone();
+    }
     proposed
 }
 
@@ -251,7 +256,7 @@ pub async fn remove_legacy(login: LoginResult) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        append_key, build_key, create, preserve_api_credentials, remove_legacy,
+        append_key, build_key, create, preserve_server_owned_credentials, remove_legacy,
         remove_legacy_from_config, revoke, revoke_from_config,
     };
     use crate::node_manager::auth::LoginResult;
@@ -359,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn generic_config_updates_preserve_authoritative_api_credentials() {
+    fn generic_config_updates_preserve_server_owned_credentials() {
         let mut current = Config::default();
         current.local_api.bearer_token = Some("legacy".to_string());
         let creation = append_key(&mut current, "Monitor", Uuid::from_u128(7), &[7; 32], 7)
@@ -369,7 +374,7 @@ mod tests {
 
         current.long_term_stats.license_key = Some("license-secret".to_string());
         proposed.long_term_stats.license_key = Some("replacement-license".to_string());
-        let merged = preserve_api_credentials(proposed, &current);
+        let merged = preserve_server_owned_credentials(proposed, &current);
         assert_eq!(merged.local_api, current.local_api);
         assert_eq!(
             merged.long_term_stats.license_key,
@@ -380,5 +385,26 @@ mod tests {
                 .expect("config should serialize")
                 .contains(&creation.api_key)
         );
+    }
+
+    #[test]
+    fn generic_config_updates_preserve_a_redacted_peer_coordination_key() {
+        let key = "p".repeat(32);
+        let mut current = Config::default();
+        current.peer_coordination.enabled = true;
+        current.peer_coordination.shared_key = key.clone();
+        current.peer_coordination.peers = vec!["192.0.2.10".parse().expect("peer")];
+
+        let mut proposed = current.clone();
+        proposed.peer_coordination.shared_key.clear();
+        let merged = preserve_server_owned_credentials(proposed, &current);
+        assert_eq!(merged.peer_coordination.shared_key, key);
+        assert!(merged.validate().is_ok());
+
+        let replacement = "r".repeat(32);
+        let mut changed = current.clone();
+        changed.peer_coordination.shared_key = replacement.clone();
+        let merged = preserve_server_owned_credentials(changed, &current);
+        assert_eq!(merged.peer_coordination.shared_key, replacement);
     }
 }

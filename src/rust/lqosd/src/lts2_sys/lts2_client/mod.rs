@@ -555,6 +555,76 @@ pub(crate) fn blackboard_fragment_max_bytes() -> usize {
     ingestor::blackboard_fragment_max_bytes()
 }
 
+/// Hand one complete, decoded device-telemetry snapshot to the ingestor loop.
+pub fn submit_device_telemetry(
+    snapshot: Vec<crate::lts2_sys::protocol_v3::DeviceTelemetry>,
+) -> anyhow::Result<()> {
+    if let Ok(tx) = client_commands::get_command_channel()
+        && tx
+            .send(LtsClientCommand::IngestData(
+                ingestor::commands::IngestorCommand::DeviceTelemetry(snapshot),
+            ))
+            .is_err()
+    {
+        error!("Failed to send device telemetry snapshot to LTS2 client");
+        return Err(anyhow::anyhow!(
+            "Failed to send device telemetry snapshot to LTS2 client"
+        ));
+    }
+    Ok(())
+}
+
+fn submit_ingest_command(
+    command: ingestor::commands::IngestorCommand,
+    what: &str,
+) -> anyhow::Result<()> {
+    if let Ok(tx) = client_commands::get_command_channel()
+        && tx.send(LtsClientCommand::IngestData(command)).is_err()
+    {
+        error!("Failed to send {what} to LTS2 client");
+        return Err(anyhow::anyhow!("Failed to send {what} to LTS2 client"));
+    }
+    Ok(())
+}
+
+/// Hand the inline P3 RTT p95 extras for this flush window to the ingestor.
+pub fn submit_p3_rtt_extras(
+    extras: crate::lts2_sys::p3_extras::P3RttExtras,
+) -> anyhow::Result<()> {
+    submit_ingest_command(
+        ingestor::commands::IngestorCommand::P3RttExtras(extras),
+        "P3 RTT extras",
+    )
+}
+
+/// Hand P4a Impact/KPI rows to the ingestor (transport-only).
+pub fn submit_impact_kpi_batch(
+    rows: &[crate::lts2_sys::protocol_v3::ImpactKpi],
+) -> anyhow::Result<()> {
+    submit_ingest_command(
+        ingestor::commands::IngestorCommand::ImpactKpiBatch(rows.to_vec()),
+        "impact_kpi batch",
+    )
+}
+
+/// Hand P4b DNS latency rows to the ingestor (transport-only).
+pub fn submit_dns_latency_batch(
+    rows: &[crate::lts2_sys::protocol_v3::DnsLatency],
+) -> anyhow::Result<()> {
+    submit_ingest_command(
+        ingestor::commands::IngestorCommand::DnsLatencyBatch(rows.to_vec()),
+        "dns_latency batch",
+    )
+}
+
+/// Hand P4c CAKE tin rows to the ingestor (transport-only).
+pub fn submit_cake_tin_batch(rows: &[crate::lts2_sys::protocol_v3::CakeTin]) -> anyhow::Result<()> {
+    submit_ingest_command(
+        ingestor::commands::IngestorCommand::CakeTinBatch(rows.to_vec()),
+        "cake_tin batch",
+    )
+}
+
 pub fn flow_count(timestamp: u64, flow_count: u64) -> anyhow::Result<()> {
     if let Ok(tx) = client_commands::get_command_channel()
         && tx

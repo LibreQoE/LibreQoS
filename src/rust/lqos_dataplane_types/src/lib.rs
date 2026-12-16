@@ -80,13 +80,6 @@ pub const BROKER_ACK_TIMEOUT_MS: u64 = 30_000;
 /// literal drift.
 pub const ORPHANS_UMBRELLA_NODE_ID: &str = "libreqos:generated:uisp:site:orphans";
 
-/// `.115`: lqosd's bounded raw-queue cache capacity. Single-sourced here so
-/// the generated flag manifest tracks the name (these are lqosd-only knobs;
-/// the shared crate is the scanned home for cross-surface env names).
-pub const ENV_RAW_QUEUE_CACHE_CAP: &str = "LQOS_RAW_QUEUE_CACHE_CAP";
-/// `.115`: lqosd's raw-queue stale floor (ms).
-pub const ENV_RAW_QUEUE_STALE_MS: &str = "LQOS_RAW_QUEUE_STALE_MS";
-
 pub mod wire;
 
 /// Renders one CBOR blob in the framing the ORIGINAL `format!("{cbor:02x?}")`

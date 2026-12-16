@@ -1646,6 +1646,13 @@ html[data-bs-theme="light"] .sidebar .navbar-toggler-icon {
     background: transparent;
     border: 2px dashed color-mix(in srgb, var(--lqos-muted) 55%, transparent);
 }
+.lqos-circuit-activity-legend-dot.is-peer-reserved {
+    background: currentColor;
+}
+.lqos-circuit-activity-legend-dot.is-peer-reserved-up {
+    background: transparent;
+    border: 2px dashed currentColor;
+}
 .lqos-circuit-activity-chart {
     position: relative;
     height: 338px;

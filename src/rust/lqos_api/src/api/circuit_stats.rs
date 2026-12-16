@@ -1,9 +1,15 @@
 use std::net::IpAddr;
+use std::sync::Arc;
 
-use axum::{Json, extract::Path, http::StatusCode};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 use lqos_bus::{BusRequest, BusResponse, LibreqosBusClient};
 use lqos_utils::XdpIpAddress;
 
+use crate::api::ApiState;
 use crate::services::shaped_devices;
 use crate::transit_types::CircuitTransit;
 
@@ -76,6 +82,25 @@ async fn fetch_circuit_stats(
     })
 }
 
+/// Applies the daemon's effective logical parent node id to every row of one
+/// circuit detail answer.
+///
+/// One lookup per request, not per row: every row of a detail answer belongs to
+/// the same circuit, and the id is `null` when the daemon has not resolved a
+/// parent (no topology inputs, or an unknown circuit) rather than inferred from
+/// the display name.
+fn with_effective_parent(
+    circuits: Vec<CircuitTransit>,
+    state: &ApiState,
+    circuit_id: &str,
+) -> Vec<CircuitTransit> {
+    let parent = state.parent_node_id(circuit_id);
+    circuits
+        .into_iter()
+        .map(|row| row.with_effective_parent_node_id(parent.clone()))
+        .collect()
+}
+
 #[utoipa::path(
     get,
     path = "/circuit/{circuit_id}",
@@ -96,9 +121,13 @@ async fn fetch_circuit_stats(
 )]
 pub async fn get_circuit_stats_by_id(
     Path(circuit_id): Path<String>,
+    State(state): State<Arc<ApiState>>,
 ) -> Result<(StatusCode, Json<Vec<CircuitTransit>>), (StatusCode, String)> {
     let circuits = fetch_circuit_stats(&circuit_id).await?;
-    Ok((StatusCode::OK, Json(circuits)))
+    Ok((
+        StatusCode::OK,
+        Json(with_effective_parent(circuits, &state, &circuit_id)),
+    ))
 }
 
 #[utoipa::path(
@@ -122,6 +151,7 @@ pub async fn get_circuit_stats_by_id(
 )]
 pub async fn get_circuit_stats_by_ip(
     Path(ip_address): Path<String>,
+    State(state): State<Arc<ApiState>>,
 ) -> Result<(StatusCode, Json<Vec<CircuitTransit>>), (StatusCode, String)> {
     let devices = shaped_devices::load_or_empty().map_err(|e| {
         (
@@ -145,5 +175,8 @@ pub async fn get_circuit_stats_by_ip(
     };
 
     let circuits = fetch_circuit_stats(&circuit_id).await?;
-    Ok((StatusCode::OK, Json(circuits)))
+    Ok((
+        StatusCode::OK,
+        Json(with_effective_parent(circuits, &state, &circuit_id)),
+    ))
 }

@@ -2,10 +2,14 @@
 
 use parking_lot::Mutex;
 pub mod capabilities;
+pub mod device_telemetry;
+pub mod p3_extras;
 pub mod trial_delivery;
 pub mod license_grant;
 pub(crate) mod lts2_client;
+pub mod protocol_v3;
 pub mod shared_types;
+use shared_types as wire_rows;
 
 use crate::lts2_sys::shared_types::{LtsStatus, OneWayFlow, ShaperThroughput, TwoWayFlow};
 use anyhow::Result;
@@ -130,6 +134,26 @@ pub fn blackboard_fragment_max_bytes() -> usize {
 
 pub fn flow_count(timestamp: u64, count: u64) -> Result<()> {
     lts2_client::flow_count(timestamp, count)
+}
+
+/// Inline P3 RTT p95 extras for this flush window.
+pub fn p3_rtt_extras(extras: p3_extras::P3RttExtras) -> Result<()> {
+    lts2_client::submit_p3_rtt_extras(extras)
+}
+
+/// P4a Impact/KPI rows (transport-only in this phase).
+pub fn impact_kpi(rows: &[protocol_v3::ImpactKpi]) -> Result<()> {
+    lts2_client::submit_impact_kpi_batch(rows)
+}
+
+/// P4b DNS latency rows (transport-only in this phase).
+pub fn dns_latency(rows: &[protocol_v3::DnsLatency]) -> Result<()> {
+    lts2_client::submit_dns_latency_batch(rows)
+}
+
+/// P4c CAKE tin rows (transport-only in this phase).
+pub fn cake_tin(rows: &[protocol_v3::CakeTin]) -> Result<()> {
+    lts2_client::submit_cake_tin_batch(rows)
 }
 
 pub fn remote_command_count() -> u64 {

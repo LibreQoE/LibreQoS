@@ -126,19 +126,7 @@ impl ShapedDevicesCatalog {
 
     /// Returns a per-circuit map of maximum configured rates, using the first-seen parent node.
     pub fn circuit_rate_caps_by_circuit_id(&self) -> HashMap<String, CircuitRateCaps> {
-        let mut by_circuit_id: HashMap<String, CircuitRateCaps> = HashMap::new();
-        for device in &self.shaped.devices {
-            let entry = by_circuit_id
-                .entry(device.circuit_id.clone())
-                .or_insert_with(|| CircuitRateCaps {
-                    parent_node: device.parent_node.clone(),
-                    download_max_mbps: 0.0,
-                    upload_max_mbps: 0.0,
-                });
-            entry.download_max_mbps = entry.download_max_mbps.max(device.download_max_mbps);
-            entry.upload_max_mbps = entry.upload_max_mbps.max(device.upload_max_mbps);
-        }
-        by_circuit_id
+        circuit_rate_caps_for_devices(self.shaped.devices.iter())
     }
 
     /// Looks up the `circuit_hash` for an IP address using the shaped-devices LPM trie.
@@ -174,9 +162,30 @@ impl ShapedDevicesCatalog {
 }
 
 /// Canonical per-circuit configured rate caps derived from shaped-device rows.
+///
+/// The circuit plan policy is MAX across every device in the circuit (the
+/// same policy as `CircuitLiveRollup.plan_mbps` and `/circuit_capacity`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CircuitRateCaps {
     pub parent_node: String,
     pub download_max_mbps: f32,
     pub upload_max_mbps: f32,
+}
+
+pub(crate) fn circuit_rate_caps_for_devices<'a>(
+    devices: impl IntoIterator<Item = &'a ShapedDevice>,
+) -> HashMap<String, CircuitRateCaps> {
+    let mut by_circuit_id: HashMap<String, CircuitRateCaps> = HashMap::new();
+    for device in devices {
+        let entry = by_circuit_id
+            .entry(device.circuit_id.clone())
+            .or_insert_with(|| CircuitRateCaps {
+                parent_node: device.parent_node.clone(),
+                download_max_mbps: 0.0,
+                upload_max_mbps: 0.0,
+            });
+        entry.download_max_mbps = entry.download_max_mbps.max(device.download_max_mbps);
+        entry.upload_max_mbps = entry.upload_max_mbps.max(device.upload_max_mbps);
+    }
+    by_circuit_id
 }

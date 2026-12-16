@@ -36,6 +36,7 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "passwd",
     "api_key",
     "apikey",
+    "shared_key",
     "license_key",
     "auth",
     "cookie",
@@ -191,6 +192,105 @@ fn scrub_url_credentials(line: &str) -> (String, usize) {
     (out, count)
 }
 
+const LOG_SECRET_MARKERS: &[&str] = &[
+    "api_key",
+    "apikey",
+    "token",
+    "password",
+    "secret",
+    "license_key",
+    "shared_key",
+];
+
+/// Returns the byte offset of the escape-aware closing quote in `body`, where
+/// `body` starts immediately after the opening quote. A quote is escaped only
+/// when preceded by an odd-length run of backslashes.
+fn find_closing_quote(body: &str, quote: char) -> Option<usize> {
+    let mut escaped = false;
+    for (offset, ch) in body.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+        } else if ch == quote {
+            return Some(offset);
+        }
+    }
+    None
+}
+
+/// Scrubs inline secret assignments such as `token=value`, `password = "value"`,
+/// and JSON-style `"shared_key": "value"` from one log line.
+fn scrub_secret_assignments(line: &mut String, count: &mut usize) {
+    let mut search_from = 0usize;
+    loop {
+        let lower = line[search_from..].to_ascii_lowercase();
+        let next_match = LOG_SECRET_MARKERS
+            .iter()
+            .filter_map(|marker| {
+                lower
+                    .find(marker)
+                    .map(|offset| (search_from + offset, *marker))
+            })
+            .min_by_key(|(position, _)| *position);
+        let Some((key_pos, key)) = next_match else {
+            return;
+        };
+        let after_key = key_pos + key.len();
+
+        let next_separator = line[after_key..]
+            .char_indices()
+            .find(|(_, ch)| !ch.is_whitespace() && *ch != '"' && *ch != '\'');
+        let Some((separator_offset, separator)) = next_separator else {
+            return;
+        };
+        if !matches!(separator, '=' | ':') {
+            search_from = after_key;
+            continue;
+        }
+        let after_separator = after_key + separator_offset + separator.len_utf8();
+        let value_part = line[after_separator..].trim_start();
+        if value_part.is_empty() {
+            return;
+        }
+        let value_start = line.len() - value_part.len();
+
+        let (redact_start, redact_end) = match value_part.as_bytes().first() {
+            Some(&quote @ (b'"' | b'\'')) => {
+                let inner_start = value_start + 1;
+                match find_closing_quote(&value_part[1..], quote as char) {
+                    Some(close_offset) => (inner_start, inner_start + close_offset),
+                    None => (inner_start, line.len()),
+                }
+            }
+            Some(_) => {
+                let end = value_part
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || c == '&'
+                            || c == '"'
+                            || c == '\''
+                            || c == ','
+                            || c == ';'
+                            || c == ')'
+                    })
+                    .unwrap_or(value_part.len());
+                (value_start, value_start + end)
+            }
+            None => return,
+        };
+        if redact_end <= redact_start || &line[redact_start..redact_end] == REDACTED {
+            search_from = after_key;
+            continue;
+        }
+        line.replace_range(redact_start..redact_end, REDACTED);
+        *count += 1;
+        search_from = redact_start + REDACTED.len();
+    }
+}
+
 /// Scrubs bearer tokens, `x-auth-token` headers, key=value secret pairs, and JWTs in logs.
 pub(crate) fn redact_log_text(input: &str) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
@@ -251,29 +351,8 @@ pub(crate) fn redact_log_text(input: &str) -> (String, usize) {
             }
         }
 
-        // Scrub query/log pairs like token=..., api_key=..., password=...
-        for marker in ["api_key=", "apikey=", "token=", "password=", "secret=", "license_key="] {
-            let lower = line.to_ascii_lowercase();
-            if let Some(pos) = lower.find(marker) {
-                let val_start = pos + marker.len();
-                let val_end = line[val_start..]
-                    .find(|c: char| {
-                        c.is_whitespace()
-                            || c == '&'
-                            || c == '"'
-                            || c == '\''
-                            || c == ','
-                            || c == ';'
-                            || c == ')'
-                    })
-                    .map(|rel| val_start + rel)
-                    .unwrap_or(line.len());
-                if val_end > val_start && &line[val_start..val_end] != REDACTED {
-                    line.replace_range(val_start..val_end, REDACTED);
-                    total += 1;
-                }
-            }
-        }
+        // Scrub query/log pairs like token=..., api_key="...", and "shared_key": "..."
+        scrub_secret_assignments(&mut line, &mut total);
 
         out.push_str(&line);
     }
@@ -760,6 +839,105 @@ password = 'my-password'
         assert!(redacted.contains("export API_TOKEN=[REDACTED]"));
         assert!(redacted.contains("LIBREQOS_ANALYTICS_SOCKET=/run/lqos.sock"));
         assert!(!redacted.contains("abc12345"));
+    }
+
+    #[test]
+    fn redacts_peer_coordination_shared_key_in_configs_and_logs() {
+        let config = "[peer_coordination]\nenabled = true\n\
+                      shared_key = \"super-secret-shared-key\"\n\
+                      peers = [\"192.0.2.10\"]\n";
+        let (redacted, count) = redact_config_text(config);
+        assert_eq!(count, 1, "{redacted}");
+        assert!(redacted.contains("shared_key = \"[REDACTED]\""));
+        assert!(redacted.contains("peers = [\"192.0.2.10\"]"));
+        assert!(!redacted.contains("super-secret-shared-key"));
+
+        let log = "DEBUG peer_coordination shared_key=plain_secret_1\n\
+                   DEBUG peer_coordination shared_key = \"quoted secret 2\"\n\
+                   DEBUG {\"shared_key\": \"json secret 3\"}\n";
+        let (redacted, count) = redact_log_text(log);
+        assert_eq!(count, 3, "{redacted}");
+        assert!(!redacted.contains("plain_secret_1"));
+        assert!(!redacted.contains("quoted secret 2"));
+        assert!(!redacted.contains("json secret 3"));
+        assert!(redacted.contains("shared_key=[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_quoted_shared_key_with_escaped_quotes_and_backslash_runs() {
+        let log = r#"DEBUG shared_key="prefix\"leaked_tail_secret" after=escaped_ok
+DEBUG shared_key="even_tail\\" after=even_ok
+DEBUG shared_key="odd_tail\\\"escaped_tail" after=odd_ok
+"#;
+        let (redacted, count) = redact_log_text(log);
+        assert_eq!(count, 3, "{redacted}");
+        for secret in [
+            "leaked_tail_secret",
+            "even_tail",
+            "odd_tail",
+            "escaped_tail",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains(r#"shared_key="[REDACTED]" after=escaped_ok"#));
+        assert!(redacted.contains(r#"shared_key="[REDACTED]" after=even_ok"#));
+        assert!(redacted.contains(r#"shared_key="[REDACTED]" after=odd_ok"#));
+    }
+
+    #[test]
+    fn redacts_unterminated_quoted_secret_values_through_end_of_line() {
+        let log = r#"DEBUG shared_key="start\"leaked_tail_without_close
+DEBUG token="plain_unterminated_tail"#;
+        let (redacted, count) = redact_log_text(log);
+        assert_eq!(count, 2, "{redacted}");
+        assert_eq!(
+            redacted,
+            format!("DEBUG shared_key=\"{REDACTED}\nDEBUG token=\"{REDACTED}")
+        );
+        assert!(!redacted.contains("leaked_tail_without_close"));
+        assert!(!redacted.contains("plain_unterminated_tail"));
+    }
+
+    #[test]
+    fn redacts_repeated_mixed_secret_assignments() {
+        let log = concat!(
+            "DEBUG token=first_token token = second_token password : \"p w\" ",
+            "api_key='k' shared_key=raw_key shared_key = \"quoted\" ",
+            "secret=sec_value license_key=lic_value apikey=key_value\n",
+        );
+        let (redacted, count) = redact_log_text(log);
+        assert_eq!(count, 9, "{redacted}");
+        for secret in [
+            "first_token",
+            "second_token",
+            "p w",
+            "raw_key",
+            "quoted",
+            "sec_value",
+            "lic_value",
+            "key_value",
+        ] {
+            assert!(!redacted.contains(secret), "{secret} leaked: {redacted}");
+        }
+        assert!(redacted.contains("token=[REDACTED] token = [REDACTED]"));
+        assert!(redacted.contains("password : \"[REDACTED]\""));
+        assert!(redacted.contains("api_key='[REDACTED]'"));
+        assert!(redacted.contains("shared_key=[REDACTED]"));
+        assert!(redacted.contains("shared_key = \"[REDACTED]\""));
+        assert!(redacted.contains("secret=[REDACTED]"));
+        assert!(redacted.contains("license_key=[REDACTED]"));
+        assert!(redacted.contains("apikey=[REDACTED]"));
+    }
+
+    #[test]
+    fn redacts_json_secret_assignments_with_quoted_keys() {
+        let log = r#"DEBUG {"shared_key": "json_shared_1", "token":"json_token_2", "api_key": "json_api_3", "license_key":"json_license_4"}"#;
+        let (redacted, count) = redact_log_text(log);
+        assert_eq!(count, 4, "{redacted}");
+        assert_eq!(
+            redacted,
+            r#"DEBUG {"shared_key": "[REDACTED]", "token":"[REDACTED]", "api_key": "[REDACTED]", "license_key":"[REDACTED]"}"#
+        );
     }
 
     #[test]

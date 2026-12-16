@@ -51,6 +51,7 @@ def install_scheduler_stubs():
     lqlib.enable_insight_topology = lambda: False
     lqlib.insight_topology_role = lambda: "primary"
     lqlib.automatic_import_netzur = lambda: False
+    lqlib.automatic_import_ispbox = lambda: False
     lqlib.automatic_import_visp = lambda: False
     lqlib.calculate_shaping_runtime_hash = lambda: 0
     lqlib.persist_topology_canonical_state = lambda _payload: None

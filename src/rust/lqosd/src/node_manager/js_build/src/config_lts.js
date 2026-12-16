@@ -342,6 +342,12 @@ function renderCapabilityBadges(capabilities) {
             label: t("config.lts.badge.stats_submit"),
         },
     ];
+    if (capabilities.wire_protocol === 2 || capabilities.wire_protocol === 3) {
+        badgeSpec.push({
+            tone: "secondary",
+            label: `${t("circuit.traffic.protocol")} v${capabilities.wire_protocol}`,
+        });
+    }
 
     container.innerHTML = badgeSpec
         .map((badge) => {

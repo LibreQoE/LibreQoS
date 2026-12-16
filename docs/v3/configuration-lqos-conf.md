@@ -111,9 +111,10 @@ worker sizing, and LACP/BFD rules.
 | `[radius_accounting]` / `[dynamic_circuits]` | `radius_accounting.rs`, `dynamic_circuits.rs` | RADIUS accounting listener and dynamic PPPoE/DHCP circuits. See [RADIUS](radius.md). |
 | `[stormguard]` | `stormguard.rs` | Adaptive capacity controller inside `lqosd` (default `enabled = false`, `dry_run = true`). |
 | `[topology]` | `topology.rs` | Active topology source (`ShapedDevices` vs `LibreQoS network` vs CRM integration). |
-| `[integration_common]` + vendor blocks | `integration_common.rs`, `*_integration.rs` | Shared refresh cadence (`queue_refresh_interval_mins`) and UISP/Splynx/Sonar/Powercode/VISP/Netzur/WISPGate settings. See [Integrations](integrations.md). |
+| `[integration_common]` + vendor blocks | `integration_common.rs`, `*_integration.rs` | Shared refresh cadence (`queue_refresh_interval_mins`) and UISP/Splynx/Sonar/Powercode/VISP/Netzur/ISPBox/WISPGate settings. See [Integrations](integrations.md). |
 | `[maintenance_window]` / `[ap_polling]` / `[mikrotik_ipv6]` | `maintenance_window.rs`, `ap_polling.rs`, `mikrotik_ipv6.rs` | Scheduled maintenance windows, SNMP AP capacity polling, and MikroTik IPv6 prefix sync. |
 | `[tuning]` | `tuning.rs` | Linux management-NIC tuning plus `worker_capacity_mbps` and `virtual_lanes_enabled` (default `false`; live fleet-wide toggle for [Virtual Lanes](virtual-lanes.md)). |
+| `[peer_coordination]` | `peer_coordination.rs` | Optional peer coordination group: enable flag, shared key, peer addresses, and TCP port (default `9736`). Read at startup; see [Peer Coordination](peer-coordination.md). |
 
 ## Retired v2 Keys and Aliases
 

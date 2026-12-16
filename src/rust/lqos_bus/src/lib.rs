@@ -21,6 +21,13 @@
 /// Maximum number of valid mapped circuits allowed without an entitled license.
 pub use lqos_utils::DEFAULT_MAPPED_CIRCUIT_LIMIT;
 
+/// Fixed chunk size for `BusRequest::DeviceTelemetryBlob` CBOR payloads.
+pub const DEVICE_TELEMETRY_BLOB_CHUNK_BYTES: usize = 128 * 1024;
+/// Maximum number of ordered chunks accepted for one device-telemetry snapshot.
+pub const DEVICE_TELEMETRY_BLOB_MAX_PARTS: usize = 64;
+/// Maximum assembled CBOR byte size accepted for one device-telemetry snapshot.
+pub const DEVICE_TELEMETRY_BLOB_MAX_BYTES: usize = 6 * 1024 * 1024;
+
 mod bus;
 mod ip_stats;
 pub use ip_stats::{
@@ -41,9 +48,9 @@ pub use bus::response::{
 pub use bus::{
     BUS_SOCKET_PATH, BlackboardSystem, BusClientError, BusReply,
     BusRequest, BusResponse, BusSession, CakeDiffTinTransit, CakeDiffTransit, CakeTransit,
-    LibreqosBusClient, QueueSampleDirection, QueueSampleSnapshot, QueueSampleTin,
-    QueueStoreTransit, AcmCircuitSample, AcmClass, AcmDirectionSample, AcmVirtualLaneSample,
-    AcmVirtualLaneState,
+    LibreqosBusClient, QueueDiffservMode, QueueSampleDirection, QueueSampleSnapshot, QueueSampleTin,
+    QueueStoreTransit, AcmCircuitSample, AcmClass, AcmDirection, AcmDirectionSample,
+    AcmVirtualLaneSample, AcmVirtualLaneState,
     IntegrationErrorClass, SchedulerIntegrationStatus,
     SchedulerProgressReport, SchedulerRun, TopFlowType, UnixSocketServer, UrgentSeverity, UrgentSource,
     bus_request, bus_request_with_timeout,

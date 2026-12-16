@@ -44,6 +44,7 @@ LQOS_FILES=(
   integrationCommon.py
   integrationPowercode.py
   integrationNetzur.py
+  integrationISPBox.py
   integrationRestHttp.py
   integrationSonar.py
   integrationUtils.py

@@ -1,0 +1,54 @@
+<div class="lqos-config-page">
+    <div id="configMenuContainer"></div>
+
+    <form class="lqos-config-grid">
+        <section class="lqos-config-panel">
+            <div class="lqos-config-panel-header">
+                <div>
+                    <h5 class="lqos-config-panel-title" data-i18n="config.peer_coordination.title">Peer Coordination</h5>
+                    <div class="lqos-config-panel-subtitle" data-i18n="config.peer_coordination.subtitle">Configure the shared key, peer addresses and port used to coordinate with other LibreQoS nodes.</div>
+                </div>
+            </div>
+
+            <div class="lqos-config-section">
+                <h6 class="lqos-config-section-title" data-i18n="config.peer_coordination.settings.title">Coordination Settings</h6>
+
+                <div class="mb-3 form-check">
+                    <input type="checkbox" class="form-check-input" id="peerCoordinationEnabled">
+                    <label class="form-check-label" for="peerCoordinationEnabled" data-i18n="config.peer_coordination.enable">Enable Peer Coordination</label>
+                    <div class="form-text" data-i18n="config.peer_coordination.enable_help">Allow this node to coordinate with the configured peers.</div>
+                </div>
+
+                <div class="mb-3">
+                    <label for="peerCoordinationSharedKey" class="form-label" data-i18n="config.peer_coordination.shared_key">Shared Key</label>
+                    <div class="input-group">
+                        <input type="password" class="form-control" id="peerCoordinationSharedKey" autocomplete="new-password">
+                        <button type="button" class="btn btn-outline-secondary" id="clearPeerCoordinationSharedKey" data-i18n="common.action.clear">Clear</button>
+                    </div>
+                    <div class="form-text" id="peerCoordinationSharedKeyStatus"></div>
+                    <div class="form-text" data-i18n="config.peer_coordination.shared_key_help">Use the same shared key on every peer and member node. Minimum 32 bytes when enabled.</div>
+                </div>
+
+                <div class="mb-3">
+                    <label for="peerCoordinationPeers" class="form-label" data-i18n="config.peer_coordination.peers">Peer Addresses</label>
+                    <textarea class="form-control" id="peerCoordinationPeers" rows="4"></textarea>
+                    <div class="form-text" data-i18n="config.peer_coordination.peers_help">List the other member nodes only; do not include this node. One IPv4 or IPv6 address per line. Blank lines are ignored; duplicates and unspecified addresses are rejected.</div>
+                </div>
+
+                <div class="mb-3">
+                    <label for="peerCoordinationPort" class="form-label" data-i18n="config.peer_coordination.port">Port</label>
+                    <input type="number" class="form-control" id="peerCoordinationPort" min="1" max="65535" step="1" value="9736">
+                    <div class="form-text" data-i18n="config.peer_coordination.port_help">Port used for peer coordination (1-65535). Default 9736.</div>
+                </div>
+
+                <div class="lqos-config-note mt-3" role="note" data-i18n="config.peer_coordination.restart_note">Changes take effect after restarting the libreqos-lqosd service.</div>
+            </div>
+        </section>
+
+        <div class="lqos-config-actions">
+            <button type="button" id="saveButton" class="btn btn-outline-primary" data-i18n="config.peer_coordination.save">Save Changes</button>
+        </div>
+    </form>
+</div>
+
+<script src="config_peer_coordination.js%CACHEBUSTERS%"></script>

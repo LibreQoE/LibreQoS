@@ -65,6 +65,7 @@ TOPOLOGY_SOURCE_LABELS = {
     "uisp": "UISP",
     "splynx": "Splynx",
     "netzur": "Netzur",
+    "ispbox": "ISPBox",
     "visp": "VISP",
     "sonar": "Sonar",
     "powercode": "Powercode",
@@ -734,6 +735,8 @@ def importFromCRM(
         run_python_integration("integrationVISP", "importFromVISP", label=source_label)
     elif source == "netzur":
         run_python_integration("integrationNetzur", "importFromNetzur", label=source_label)
+    elif source == "ispbox":
+        run_python_integration("integrationISPBox", "importFromISPBox", label=source_label)
     elif source == "powercode":
         run_python_integration("integrationPowercode", "importFromPowercode", label=source_label)
     elif source == "sonar":

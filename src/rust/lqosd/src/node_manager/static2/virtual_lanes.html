@@ -189,6 +189,11 @@
                 <div class="tab-pane fade show active" id="vlTabActivePane" role="tabpanel" aria-labelledby="vlTabActiveBtn">
                     <div class="lqos-toolbar mb-3">
                         <input id="vlActiveSearch" class="form-control lqos-toolbar-search" type="search" placeholder="Filter by subscriber, circuit ID, or parent AP…" data-i18n-placeholder="virtual_lanes.filter.search_placeholder" aria-label="Search active virtual lanes" data-i18n-aria-label="virtual_lanes.filter.search_aria">
+                        <select id="vlDirectionFilter" class="form-select" aria-label="Filter by lane direction" data-i18n-aria-label="virtual_lanes.filter.direction_aria">
+                            <option value="" data-i18n="virtual_lanes.filter.all_directions">All Directions</option>
+                            <option value="download" data-i18n="common.table.download">Download</option>
+                            <option value="upload" data-i18n="common.table.upload">Upload</option>
+                        </select>
                         <select id="vlStateFilter" class="form-select" aria-label="Filter by lane state" data-i18n-aria-label="virtual_lanes.filter.state_aria">
                             <option value="" data-i18n="virtual_lanes.filter.all_states">All States</option>
                             <option value="hold" data-i18n="circuit.acm.lane.state.hold">Hold</option>

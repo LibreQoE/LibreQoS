@@ -16,7 +16,7 @@ en `[topology]` dentro de `/etc/libreqos/lqos.conf`):
 
 | Fuente | Archivos (`lqos_directory`) | Ideal para |
 |---|---|---|
-| **Integración CRM/NMS incluida** | `<state_directory>/topology/topology_import.json` generado por `libreqos-scheduler` | ISPs que usan UISP, Splynx, Sonar, Powercode, VISP, Netzur o WISPGate. Véase [Integraciones](integrations-es.md). |
+| **Integración CRM/NMS incluida** | `<state_directory>/topology/topology_import.json` generado por `libreqos-scheduler` | ISPs que usan UISP, Splynx, Sonar, Powercode, VISP, Netzur, ISPBox o WISPGate. Véase [Integraciones](integrations-es.md). |
 | **Archivos clásicos (`network.json` + `ShapedDevices.csv`)** | `/opt/libreqos/src/network.json` + `/opt/libreqos/src/ShapedDevices.csv` | Scripts propios de facturación/sincronización con clasificación IPv4/IPv6 LPM. |
 | **LibreQoS Network (`libreqos_network.json`)** | `/opt/libreqos/src/libreqos_network.json` | Despliegues VXLAN/MDU con coincidencia `vxlan+ip` `(VNI, IP interna)`. |
 

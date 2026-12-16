@@ -119,6 +119,18 @@ pub struct ShapedDeviceTransit {
 
     /// Hash of the parent node, used for internal lookups.
     pub parent_hash: i64,
+
+    /// The configured `Parent Node ID` column of `ShapedDevices.csv`, when the
+    /// row carries one. This is the operator's configured identifier — it is
+    /// NOT the effective parent the dataplane attributes traffic to (see
+    /// `CircuitTransit::effective_parent_node_id`), and the two can differ.
+    #[serde(default)]
+    pub parent_node_id: Option<String>,
+
+    /// The configured `Anchor Node ID` column of `ShapedDevices.csv`, when the
+    /// row carries one.
+    #[serde(default)]
+    pub anchor_node_id: Option<String>,
 }
 
 impl From<ShapedDevice> for ShapedDeviceTransit {
@@ -129,6 +141,8 @@ impl From<ShapedDevice> for ShapedDeviceTransit {
             device_id: device.device_id,
             device_name: device.device_name,
             parent_node: device.parent_node,
+            parent_node_id: device.parent_node_id,
+            anchor_node_id: device.anchor_node_id,
             mac: device.mac,
             ipv4: device
                 .ipv4
@@ -849,5 +863,55 @@ fn normalize_sqm_override(raw: &str) -> Result<Option<String>, String> {
         _ => Err(format!(
             "invalid sqm override '{token}'. Allowed values: 'cake', 'fq_codel', 'none', or 'down_sqm/up_sqm' (e.g. 'cake/fq_codel', '/none')"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ShapedDeviceTransit;
+
+    /// The two configured node-id columns are additive: a document written
+    /// before they existed still deserializes, and an absent column is `null`
+    /// rather than an empty string.
+    #[test]
+    fn shaped_device_transit_publishes_the_configured_node_ids() {
+        let device = lqos_config::ShapedDevice {
+            circuit_id: "circuit-1".to_string(),
+            circuit_name: "Circuit One".to_string(),
+            device_id: "device-1".to_string(),
+            device_name: "Device One".to_string(),
+            parent_node: "Site One".to_string(),
+            parent_node_id: Some("site-1".to_string()),
+            anchor_node_id: Some("anchor-1".to_string()),
+            ..lqos_config::ShapedDevice::default()
+        };
+        let transit = ShapedDeviceTransit::from(device);
+        assert_eq!(transit.parent_node_id.as_deref(), Some("site-1"));
+        assert_eq!(transit.anchor_node_id.as_deref(), Some("anchor-1"));
+
+        let mut json = serde_json::to_value(&transit).expect("serialize the shaped device");
+        let object = json
+            .as_object_mut()
+            .expect("the shaped device is an object");
+        object.remove("parent_node_id");
+        object.remove("anchor_node_id");
+        let legacy: ShapedDeviceTransit =
+            serde_json::from_value(json).expect("a pre-addition document still deserializes");
+        assert_eq!(legacy.parent_node_id, None);
+        assert_eq!(legacy.anchor_node_id, None);
+    }
+
+    /// An absent column stays `null`: it is not the same statement as an empty
+    /// configured id.
+    #[test]
+    fn an_absent_configured_node_id_is_null() {
+        let transit = ShapedDeviceTransit::from(lqos_config::ShapedDevice {
+            parent_node: "Site One".to_string(),
+            ..lqos_config::ShapedDevice::default()
+        });
+        let json = serde_json::to_value(&transit).expect("serialize the shaped device");
+        assert!(json["parent_node_id"].is_null());
+        assert!(json["anchor_node_id"].is_null());
+        assert_eq!(json["parent_node"], "Site One");
     }
 }

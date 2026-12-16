@@ -725,6 +725,7 @@ const MENU_ITEM_LABELS = {
     tuning: t("config.common.menu.tuning"),
     rtt: t("config.common.menu.rtt"),
     flows: t("config.common.menu.flows"),
+    peer_coordination: t("config.common.menu.peer_coordination"),
 };
 
 const MENU_GROUP_LABELS = {
@@ -769,7 +770,7 @@ let railController = null;
  * Mounts the settings rail into a page and wires it to the config.
  *
  * Every browser object and the socket request are injected, so the wiring the
- * 27 config pages run is the same code a Node test can execute:
+ * 28 config pages run is the same code a Node test can execute:
  * `renderConfigMenu` supplies the real dependencies.
  * @param {{document: object, window: object, sendWsRequest: Function, currentPage: string}} deps
  * @returns {object|null} The mounted rail controller, or null when none mounted.

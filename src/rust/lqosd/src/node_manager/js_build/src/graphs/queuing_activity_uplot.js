@@ -1,10 +1,10 @@
 // §`lqos-74t.47.4` spike: the Queue Dynamics chart rendered with uPlot.
-// Drop-in behind the `QueuingActivityWaveform` seam (same public API), so
-// `circuit.js` is untouched. ECharts stays the predecessor behind the seam.
+// Behind the `QueuingActivityWaveform` seam, shared by `circuit.js` and the
+// Executive Summary dashlet. ECharts stays the predecessor behind the seam.
 // Vendored offline: static2/vendor/uplot.min.{js,css} (MIT), global `uPlot`.
 // Layout parity: TWO stacked panels (throughput bps / RTT ms) like the ECharts
 // grids, with the RTT threshold bands drawn on the lower panel.
-import {toNumber} from "../lq_js_common/helpers/scaling";
+import {toNumber} from "../lq_js_common/helpers/scaling.js";
 import {t} from "../i18n/index.js";
 import {AXIS_FONT, formatAxisNumber, formatBps, getWaveformTheme, niceAxisMax} from "./uplot_common.mjs";
 
@@ -21,6 +21,24 @@ const MAX_SAMPLES = 90;
 const RENDER_INTERVAL_MS = 16;
 const DISPLAY_LAG_MS = 1_200;
 const SAMPLE_INTERVAL_MS = 1_000;
+
+/// Normalizes a `{down, up}` bps pair: absent or invalid values are zero.
+export function normalizePeerReservedBps(pair) {
+    const value = (raw) => Math.max(0, toNumber(raw, 0));
+    return {down: value(pair?.down), up: value(pair?.up)};
+}
+
+/// Converts the backend's decimal-kbps reservation into bps.
+export function peerReservedBpsFromKbps(pair) {
+    const kbps = normalizePeerReservedBps(pair);
+    return {down: kbps.down * 1000, up: kbps.up * 1000};
+}
+
+/// True when either direction has an active peer reservation.
+export function hasPeerReservation(peerReservedBps) {
+    const reserved = normalizePeerReservedBps(peerReservedBps);
+    return reserved.down > 0 || reserved.up > 0;
+}
 
 function normalizeRttThresholds(rawThresholds) {
     const green = Math.max(0, Math.round(toNumber(rawThresholds?.green_ms ?? rawThresholds?.greenMs, 0)));
@@ -131,14 +149,23 @@ export class QueuingActivityWaveform {
             const c = self.cached;
             if (!c) return null;
             if (kind === "bps") {
-                return [
+                const rows = [
                     [t("graph.queuing.enqueued_down"), c.enqDown[idx], self.downColors.enqueuedLine],
                     [t("graph.queuing.throughput_down"), c.tpDown[idx], self.downColors.throughputLine],
                     [t("graph.queuing.ceiling_down"), c.ceilDown[idx], self.downColors.ceilingInactive],
+                ];
+                if (c.reservedDown[idx] > 0) {
+                    rows.push([t("graph.queuing.peer_reserved_down"), c.reservedDown[idx], self.downColors.peerReservedLine]);
+                }
+                rows.push(
                     [t("graph.queuing.enqueued_up"), c.enqUp[idx], self.upColors.enqueuedLine],
                     [t("graph.queuing.throughput_up"), c.tpUp[idx], self.upColors.throughputLine],
                     [t("graph.queuing.ceiling_up"), c.ceilUp[idx], self.upColors.ceilingInactive],
-                ].map(([name, v, color]) => ({name, text: formatBps(v), color}));
+                );
+                if (c.reservedUp[idx] > 0) {
+                    rows.push([t("graph.queuing.peer_reserved_up"), c.reservedUp[idx], self.upColors.peerReservedLine]);
+                }
+                return rows.map(([name, v, color]) => ({name, text: formatBps(v), color}));
             }
             return [
                 [t("graph.queuing.access_rtt"), c.lan[idx], self.downColors.throughputLine],
@@ -215,9 +242,11 @@ export class QueuingActivityWaveform {
                 {label: t("graph.queuing.enqueued_down"), scale: "bps", stroke: down.enqueuedLine, width: 1.4, dash: [2, 4], points: {show: false}, paths: this.stepped},
                 {label: t("graph.queuing.throughput_down"), scale: "bps", stroke: down.throughputLine, width: 1.6, points: {show: false}, fill: this.fillFn("down"), paths: this.stepped},
                 {label: t("graph.queuing.ceiling_down"), scale: "bps", stroke: down.ceilingInactive, width: 1, dash: [4, 4], points: {show: false}, paths: this.stepped},
+                {label: t("graph.queuing.peer_reserved_down"), scale: "bps", stroke: down.peerReservedLine, width: 1.2, dash: [5, 3], points: {show: false}, paths: this.stepped},
                 {label: t("graph.queuing.enqueued_up"), scale: "bps", stroke: up.enqueuedLine, width: 1.4, dash: [2, 4], points: {show: false}, paths: this.stepped},
                 {label: t("graph.queuing.throughput_up"), scale: "bps", stroke: up.throughputLine, width: 1.6, points: {show: false}, fill: this.fillFn("up"), paths: this.stepped},
                 {label: t("graph.queuing.ceiling_up"), scale: "bps", stroke: up.ceilingInactive, width: 1, dash: [4, 4], points: {show: false}, paths: this.stepped},
+                {label: t("graph.queuing.peer_reserved_up"), scale: "bps", stroke: up.peerReservedLine, width: 1.2, dash: [5, 3], points: {show: false}, paths: this.stepped},
             ],
         };
     }
@@ -285,7 +314,11 @@ export class QueuingActivityWaveform {
     buildTopData() {
         const c = this.cached;
         if (!c || !c.xs || c.xs.length === 0) return [[]];
-        return [c.xs, c.enqDown, c.tpDown, c.ceilDown, c.enqUp, c.tpUp, c.ceilUp];
+        return [
+            c.xs,
+            c.enqDown, c.tpDown, c.ceilDown, c.reservedDown,
+            c.enqUp, c.tpUp, c.ceilUp, c.reservedUp,
+        ];
     }
 
     buildBotData() {
@@ -315,6 +348,7 @@ export class QueuingActivityWaveform {
             throughputBps: {down: toNumber(sample.throughputBps?.down, 0), up: toNumber(sample.throughputBps?.up, 0)},
             actualThroughputBps: {down: toNumber(sample.actualThroughputBps?.down, 0), up: toNumber(sample.actualThroughputBps?.up, 0)},
             ceilingBps: {down: toNumber(sample.ceilingBps?.down, 0), up: toNumber(sample.ceilingBps?.up, 0)},
+            peerReservedBps: normalizePeerReservedBps(sample.peerReservedBps),
             rttP50Ms: {
                 subscriber: toNumber(sample.rttP50Ms?.subscriber, null),
                 internet: toNumber(sample.rttP50Ms?.internet, null),
@@ -335,9 +369,14 @@ export class QueuingActivityWaveform {
 
     rebuildCached() {
         const n = this.samples.length;
+        const latestReserved = normalizePeerReservedBps(n > 0 ? this.samples[n - 1].peerReservedBps : null);
+        const reservedDownValue = latestReserved.down > 0 ? latestReserved.down : null;
+        const reservedUpValue = latestReserved.up > 0 ? latestReserved.up : null;
         const xs = new Array(n + 1);
         const enqDown = new Array(n + 1), tpDown = new Array(n + 1), ceilDown = new Array(n + 1);
+        const reservedDown = new Array(n + 1).fill(reservedDownValue);
         const enqUp = new Array(n + 1), tpUp = new Array(n + 1), ceilUp = new Array(n + 1);
+        const reservedUp = new Array(n + 1).fill(reservedUpValue);
         const lan = new Array(n + 1), wan = new Array(n + 1);
         let observed = 0;
         let bpsObserved = 0;
@@ -350,12 +389,13 @@ export class QueuingActivityWaveform {
             for (const v of [lan[i], wan[i]]) if (Number.isFinite(v)) observed = Math.max(observed, v);
             for (const v of [enqDown[i], tpDown[i], ceilDown[i], enqUp[i], tpUp[i], ceilUp[i]]) if (Number.isFinite(v)) bpsObserved = Math.max(bpsObserved, v);
         }
+        for (const v of [reservedDownValue, reservedUpValue]) if (Number.isFinite(v)) bpsObserved = Math.max(bpsObserved, v);
         const j = Math.max(0, n - 1);
         xs[n] = n > 0 ? xs[j] : Date.now();
         enqDown[n] = enqDown[j] ?? 0; tpDown[n] = tpDown[j] ?? 0; ceilDown[n] = ceilDown[j] ?? 0;
         enqUp[n] = enqUp[j] ?? 0; tpUp[n] = tpUp[j] ?? 0; ceilUp[n] = ceilUp[j] ?? 0;
         lan[n] = lan[j] ?? null; wan[n] = wan[j] ?? null;
-        this.cached = {xs, enqDown, tpDown, ceilDown, enqUp, tpUp, ceilUp, lan, wan};
+        this.cached = {xs, enqDown, tpDown, ceilDown, reservedDown, enqUp, tpUp, ceilUp, reservedUp, lan, wan};
         this.observedRttMax = observed;
         this.rttAxisMaxValue = rttAxisMax(this.rttThresholds, observed);
         this.bpsAxisMax = niceAxisMax(bpsObserved);
@@ -418,6 +458,7 @@ export class QueuingActivityWaveform {
             subscriber: this.downColors.throughputLine,
             internet: this.upColors.throughputLine,
             full: this.downColors.rttLine,
+            peerReserved: this.downColors.peerReservedLine,
         };
     }
 

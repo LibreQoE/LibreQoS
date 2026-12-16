@@ -40,7 +40,11 @@ import {
     formatAcmBps,
     renderAcmPanel,
 } from "./circuit_acm.mjs";
-import {QueuingActivityWaveform} from "./graphs/queuing_activity_uplot";
+import {
+    QueuingActivityWaveform,
+    hasPeerReservation,
+    peerReservedBpsFromKbps,
+} from "./graphs/queuing_activity_uplot";
 import {getNodeIdMap, linkToTreeNode} from "./executive_utils";
 import {loadConfig} from "./config/config_helper";
 import {
@@ -405,6 +409,10 @@ function currentDirectionValue(pair, direction, fallback = 0) {
     return toNumber(pair?.[direction], fallback);
 }
 
+function currentPeerReservedBps() {
+    return peerReservedBpsFromKbps(latestCircuitSummary?.peer_reserved_kbps);
+}
+
 function currentQueuingActivitySnapshot() {
     // 3b (rev 851): customer-facing "Throughput" = the DELIVERED (shaped)
     // rate; "Enqueued" = the pre-shaping ingress DEMAND — both labeled, and
@@ -492,6 +500,7 @@ function pushQueuingActivitySample() {
             down: currentDirectionValue(plan, "down", 0) * 1_000_000.0,
             up: currentDirectionValue(plan, "up", 0) * 1_000_000.0,
         },
+        peerReservedBps: currentPeerReservedBps(),
         rttP50Ms: {
             subscriber: currentCircuitRttLegMs("subscriber"),
             internet: currentCircuitRttLegMs("internet"),
@@ -532,6 +541,7 @@ function updateQueuingActivityLegend() {
         subscriber: downColor,
         internet: upColor,
         full: "#b7a5ff",
+        peerReserved: "#e25c5c",
     };
     colorDot("queuingActivityLegendEnqueuedDown", downColor);
     colorDot("queuingActivityLegendEnqueuedUp", upColor);
@@ -539,6 +549,12 @@ function updateQueuingActivityLegend() {
     colorDot("queuingActivityLegendThroughputUp", upColor);
     colorDot("queuingActivityLegendRttDown", legColors.subscriber);
     colorDot("queuingActivityLegendRttUp", legColors.internet);
+    colorDot("queuingActivityLegendPeerReservedDown", legColors.peerReserved);
+    colorDot("queuingActivityLegendPeerReservedUp", legColors.peerReserved);
+    const peerReservedItem = document.getElementById("queuingActivityLegendPeerReserved");
+    if (peerReservedItem) {
+        peerReservedItem.classList.toggle("d-none", !hasPeerReservation(currentPeerReservedBps()));
+    }
 }
 
 function ensureQueuingActivityGraph() {
@@ -1056,6 +1072,7 @@ function refreshAcmPanelView() {
     renderAcmPanel(latestCakeMsg?.acm ?? null, document, t, {
         effectiveEnabled: acmLastEffectiveValue,
         activeLane: latestCircuitSummary?.acm_virtual_lane ?? null,
+        activeLaneUp: latestCircuitSummary?.acm_virtual_lane_upload ?? null,
         planDownBps: currentDirectionValue(plan, "down", 0) * 1_000_000,
         planUpBps: currentDirectionValue(plan, "up", 0) * 1_000_000,
         deliveredDownBps: currentDirectionValue(latestCircuitSummary?.bytes_per_second, "down", 0) * 8,
@@ -1065,6 +1082,8 @@ function refreshAcmPanelView() {
             : 0,
         cakeMarksDown: latestCakeMsg?.current_download?.marks ?? 0,
         cakeDropsDown: latestCakeMsg?.current_download?.drops ?? 0,
+        cakeMarksUp: latestCakeMsg?.current_upload?.marks ?? 0,
+        cakeDropsUp: latestCakeMsg?.current_upload?.drops ?? 0,
         parentNodeName: funnelParentNodeName || document.getElementById("parentNode")?.textContent || "",
         laneFlows: Array.isArray(latestCircuitSummary?.lane_flows) ? latestCircuitSummary.lane_flows : [],
         laneFilter: acmLaneFilter,
@@ -1397,6 +1416,7 @@ function applyCircuitSummary(summary) {
         renderDnsTab();
     }
     pushQueuingActivitySample();
+    updateQueuingActivityLegend();
 }
 
 function applyDeviceLiveData(devices) {
@@ -1486,17 +1506,29 @@ function renderAcmHeaderControl(summary) {
         }
     }
     if (acmHeaderLanePill) {
-        const lane = summary?.acm_virtual_lane || null;
-        if (lane && Number(lane.lane_rate_kbps) > 0) {
-            const rateText = formatAcmBps(Number(lane.lane_rate_kbps) * 1000);
-            const stateText = acmLaneStateLabel(lane.ctrl_state, t);
-            acmHeaderLanePill.textContent = `${rateText} · ${stateText}`;
-            acmHeaderLanePill.className = `badge rounded-pill text-decoration-none ms-auto ${acmLaneStateBadge(lane.ctrl_state)}`;
-            acmHeaderLanePill.title = t("circuit.acm.toggle.lane_pill_title");
+        const downLane = summary?.acm_virtual_lane || null;
+        const upLane = summary?.acm_virtual_lane_upload || null;
+        const laneRateBps = (l) => Number(l?.lane_rate_bps ?? (Number(l?.lane_rate_kbps ?? 0) * 1000));
+        const laneState = (l) => l?.state ?? l?.ctrl_state ?? "entry";
+        const parts = [];
+        const titleParts = [];
+        if (downLane && laneRateBps(downLane) > 0) {
+            parts.push(`↓ ${formatAcmBps(laneRateBps(downLane))}`);
+            titleParts.push(`↓ ${formatAcmBps(laneRateBps(downLane))} · ${acmLaneStateLabel(laneState(downLane), t)}`);
+        }
+        if (upLane && laneRateBps(upLane) > 0) {
+            parts.push(`↑ ${formatAcmBps(laneRateBps(upLane))}`);
+            titleParts.push(`↑ ${formatAcmBps(laneRateBps(upLane))} · ${acmLaneStateLabel(laneState(upLane), t)}`);
+        }
+        const primaryLane = (downLane && laneRateBps(downLane) > 0) ? downLane : upLane;
+        if (parts.length > 0 && primaryLane) {
+            acmHeaderLanePill.textContent = parts.join(" | ");
+            acmHeaderLanePill.className = `badge rounded-pill text-decoration-none text-nowrap ms-auto ${acmLaneStateBadge(laneState(primaryLane))}`;
+            acmHeaderLanePill.title = `${t("circuit.acm.toggle.lane_pill_title")} (${titleParts.join(" | ")})`;
         } else {
             acmHeaderLanePill.textContent = "";
             acmHeaderLanePill.className =
-                "badge rounded-pill text-bg-primary text-decoration-none ms-auto d-none";
+                "badge rounded-pill text-bg-primary text-decoration-none text-nowrap ms-auto d-none";
             acmHeaderLanePill.removeAttribute("title");
         }
     }

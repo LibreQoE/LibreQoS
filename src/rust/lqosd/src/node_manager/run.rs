@@ -163,6 +163,7 @@ fn api_state() -> std::sync::Arc<lqos_api::api::ApiState> {
         circuit_name_directory,
         crate::node_manager::local_api::ap_polling::snapshot_section,
         identify_inventory,
+        crate::node_manager::local_api::coverage::coverage_readers(),
     )
 }
 
@@ -574,6 +575,7 @@ mod tests {
             circuit_name_directory,
             sentinel_ap_polling,
             sentinel_identify_inventory,
+            Default::default(),
         ));
 
         let (status, json) =
@@ -708,6 +710,7 @@ mod tests {
             circuit_name_directory,
             sentinel_ap_polling,
             sentinel_identify_inventory,
+            Default::default(),
         )
         .cpu_topology();
         assert!(!section.available);
@@ -720,6 +723,7 @@ mod tests {
             circuit_name_directory,
             sentinel_ap_polling,
             sentinel_identify_inventory,
+            Default::default(),
         ));
         let (status, json) = json_get(router, "/api/v3/cpu_workers", Some(config.api_key())).await;
         assert_eq!(status, StatusCode::OK, "cpu_workers: {json}");
@@ -1986,6 +1990,7 @@ mod tests {
             circuit_name_directory,
             sentinel_ap_polling,
             sentinel_identify_inventory,
+            Default::default(),
         )
     }
 
@@ -3468,6 +3473,7 @@ mod tests {
             circuit_name_directory,
             sentinel_ap_polling,
             dev_server_identify_inventory,
+            Default::default(),
         )
     }
 

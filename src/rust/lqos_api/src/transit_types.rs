@@ -75,14 +75,17 @@ impl From<DownUpOrder<Option<u64>>> for DownUpOptionalU64Transit {
     }
 }
 
-fn retransmits_from_sample(value: DownUpOrder<TcpRetransmitSample>) -> DownUpTransit {
+/// The retransmit counts of one sampling interval, per direction (`retry count`).
+pub fn retransmits_from_sample(value: DownUpOrder<TcpRetransmitSample>) -> DownUpTransit {
     DownUpTransit {
         down: value.down.retransmits.get(),
         up: value.up.retransmits.get(),
     }
 }
 
-fn packets_from_sample(value: DownUpOrder<TcpRetransmitSample>) -> DownUpTransit {
+/// The TCP packet counts of one sampling interval, per direction
+/// (`packet count`).
+pub fn packets_from_sample(value: DownUpOrder<TcpRetransmitSample>) -> DownUpTransit {
     DownUpTransit {
         down: value.down.packets.get(),
         up: value.up.packets.get(),
@@ -202,12 +205,33 @@ pub struct CircuitTransit {
     /// only when the source row carries it: on a v3 bridge node the catalog
     /// rows default the RTT legs, so it can be `null` for every circuit.
     pub rtt_total_p95_nanos: DownUpOptionalU64Transit,
+    /// Latest QoO score per direction, in 0–100 points. `null` per direction =
+    /// insufficient data for that direction, never a zero score.
+    #[serde(default)]
+    pub qoo: QooLatestTransit,
+    /// The circuit's *effective* logical parent node id, resolved by the daemon's
+    /// topology join. `null` = the daemon has not resolved a parent for this
+    /// circuit (no topology inputs, or an unknown circuit) — never inferred from
+    /// the display name and never confused with the configured
+    /// `parent_node_id` column of `ShapedDevices.csv` (published as
+    /// `ShapedDeviceTransit::parent_node_id`).
+    ///
+    /// Only the by-id and by-IP circuit detail routes resolve it: they ask the
+    /// daemon once per request. Bare bus conversions leave it `null`.
+    #[serde(default)]
+    pub effective_parent_node_id: Option<String>,
 }
 
 impl CircuitTransit {
     /// Overrides the circuit-level activity age with the daemon's live rollup.
     pub fn with_activity_age(mut self, age: Option<u64>) -> Self {
         self.last_seen_nanos = age;
+        self
+    }
+
+    /// Sets the effective logical parent node id resolved for this circuit.
+    pub fn with_effective_parent_node_id(mut self, effective_parent_node_id: Option<String>) -> Self {
+        self.effective_parent_node_id = effective_parent_node_id;
         self
     }
 
@@ -239,6 +263,10 @@ impl From<Circuit> for CircuitTransit {
             rtt_current_p95_nanos: DownUpOptionalU64Transit::from(value.rtt_current_p95_nanos),
             rtt_total_p50_nanos: DownUpOptionalU64Transit::from(value.rtt_total_p50_nanos),
             rtt_total_p95_nanos: DownUpOptionalU64Transit::from(value.rtt_total_p95_nanos),
+            qoo: QooLatestTransit::from(value.qoo),
+            // The bus row carries no logical node identity; only the detail
+            // routes resolve the effective parent, once per request.
+            effective_parent_node_id: None,
         }
     }
 }
@@ -386,7 +414,7 @@ impl From<lqos_bus::FlowbeeProtocol> for FlowbeeProtocolTransit {
     }
 }
 
-#[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq, Default)]
 pub struct QooLatestTransit {
     /// Latest download QoO score.
     pub down: Option<f32>,
@@ -486,6 +514,36 @@ pub struct NetworkJsonTransit {
     /// The type of node (site, ap, etc.)
     #[serde(rename = "type")]
     pub node_type: Option<String>,
+    /// The node's stable `network.json` identifier, when the source carries
+    /// one. This is the authoritative identity; `name` may duplicate.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The attachment this site's traffic is attributed to, when runtime
+    /// squashing collapsed attachment nodes into a site-centric tree.
+    #[serde(default)]
+    pub active_attachment_name: Option<String>,
+    /// Node latitude in decimal degrees, when `network.json` carries it.
+    #[serde(default)]
+    pub latitude: Option<f32>,
+    /// Node longitude in decimal degrees, when `network.json` carries it.
+    #[serde(default)]
+    pub longitude: Option<f32>,
+    /// Number of descendant tree nodes below this node, excluding the node
+    /// itself (object count).
+    #[serde(default)]
+    pub subtree_site_count: u32,
+    /// Number of unique circuits attached to this node or any descendant
+    /// (object count).
+    #[serde(default)]
+    pub subtree_circuit_count: u32,
+    /// Number of shaped devices attached to this node or any descendant
+    /// (object count).
+    #[serde(default)]
+    pub subtree_device_count: u32,
+    /// Latest QoO score per direction, in 0–100 points. `null` per direction =
+    /// insufficient data, never a zero score.
+    #[serde(default)]
+    pub qoo: QooLatestTransit,
 }
 
 impl From<lqos_config::NetworkJsonTransport> for NetworkJsonTransit {
@@ -571,6 +629,17 @@ impl From<lqos_config::NetworkJsonTransport> for NetworkJsonTransit {
             parents: _value.parents,
             immediate_parent: _value.immediate_parent,
             node_type: _value.node_type,
+            id: _value.id,
+            active_attachment_name: _value.active_attachment_name,
+            latitude: _value.latitude,
+            longitude: _value.longitude,
+            subtree_site_count: _value.subtree_site_count,
+            subtree_circuit_count: _value.subtree_circuit_count,
+            subtree_device_count: _value.subtree_device_count,
+            qoo: QooLatestTransit {
+                down: _value.qoo.0,
+                up: _value.qoo.1,
+            },
         }
     }
 }
@@ -795,5 +864,112 @@ mod tests {
         assert_eq!(rollup.tcp_retransmits.down, 3);
         assert_eq!(rollup.tcp_packets.up, 100);
         assert_eq!(rollup.last_seen_nanos, 42);
+    }
+
+    /// The new keys are additive: a document written before they existed still
+    /// deserializes, and each absent key reads as its documented default.
+    #[test]
+    fn network_json_transit_reads_pre_addition_json() {
+        let mut transport = network_transport_with_rtts(vec![12.0]);
+        transport.id = Some("site-7".to_string());
+        transport.active_attachment_name = Some("Attachment A".to_string());
+        transport.latitude = Some(51.5);
+        transport.longitude = Some(-0.25);
+        transport.subtree_site_count = 4;
+        transport.subtree_circuit_count = 9;
+        transport.subtree_device_count = 11;
+        transport.qoo = (Some(87.0), None);
+        let transit = NetworkJsonTransit::from(transport);
+
+        let mut json = serde_json::to_value(&transit).expect("serialize the transit node");
+        let object = json.as_object_mut().expect("the transit node is an object");
+        for key in [
+            "id",
+            "active_attachment_name",
+            "latitude",
+            "longitude",
+            "subtree_site_count",
+            "subtree_circuit_count",
+            "subtree_device_count",
+            "qoo",
+        ] {
+            object.remove(key);
+        }
+
+        let legacy: NetworkJsonTransit =
+            serde_json::from_value(json).expect("a pre-addition document still deserializes");
+        assert_eq!(legacy.id, None);
+        assert_eq!(legacy.active_attachment_name, None);
+        assert_eq!(legacy.latitude, None);
+        assert_eq!(legacy.longitude, None);
+        assert_eq!(legacy.subtree_site_count, 0);
+        assert_eq!(legacy.subtree_circuit_count, 0);
+        assert_eq!(legacy.subtree_device_count, 0);
+        assert_eq!(legacy.qoo, QooLatestTransit::default());
+    }
+
+    /// The new keys carry what the source said, on the same 0–100 nullable
+    /// scale QoO is published on everywhere else.
+    #[test]
+    fn network_json_transit_publishes_the_widened_fields() {
+        let mut transport = network_transport_with_rtts(vec![12.0]);
+        transport.id = Some("site-7".to_string());
+        transport.latitude = Some(51.5);
+        transport.longitude = Some(-0.25);
+        transport.subtree_site_count = 4;
+        transport.subtree_circuit_count = 9;
+        transport.subtree_device_count = 11;
+        transport.qoo = (Some(87.0), None);
+        let transit = NetworkJsonTransit::from(transport);
+
+        let json = serde_json::to_value(&transit).expect("serialize the transit node");
+        assert_eq!(json["id"], "site-7");
+        assert_eq!(json["latitude"], 51.5);
+        assert_eq!(json["longitude"], -0.25);
+        assert_eq!(json["subtree_site_count"], 4);
+        assert_eq!(json["subtree_circuit_count"], 9);
+        assert_eq!(json["subtree_device_count"], 11);
+        assert_eq!(json["qoo"]["down"], 87.0);
+        assert!(json["qoo"]["up"].is_null(), "an unmeasured leg is null");
+    }
+
+    /// The tree transit still publishes bits per second: the source is a
+    /// bytes-per-second model and is multiplied by eight exactly once.
+    #[test]
+    fn the_widened_tree_transit_keeps_the_bits_conversion() {
+        let mut transport = network_transport_with_rtts(Vec::new());
+        transport.current_throughput = (125, 250);
+        let transit = NetworkJsonTransit::from(transport);
+        assert_eq!(transit.current_throughput_bits_per_second, (1_000, 2_000));
+    }
+
+    /// The circuit detail transit carries QoO and the effective parent id; both
+    /// are additive, so a document without them still deserializes.
+    #[test]
+    fn circuit_transit_carries_qoo_and_the_effective_parent() {
+        let mut row = bus_row(5, None, None);
+        row.qoo = DownUpOrder {
+            down: Some(87.0),
+            up: None,
+        };
+        let transit = CircuitTransit::from(row);
+        assert_eq!(transit.qoo.down, Some(87.0));
+        assert_eq!(transit.qoo.up, None);
+        assert_eq!(
+            transit.effective_parent_node_id, None,
+            "a bare bus conversion resolves no parent"
+        );
+
+        let enriched = transit.with_effective_parent_node_id(Some("site-7".to_string()));
+        assert_eq!(enriched.effective_parent_node_id.as_deref(), Some("site-7"));
+
+        let mut json = serde_json::to_value(&enriched).expect("serialize the circuit row");
+        let object = json.as_object_mut().expect("the circuit row is an object");
+        object.remove("qoo");
+        object.remove("effective_parent_node_id");
+        let legacy: CircuitTransit =
+            serde_json::from_value(json).expect("a pre-addition document still deserializes");
+        assert_eq!(legacy.qoo, QooLatestTransit::default());
+        assert_eq!(legacy.effective_parent_node_id, None);
     }
 }

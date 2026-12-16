@@ -421,11 +421,21 @@ impl UispData {
     pub(crate) async fn fetch_uisp_data(
         config: Arc<Config>,
         ip_ranges: IpRanges,
-    ) -> std::result::Result<Self, UispIntegrationError> {
+    ) -> std::result::Result<
+        (Self, Vec<crate::device_telemetry::DeviceTelemetry>),
+        UispIntegrationError,
+    > {
         let fetch_started = Instant::now();
         // Obtain the UISP data and transform it into easier to work with types
         let (mut sites_raw, devices_raw, data_links_raw, devices_as_json) =
             load_uisp_data(config.clone()).await?;
+        // Join typed devices with their raw rows by normalized identification
+        // id before the legacy positional dedup: raw rows may include excluded
+        // sites, so positional alignment cannot be trusted.
+        let telemetry_candidates = crate::device_telemetry::join_device_telemetry_candidates(
+            &devices_raw,
+            &devices_as_json,
+        );
         sites_raw = dedup_raw_sites_by_id(sites_raw);
         let (devices_raw, devices_as_json) = dedup_raw_devices_by_id(devices_raw, devices_as_json);
 
@@ -469,12 +479,9 @@ impl UispData {
             "Fetched and indexed UISP datasets"
         );
 
-        Ok(Self::from_parts(
-            sites_raw,
-            devices_raw,
-            data_links_raw,
-            sites,
-            devices,
+        Ok((
+            Self::from_parts(sites_raw, devices_raw, data_links_raw, sites, devices),
+            telemetry_candidates,
         ))
     }
 

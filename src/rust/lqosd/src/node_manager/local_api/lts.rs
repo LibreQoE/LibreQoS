@@ -398,6 +398,50 @@ mod tests {
     }
 
     #[test]
+    fn lts_capabilities_passthrough_carries_the_negotiated_wire_protocol() {
+        use crate::lts2_sys::control_channel::{
+            WireProtocolSnapshot, override_wire_protocol_snapshot_for_test,
+        };
+
+        let baseline = crate::lts2_sys::control_channel::wire_protocol_snapshot();
+        for expected in [Some(3), Some(2), None] {
+            {
+                let _guard = override_wire_protocol_snapshot_for_test(WireProtocolSnapshot {
+                    protocol: expected,
+                });
+                let capabilities = crate::lts2_sys::current_capabilities();
+                assert_eq!(
+                    capabilities.wire_protocol, expected,
+                    "current_capabilities must report {expected:?}"
+                );
+
+                let passthrough = super::lts_capabilities_data(
+                    crate::node_manager::auth::LoginResult::Admin,
+                )
+                .expect("admin should read capabilities");
+                assert_eq!(
+                    passthrough.wire_protocol, expected,
+                    "lts_capabilities_data must report {expected:?}"
+                );
+
+                let refreshed = super::retry_license_check_data(
+                    crate::node_manager::auth::LoginResult::Admin,
+                )
+                .expect("admin should refresh capabilities");
+                assert_eq!(
+                    refreshed.wire_protocol, expected,
+                    "retry_license_check_data must report {expected:?}"
+                );
+            }
+            assert_eq!(
+                crate::lts2_sys::control_channel::wire_protocol_snapshot(),
+                baseline,
+                "the test override must restore the prior snapshot after {expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn normalize_insight_base_url_defaults_to_hosted_insight() {
         assert_eq!(
             normalize_insight_base_url(None),

@@ -23,14 +23,13 @@ mod v15;
 pub use v15::{
     ApPollingConfig, ApPollingMode, BridgeConfig, BridgeWireConfig, DynamicCircuitRangeRule,
     DynamicCircuitsConfig, IntegrationConfig, LocalApiKeyConfig, MAX_BRIDGE_WIRES,
-    MAX_LOCAL_API_KEYS, MaintenanceWindowConfig,
-    MikrotikIpv6Config, PowerConfig, PowerProfile, QueueMode, RadiusAccountingClient,
-    RadiusAccountingConfig, RadiusClientSource, RadiusDynamicCircuitApplicationConfig,
-    RadiusFallbackSpeedProfile, RadiusSharedSecretSource, RateProfileValidationError,
-    RttThresholds, SingleInterfaceConfig, SslConfig, StormguardConfig, StormguardStrategy,
-    TopologyConfig, TopologySource, TopologySourceConflict, TopologySourceOrigin,
-    TopologySourceRuntime, Tunables, normalize_external_hostname, validate_rate_profile_mbps,
-    validate_topology_selection,
+    MAX_LOCAL_API_KEYS, MaintenanceWindowConfig, MikrotikIpv6Config, PeerCoordinationConfig,
+    PowerConfig, PowerProfile, QueueMode, RadiusAccountingClient, RadiusAccountingConfig,
+    RadiusClientSource, RadiusDynamicCircuitApplicationConfig, RadiusFallbackSpeedProfile,
+    RadiusSharedSecretSource, RateProfileValidationError, RttThresholds, SingleInterfaceConfig,
+    SslConfig, StormguardConfig, StormguardStrategy, TopologyConfig, TopologySource,
+    TopologySourceConflict, TopologySourceOrigin, TopologySourceRuntime, Tunables,
+    normalize_external_hostname, validate_rate_profile_mbps, validate_topology_selection,
 };
 
 static CONFIG: Lazy<ArcSwap<Option<Arc<Config>>>> = Lazy::new(|| ArcSwap::from_pointee(None));
@@ -181,10 +180,11 @@ fn maybe_migrate_topology_compile_mode(
     Ok(migrated)
 }
 
-const TOPOLOGY_SOURCE_FLAGS: [(TopologySource, &str, &str); 7] = [
+const TOPOLOGY_SOURCE_FLAGS: [(TopologySource, &str, &str); 8] = [
     (TopologySource::Uisp, "uisp_integration", "enable_uisp"),
     (TopologySource::Splynx, "splynx_integration", "enable_splynx"),
     (TopologySource::Netzur, "netzur_integration", "enable_netzur"),
+    (TopologySource::Ispbox, "ispbox_integration", "enable_ispbox"),
     (TopologySource::Visp, "visp_integration", "enable_visp"),
     (TopologySource::Sonar, "sonar_integration", "enable_sonar"),
     (
@@ -894,6 +894,10 @@ fn update_config_at(
                 .as_ref()
                 .is_some_and(|integration| integration.enable_netzur)
             || config
+                .ispbox_integration
+                .as_ref()
+                .is_some_and(|integration| integration.enable_ispbox)
+            || config
                 .visp_integration
                 .as_ref()
                 .is_some_and(|integration| integration.enable_visp)
@@ -911,6 +915,12 @@ fn update_config_at(
         }
         config.topology_source_runtime = TopologySourceRuntime::default();
     }
+
+    // The save path owes the same validation gate as the load path, so an
+    // invalid update is refused before the backup and the write.
+    config
+        .validate()
+        .map_err(|details| LibreQoSConfigError::ValidationFailed { details })?;
 
     // Does the configuration exist?
     let config_path = std::path::PathBuf::from(config_location);
@@ -970,6 +980,8 @@ pub enum LibreQoSConfigError {
     MigrationFailed { path: String, details: String },
     #[error("Unable to parse LibreQoS configuration at {path}: {details}")]
     ParseError { path: String, details: String },
+    #[error("Configuration validation failed: {details}")]
+    ValidationFailed { details: String },
     #[error("Could not backup configuration")]
     CannotCopy,
     #[error("Unable to serialize config")]
@@ -1414,6 +1426,12 @@ mod tests {
                     .get_or_insert_with(Default::default)
                     .enable_netzur = enabled
             }
+            Ispbox => {
+                config
+                    .ispbox_integration
+                    .get_or_insert_with(Default::default)
+                    .enable_ispbox = enabled
+            }
             Visp => {
                 config
                     .visp_integration
@@ -1696,6 +1714,7 @@ mod tests {
         assert!(!saved.sonar_integration.enable_sonar);
         assert!(!saved.netzur_integration.as_ref().unwrap().enable_netzur);
         assert!(!saved.visp_integration.as_ref().unwrap().enable_visp);
+        assert!(saved.ispbox_integration.is_none());
         assert!(saved.wispgate_integration.is_none());
         assert_eq!(saved.uisp_integration.token, "keep-uisp");
         assert_eq!(
@@ -1740,6 +1759,51 @@ mod tests {
         assert!(
             !Path::new(&topology_source_migration_stamp_path(&path_string(&path))).exists()
         );
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn update_config_rejects_invalid_peer_coordination_before_writing() {
+        let dir = unique_test_dir();
+        let path = write_model(&dir, &base_config());
+        let before = fs::read_to_string(&path).expect("read initial config");
+
+        let mut invalid = base_config();
+        invalid.peer_coordination.enabled = true;
+        invalid.peer_coordination.shared_key = "short".to_string();
+        invalid.peer_coordination.peers = vec!["192.0.2.10".parse().expect("peer")];
+        let error = update_config_at(&path_string(&path), &invalid)
+            .expect_err("short key must refuse the save");
+        assert!(
+            error.to_string().contains("peer_coordination.shared_key"),
+            "{error}"
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("read config after refusal"),
+            before,
+            "a refused save must leave the stored config untouched"
+        );
+
+        let mut cleared = base_config();
+        cleared.peer_coordination.enabled = true;
+        cleared.peer_coordination.shared_key = "k".repeat(32);
+        cleared.peer_coordination.peers = vec!["192.0.2.10".parse().expect("peer")];
+        let saved = update_config_at(&path_string(&path), &cleared).expect("valid config saves");
+        assert!(saved.peer_coordination.enabled);
+
+        let mut clear_attempt = cleared;
+        clear_attempt.peer_coordination.shared_key.clear();
+        let error = update_config_at(&path_string(&path), &clear_attempt)
+            .expect_err("clearing the key while enabled must refuse the save");
+        assert!(
+            error.to_string().contains("peer_coordination.shared_key"),
+            "{error}"
+        );
+        let reloaded = Config::load_from_string(
+            &fs::read_to_string(&path).expect("read config after clear refusal"),
+        )
+        .expect("the stored config still loads");
+        assert_eq!(reloaded.peer_coordination.shared_key, "k".repeat(32));
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 

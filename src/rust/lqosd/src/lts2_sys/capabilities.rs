@@ -1,3 +1,4 @@
+use crate::lts2_sys::control_channel::wire_protocol_snapshot;
 use crate::lts2_sys::license_grant::{self, LicenseGrant};
 use crate::lts2_sys::lts2_client::get_license_status;
 use crate::lts2_sys::shared_types::LtsStatus;
@@ -69,28 +70,33 @@ pub async fn wait_for_control_channel_retry(delay: std::time::Duration) {
 
 pub fn current_capabilities() -> LtsCapabilitiesSummary {
     let Ok(config) = lqos_config::load_config() else {
-        return LtsCapabilitiesSummary {
-            license_state: LtsStatus::Invalid as i32,
-            license_state_label: LtsStatus::Invalid.label().to_string(),
-            authority_label: "Unlicensed".to_string(),
-            control_service_reachable: false,
-            bootstrap_intent: false,
-            bootstrap_suppressed: false,
-            cached_grant_available: false,
-            can_open_control_channel: false,
-            can_view_insight_ui: false,
-            can_use_api_link: mapped_circuit_count() <= DEFAULT_MAPPED_CIRCUIT_LIMIT,
-            can_use_support_tickets: false,
-            can_use_chatbot: false,
-            can_receive_remote_commands: false,
-            can_collect_long_term_stats: false,
-            can_submit_long_term_stats: false,
-            mapped_circuit_limit: Some(DEFAULT_MAPPED_CIRCUIT_LIMIT),
-            hardware_id: host_hardware_id(),
-        };
+        return fallback_capabilities(host_hardware_id());
     };
 
     current_capabilities_for_config(config.as_ref())
+}
+
+fn fallback_capabilities(hardware_id: Option<String>) -> LtsCapabilitiesSummary {
+    LtsCapabilitiesSummary {
+        license_state: LtsStatus::Invalid as i32,
+        license_state_label: LtsStatus::Invalid.label().to_string(),
+        authority_label: "Unlicensed".to_string(),
+        control_service_reachable: false,
+        bootstrap_intent: false,
+        bootstrap_suppressed: false,
+        cached_grant_available: false,
+        can_open_control_channel: false,
+        can_view_insight_ui: false,
+        can_use_api_link: mapped_circuit_count() <= DEFAULT_MAPPED_CIRCUIT_LIMIT,
+        can_use_support_tickets: false,
+        can_use_chatbot: false,
+        can_receive_remote_commands: false,
+        can_collect_long_term_stats: false,
+        can_submit_long_term_stats: false,
+        mapped_circuit_limit: Some(DEFAULT_MAPPED_CIRCUIT_LIMIT),
+        hardware_id,
+        wire_protocol: wire_protocol_snapshot().protocol,
+    }
 }
 
 pub fn can_submit_long_term_stats() -> bool {
@@ -113,6 +119,18 @@ fn current_capabilities_for_config(config: &lqos_config::Config) -> LtsCapabilit
 fn capabilities_with_hardware_id(
     config: &lqos_config::Config,
     hardware_id: Option<String>,
+) -> LtsCapabilitiesSummary {
+    capabilities_with_details(
+        config,
+        hardware_id,
+        wire_protocol_snapshot().protocol,
+    )
+}
+
+fn capabilities_with_details(
+    config: &lqos_config::Config,
+    hardware_id: Option<String>,
+    wire_protocol: Option<u8>,
 ) -> LtsCapabilitiesSummary {
     let runtime = RUNTIME_LICENSE_STATE.lock();
     let configured_license_key = normalize_non_empty(config.long_term_stats.license_key.as_deref());
@@ -166,6 +184,7 @@ fn capabilities_with_hardware_id(
         can_submit_long_term_stats: can_collect_or_submit,
         mapped_circuit_limit,
         hardware_id,
+        wire_protocol,
     }
 }
 
@@ -296,8 +315,12 @@ fn can_receive_remote_commands(status: LtsStatus) -> bool {
 mod tests {
     use super::{
         LicenseAuthority, can_use_api_link, can_use_support_tickets, can_view_insight_ui,
-        capabilities_with_hardware_id, effective_license, lifts_mapped_circuit_cap,
-        mapped_circuit_limit, supports_long_term_stats,
+        capabilities_with_details, capabilities_with_hardware_id, effective_license,
+        fallback_capabilities, lifts_mapped_circuit_cap, mapped_circuit_limit,
+        supports_long_term_stats,
+    };
+    use crate::lts2_sys::control_channel::{
+        WireProtocolSnapshot, override_wire_protocol_snapshot_for_test,
     };
     use crate::lts2_sys::license_grant::LicenseGrant;
     use crate::lts2_sys::shared_types::LtsStatus;
@@ -430,6 +453,45 @@ mod tests {
             absent.get("hardware_id").is_some_and(|id| id.is_null()),
             "an absent fingerprint must still be a null hardware_id field, not a missing key"
         );
+    }
+
+    #[test]
+    fn capabilities_payload_carries_the_negotiated_wire_protocol() {
+        let config = lqos_config::Config::default();
+        for protocol in [None, Some(2), Some(3), Some(4)] {
+            let capabilities = capabilities_with_details(&config, None, protocol);
+            assert_eq!(capabilities.wire_protocol, protocol);
+        }
+        for protocol in [None, Some(2), Some(3)] {
+            let _guard = override_wire_protocol_snapshot_for_test(WireProtocolSnapshot { protocol });
+            for capabilities in [
+                capabilities_with_hardware_id(&config, None),
+                fallback_capabilities(None),
+            ] {
+                assert_eq!(capabilities.hardware_id, None);
+                assert_eq!(capabilities.wire_protocol, protocol);
+            }
+        }
+
+        let v3 = serde_json::to_value(capabilities_with_details(&config, None, Some(3)))
+            .expect("the capabilities payload should serialize for the bus");
+        assert_eq!(v3.get("wire_protocol").and_then(|value| value.as_u64()), Some(3));
+
+        let missing = serde_json::to_value(capabilities_with_details(&config, None, None))
+            .expect("the capabilities payload should serialize for the bus");
+        assert!(
+            missing.get("wire_protocol").is_some_and(|value| value.is_null()),
+            "an unnegotiated protocol is a null wire_protocol field, not a missing key"
+        );
+
+        let mut legacy = v3.clone();
+        legacy
+            .as_object_mut()
+            .expect("capabilities payload is an object")
+            .remove("wire_protocol");
+        let decoded: lqos_bus::LtsCapabilitiesSummary =
+            serde_json::from_value(legacy).expect("legacy payload without wire_protocol decodes");
+        assert_eq!(decoded.wire_protocol, None);
     }
 
     fn test_grant(status: LtsStatus, max_circuits: Option<u64>) -> LicenseGrant {

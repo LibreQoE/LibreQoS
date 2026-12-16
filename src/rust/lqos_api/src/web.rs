@@ -355,6 +355,16 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         urgent_list,
         urgent_clear,
         urgent_clear_all,
+        executive_summary,
+        executive_heatmap,
+        executive_leaderboard,
+        network_topology,
+        circuit_ancestors,
+        tree_circuits,
+        circuits_live,
+        circuit_activity,
+        virtual_lanes,
+        impact,
     ),
     components(
         schemas(CurrentThroughput),
@@ -389,6 +399,7 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         schemas(crate::api::CircuitQueueResponse),
         schemas(crate::api::CircuitQueueDirection),
         schemas(crate::api::CircuitQueueTin),
+        schemas(crate::api::CircuitQueueDiffservMode),
         schemas(crate::transit_types::CircuitRollupTransit),
         schemas(crate::transit_types::DownUpF32Transit),
         schemas(crate::transit_types::DownUpOptionalU64Transit),
@@ -457,6 +468,72 @@ async fn test_circuits_hook() -> axum::http::StatusCode {
         schemas(crate::api::LiveUpsertCircuitRequest),
         schemas(crate::api::LiveUpdateResponse),
         schemas(crate::api::LiveRemovedCountResponse),
+        // Executive dashboard types
+        schemas(ExecutiveSummary),
+        schemas(ExecutiveHeatmapPage),
+        schemas(ExecutiveLeaderboardPage),
+        schemas(ExecutiveHeatmapPageQuery),
+        schemas(ExecutiveLeaderboardPageQuery),
+        schemas(ExecutiveHeatmapQuery),
+        schemas(ExecutiveLeaderboardQuery),
+        schemas(ExecutiveMetric),
+        schemas(ExecutiveEntityKind),
+        schemas(ExecutiveHeatmapSort),
+        schemas(ExecutiveLeaderboardKind),
+        schemas(DashboardHeader),
+        schemas(HeatBlocks),
+        schemas(HeatRow),
+        schemas(HeatScalarBlocks),
+        schemas(HeatSplitBlocks),
+        schemas(HeatRttBlocks),
+        schemas(BoardRow),
+        schemas(TreeLocator),
+        // Topology, ancestors, tree-attached and live batch
+        schemas(TopologyPage),
+        schemas(TopologyNode),
+        schemas(TopologyPageQuery),
+        schemas(TopologyQuery),
+        schemas(CircuitAncestors),
+        schemas(SiteHop),
+        schemas(AttachedPage),
+        schemas(AttachedRow),
+        schemas(TreeCircuitsPageQuery),
+        schemas(TreeCircuitsQuery),
+        schemas(TreeCircuitSort),
+        schemas(LiveBatch),
+        schemas(LiveCircuitRow),
+        schemas(LiveRow),
+        schemas(CircuitsLiveQuery),
+        // Circuit activity
+        schemas(CircuitActivity),
+        schemas(CircuitActivityQuery),
+        schemas(CircuitActivityQueryEcho),
+        schemas(ActivityFlowRow),
+        schemas(ActivityAsnRow),
+        schemas(ActivityView),
+        schemas(FlowSort),
+        // Fleet: virtual lanes and impact
+        schemas(VirtualLanesReport),
+        schemas(VirtualLanesQuery),
+        schemas(VirtualLanesQueryEcho),
+        schemas(LaneRow),
+        schemas(SharedNodeRow),
+        schemas(LaneOverrideRow),
+        schemas(LaneImpact),
+        schemas(LaneHistoryPoint),
+        schemas(LaneSection),
+        schemas(ImpactReport),
+        schemas(ImpactQuery),
+        schemas(ImpactQueryEcho),
+        schemas(ImpactKpis),
+        schemas(ImpactTin),
+        schemas(ImpactQoo),
+        schemas(ImpactAttribution),
+        schemas(StormGuardLayer),
+        schemas(EthernetCapsLayer),
+        schemas(ImpactPeakComparison),
+        schemas(ImpactSubscriber),
+        schemas(ImpactHistoryPoint),
     ),
     modifiers(
         &KeyOnlyAuthDocumentation,
@@ -556,6 +633,31 @@ fn route_table() -> Router<Arc<api::ApiState>> {
         .route("/status_snapshot", axum::routing::get(status_snapshot))
         .route("/host_counts", axum::routing::get(host_counts))
         .route("/ap_polling", axum::routing::get(ap_polling))
+        .route(
+            "/executive/summary",
+            axum::routing::get(executive_summary),
+        )
+        .route(
+            "/executive/heatmap",
+            axum::routing::get(executive_heatmap),
+        )
+        .route(
+            "/executive/leaderboard",
+            axum::routing::get(executive_leaderboard),
+        )
+        .route("/network/topology", axum::routing::get(network_topology))
+        .route(
+            "/circuit/{circuit_id}/ancestors",
+            axum::routing::get(circuit_ancestors),
+        )
+        .route("/tree/circuits", axum::routing::get(tree_circuits))
+        .route("/circuits/live", axum::routing::get(circuits_live))
+        .route(
+            "/circuit/{circuit_id}/activity",
+            axum::routing::get(circuit_activity),
+        )
+        .route("/virtual_lanes", axum::routing::get(virtual_lanes))
+        .route("/impact", axum::routing::get(impact))
         .route(
             "/active_user_count/{seconds}",
             axum::routing::get(active_user_count),

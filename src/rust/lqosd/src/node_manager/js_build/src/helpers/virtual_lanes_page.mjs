@@ -262,11 +262,18 @@ export function extractUniqueParents(activeLanes) {
 /** Filters and sorts active lanes according to toolbar controls. */
 export function filterAndSortActiveLanes(activeLanes, filters = {}) {
     const search = String(filters.search || "").trim().toLowerCase();
+    const direction = String(filters.direction || "").trim();
     const state = String(filters.state || "").trim();
     const parent = String(filters.parent || "").trim();
     const sortBy = String(filters.sortBy || "saved_desc");
 
     const filtered = (activeLanes || []).filter((item) => {
+        if (direction) {
+            const itemDir = String(item?.direction || item?.lane?.direction || "download");
+            if (itemDir !== direction) {
+                return false;
+            }
+        }
         if (state && String(item?.lane?.state || "") !== state) {
             return false;
         }

@@ -458,6 +458,7 @@ pub struct DnsSummaryData {
 #[derive(Debug, Serialize)]
 pub struct AcmV2LaneSummaryRow {
     pub bridge_circuit_id: u64,
+    pub direction: lqos_bus::AcmDirection,
     pub circuit_id: String,
     pub circuit_name: String,
     pub parent_node: String,
@@ -474,6 +475,7 @@ pub struct AcmV2LaneSummaryRow {
 #[derive(Debug, Serialize)]
 pub struct AcmV2SharedNodeSummaryRow {
     pub node_id: u32,
+    pub direction: lqos_bus::AcmDirection,
     pub node_name: String,
     pub signals: u64,
 }

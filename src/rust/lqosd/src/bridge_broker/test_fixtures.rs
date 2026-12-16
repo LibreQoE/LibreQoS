@@ -48,7 +48,6 @@ pub(super) fn broker_state(
         backoff_until: None,
         report_reread_at: None,
         report_reread_due: false,
-        late_adopt: false,
         maintenance: lqos_config::MaintenanceWindowConfig::default(),
         maintenance_tz: None,
         maintenance_override_ops: None,

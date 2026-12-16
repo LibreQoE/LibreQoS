@@ -106,6 +106,18 @@ pub fn api_state() -> std::sync::Arc<lqos_api::api::ApiState> {
     api_state_from(ap_polling_stub, empty_identify_inventory)
 }
 
+/// [`api_state`] with the daemon's coverage readers under the test's control.
+///
+/// The daemon hands the mount one reader per coverage document; a contract test
+/// supplies its own so the documents are exercised without a bridge, a tracker
+/// or a rebuild, including the absent-reader arm a host without those sources
+/// takes.
+pub fn api_state_with_coverage(
+    coverage: lqos_api::api::CoverageReaders,
+) -> std::sync::Arc<lqos_api::api::ApiState> {
+    api_state_from_with_coverage(ap_polling_stub, empty_identify_inventory, coverage)
+}
+
 /// [`api_state`] with the AP-polling handle under the test's control.
 ///
 /// The daemon hands `/api/v3/ap_polling` one function that assembles its
@@ -133,6 +145,14 @@ fn api_state_from(
     ap_polling: fn() -> lqos_api::api::ApPollingResponse,
     inventory: fn() -> Result<lqos_api::api::IdentifyInventory, String>,
 ) -> std::sync::Arc<lqos_api::api::ApiState> {
+    api_state_from_with_coverage(ap_polling, inventory, Default::default())
+}
+
+fn api_state_from_with_coverage(
+    ap_polling: fn() -> lqos_api::api::ApPollingResponse,
+    inventory: fn() -> Result<lqos_api::api::IdentifyInventory, String>,
+    coverage: lqos_api::api::CoverageReaders,
+) -> std::sync::Arc<lqos_api::api::ApiState> {
     static TOPOLOGY: OnceLock<Option<lqos_api::api::CpuTopologySection>> = OnceLock::new();
     TOPOLOGY.get_or_init(|| {
         Some(lqos_api::api::CpuTopologySection::unavailable(
@@ -145,6 +165,7 @@ fn api_state_from(
         circuit_names,
         ap_polling,
         inventory,
+        coverage,
     )
 }
 

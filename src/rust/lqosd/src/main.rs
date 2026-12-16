@@ -25,6 +25,7 @@ pub mod netflow;
 mod network_devices_hooks;
 mod node_manager;
 mod outage_containment;
+mod peer_coordination;
 mod probe_provider;
 mod program_control;
 mod radius_accounting;
@@ -310,10 +311,31 @@ fn main() -> Result<()> {
     // The system-usage actor is started BEFORE the bridge analytics actor so
     // its sender can ride the LTS/Insight submission trigger (rev 828).
     let system_usage_tx = system_stats::start_system_stats()?;
+    // Peer coordination: build optional shared activity state BEFORE the
+    // broker starts so the broker can overlay peer caps. Disabled config or
+    // `queue_mode=observe` yields `None` (no activity view, peer map, listener,
+    // dialers, or sampling); the network tasks spawn inside the Tokio runtime
+    // below only when enabled and active.
+    let peer_coordination_runtime = match peer_coordination::runtime_from_optional_config(
+        &config.peer_coordination,
+        config.queues.queue_mode.is_observe(),
+    ) {
+        Ok(runtime) => runtime,
+        Err(err) => {
+            record_shaping_warning(
+                "Peer coordination configuration rejected",
+                format!("{err}"),
+            );
+            None
+        }
+    };
+    let peer_activity = peer_coordination_runtime
+        .as_ref()
+        .map(peer_coordination::PeerCoordinationRuntime::activity);
     // E1 (bridge broker): owns the bridge control seam — watches the
     // published dataplane transaction and emits semantic deltas.
     // Inert under queue_mode=observe.
-    bridge_broker::start_bridge_broker(&config);
+    bridge_broker::start_bridge_broker(&config, peer_activity);
     // E2 (stats + health): bridge analytics polling + the Supervisor
     // probe. Inert without [dataplane_bridge] / the analytics socket
     // env (kernel-dataplane installs untouched). The system-usage sender
@@ -400,6 +422,26 @@ fn main() -> Result<()> {
                 return;
             };
             tokio_runtime.block_on(async {
+                let _peer_coordination_tasks = match peer_coordination_runtime {
+                    Some(runtime) => match peer_coordination::spawn_tasks(runtime).await {
+                        Ok(tasks) => {
+                            info!(
+                                bind = %tasks.listener_addr(),
+                                "Peer coordination runtime started"
+                            );
+                            Some(tasks)
+                        }
+                        Err(err) => {
+                            record_shaping_failure(
+                                shaping_runtime::ShapingRuntimeState::Degraded,
+                                "Peer coordination runtime failed to start",
+                                format!("{err}"),
+                            );
+                            None
+                        }
+                    },
+                    None => None,
+                };
                 let probe_client =
                     lqos_probe::ProbeManager::spawn(lqos_probe::ProbeManagerConfig::default());
                 let probe_client_for_stormguard = probe_client.clone();
@@ -766,6 +808,24 @@ fn handle_bus_requests(requests: &[BusRequest], responses: &mut Vec<BusResponse>
                 }
                 BusResponse::Ack
             }
+            BusRequest::DeviceTelemetryBlob {
+                snapshot_id,
+                part,
+                total_parts,
+                blob,
+            } => {
+                if let Err(error) = crate::lts2_sys::device_telemetry::accept_device_telemetry_blob(
+                    *snapshot_id,
+                    *part,
+                    *total_parts,
+                    blob.clone(),
+                ) {
+                    warn!(
+                        "Rejected device telemetry blob snapshot={snapshot_id} part={part}: {error}"
+                    );
+                }
+                BusResponse::Ack
+            }
             BusRequest::GetStormguardStats => {
                 let cloned = {
                     let lock = STORMGUARD_STATS.lock();
@@ -1053,14 +1113,17 @@ fn handle_bus_requests(requests: &[BusRequest], responses: &mut Vec<BusResponse>
                     node_manager::local_api::local_api_keys::lock_config_update_blocking();
                 match lqos_config::load_config() {
                     Ok(current) => {
-                        let config = node_manager::local_api::local_api_keys::preserve_api_credentials(
-                            (**config).clone(),
-                            &current,
-                        );
+                        let config =
+                            node_manager::local_api::local_api_keys::preserve_server_owned_credentials(
+                                (**config).clone(),
+                                &current,
+                            );
                         update_lqosd_config_from_bus(&config)
                     }
                     Err(error) => {
-                        error!("Unable to load config while preserving local API keys: {error:?}");
+                        error!(
+                            "Unable to load config while preserving server-owned credentials: {error:?}"
+                        );
                         BusResponse::Fail(error.to_string())
                     }
                 }
@@ -1127,34 +1190,42 @@ fn circuit_capacity_data() -> Vec<lqos_bus::CircuitCapacityRow> {
     // are in the actor cache; the kernel tracker is never written post-K3.
     if crate::bridge_analytics::is_active() {
         let snapshot = crate::bridge_analytics::snapshot();
-        let catalog = lqos_network_devices::shaped_devices_catalog();
+        let catalog = lqos_network_devices::network_devices_catalog();
+        let caps = catalog.circuit_rate_caps_by_circuit_id();
         return snapshot
             .by_circuit_id
             .iter()
             .filter_map(|(circuit_id, row)| {
-                catalog
-                    .iter_devices()
+                let cap = caps.get(circuit_id)?;
+                let circuit_name = catalog
+                    .iter_all_devices()
                     .find(|device| device.circuit_id == *circuit_id)
-                    .map(|device| {
-                        // 3b (rev 861) demand-source sweep: capacity headroom
-                        // is read against the DELIVERED (shaped) rate.
-                        let down_mbps =
-                            (row.shaped_bytes_per_second.down as f64 * 8.0) / 1_000_000.0;
-                        let down = down_mbps / device.download_max_mbps as f64;
-                        let up_mbps =
-                            (row.shaped_bytes_per_second.up as f64 * 8.0) / 1_000_000.0;
-                        let up = up_mbps / device.upload_max_mbps as f64;
-                        lqos_bus::CircuitCapacityRow {
-                            circuit_name: device.circuit_name.clone(),
-                            circuit_id: circuit_id.clone(),
-                            capacity: [down, up],
-                            median_rtt: row
-                                .rtt_current_p50_nanos
-                                .down
-                                .map(|nanos| nanos as f32 / 1_000_000.0)
-                                .unwrap_or(0.0),
-                        }
-                    })
+                    .map(|device| device.circuit_name.clone())
+                    .unwrap_or_else(|| circuit_id.clone());
+                // 3b (rev 861) demand-source sweep: capacity headroom
+                // is read against the DELIVERED (shaped) rate.
+                let down_mbps = (row.shaped_bytes_per_second.down as f64 * 8.0) / 1_000_000.0;
+                let down = if cap.download_max_mbps > 0.0 {
+                    down_mbps / cap.download_max_mbps as f64
+                } else {
+                    0.0
+                };
+                let up_mbps = (row.shaped_bytes_per_second.up as f64 * 8.0) / 1_000_000.0;
+                let up = if cap.upload_max_mbps > 0.0 {
+                    up_mbps / cap.upload_max_mbps as f64
+                } else {
+                    0.0
+                };
+                Some(lqos_bus::CircuitCapacityRow {
+                    circuit_name,
+                    circuit_id: circuit_id.clone(),
+                    capacity: [down, up],
+                    median_rtt: row
+                        .rtt_current_p50_nanos
+                        .down
+                        .map(|nanos| nanos as f32 / 1_000_000.0)
+                        .unwrap_or(0.0),
+                })
             })
             .collect();
     }
@@ -1192,25 +1263,35 @@ fn circuit_capacity_data() -> Vec<lqos_bus::CircuitCapacityRow> {
         });
 
     let catalog = lqos_network_devices::shaped_devices_catalog();
+    let caps = catalog.circuit_rate_caps_by_circuit_id();
     circuits
         .iter()
         .filter_map(|(circuit_id, accumulator)| {
-            catalog
+            let cap = caps.get(circuit_id)?;
+            let circuit_name = catalog
                 .iter_devices()
                 .find(|sd| sd.circuit_id == *circuit_id)
-                .map(|device| {
-                    let down_mbps = (accumulator.bytes.down as f64 * 8.0) / 1_000_000.0;
-                    let down = down_mbps / device.download_max_mbps as f64;
-                    let up_mbps = (accumulator.bytes.up as f64 * 8.0) / 1_000_000.0;
-                    let up = up_mbps / device.upload_max_mbps as f64;
+                .map(|device| device.circuit_name.clone())
+                .unwrap_or_else(|| circuit_id.clone());
+            let down_mbps = (accumulator.bytes.down as f64 * 8.0) / 1_000_000.0;
+            let down = if cap.download_max_mbps > 0.0 {
+                down_mbps / cap.download_max_mbps as f64
+            } else {
+                0.0
+            };
+            let up_mbps = (accumulator.bytes.up as f64 * 8.0) / 1_000_000.0;
+            let up = if cap.upload_max_mbps > 0.0 {
+                up_mbps / cap.upload_max_mbps as f64
+            } else {
+                0.0
+            };
 
-                    lqos_bus::CircuitCapacityRow {
-                        circuit_name: device.circuit_name.clone(),
-                        circuit_id: circuit_id.clone(),
-                        capacity: [down, up],
-                        median_rtt: accumulator.median_rtt,
-                    }
-                })
+            Some(lqos_bus::CircuitCapacityRow {
+                circuit_name,
+                circuit_id: circuit_id.clone(),
+                capacity: [down, up],
+                median_rtt: accumulator.median_rtt,
+            })
         })
         .collect()
 }
@@ -1459,7 +1540,7 @@ mod tests {
         let mq = include_str!("lts2_sys/lts2_client/ingestor/message_queue.rs");
         let ing = include_str!("lts2_sys/lts2_client/ingestor.rs");
         let ba = include_str!("bridge_analytics/mod.rs");
-        assert_eq!(mq.matches(T).count(), 4, "message_queue.rs");
+        assert_eq!(mq.matches(T).count(), 5, "message_queue.rs");
         assert_eq!(ing.matches(T).count(), 1, "ingestor.rs");
         assert_eq!(ba.matches(T).count(), 1, "bridge_analytics/mod.rs");
     }

@@ -8,6 +8,7 @@
 use super::circuit_qoo::CircuitQooSnapshot;
 use super::{
     AcmV2ResolvedSnapshot, BridgeStatsSnapshot, VirtualLanesTrackerSnapshot,
+    representative_sojourn_us,
 };
 use analytics_ipc::{AcmClassification, QdiscDetailRow};
 use fxhash::FxHashMap;
@@ -319,7 +320,7 @@ pub(crate) struct ImpactTracker {
     started_unix_secs: Option<u64>,
     last_unix_secs: u64,
     prev_by_circuit: HashMap<String, PrevCircuitCounters>,
-    prev_by_vl: HashMap<(String, u64), PrevVlCounters>,
+    prev_by_vl: HashMap<crate::bridge_analytics::virtual_lanes_tracker::VirtualLaneKey, PrevVlCounters>,
     aqm_minutes: VecDeque<AqmMinuteTotals>,
     cake_paced_24h: HashMap<String, u64>,
     busy_circuits_24h: HashMap<String, BusyCircuitStats>,
@@ -359,22 +360,6 @@ fn percentile_f32(samples: &[f32], pct: usize) -> f32 {
     sorted.sort_by(|a, b| a.total_cmp(b));
     let idx = ((sorted.len().saturating_sub(1)) * pct) / 100;
     sorted[idx]
-}
-
-/// `cake_core` reports per-tin `sojourn_p99_ns` as the upper edge of a coarse
-/// power-of-2 bucket (`2^n ns` for `n >= 21`, i.e. `2.097 ms`, `4.194 ms`, ...,
-/// `268.435 ms`). Taking the bucket midpoint (`0.75 * upper`) removes the up-to-2x
-/// upper-edge inflation while leaving exact/non-power-of-2 readings untouched.
-fn dequantize_log2_sojourn_us(raw_ns: u64) -> u32 {
-    if raw_ns == 0 {
-        return 0;
-    }
-    let adjusted_ns = if raw_ns >= (1u64 << 21) && raw_ns.is_power_of_two() {
-        (raw_ns / 4).saturating_mul(3)
-    } else {
-        raw_ns
-    };
-    (adjusted_ns / 1_000).min(u64::from(u32::MAX)) as u32
 }
 
 fn delta_counter(cur: u64, prev: u64) -> u64 {
@@ -566,18 +551,20 @@ impl ImpactTracker {
             saved_us: u32,
             before_delta_us: u32,
             after_delta_us: u32,
-            achieved_bps: u64,
+            achieved_down_bps: u64,
+            achieved_up_bps: u64,
             aqm_marks_delta: u64,
             aqm_drops_delta: u64,
         }
         let mut vl_by_circuit: FxHashMap<&str, VlCircuitInfo> = FxHashMap::default();
-        let mut seen_vl_keys: HashSet<(String, u64)> = HashSet::new();
+        let mut seen_vl_keys: HashSet<crate::bridge_analytics::virtual_lanes_tracker::VirtualLaneKey> =
+            HashSet::new();
         let vl_total_now = input
             .acm_v2_snapshot
             .map_or(0, |s| s.active_lanes.len() as u32);
         if let Some(acm_snap) = input.acm_v2_snapshot {
             for lane in &acm_snap.active_lanes {
-                let key = (lane.circuit_id.clone(), lane.lane.lane_epoch);
+                let key = (lane.circuit_id.clone(), lane.direction, lane.lane.lane_epoch);
                 seen_vl_keys.insert(key.clone());
                 let (vl_marks_d, vl_drops_d) = match self.prev_by_vl.get_mut(&key) {
                     Some(prev) => {
@@ -615,7 +602,16 @@ impl ImpactTracker {
                     entry.before_delta_us = peak;
                     entry.after_delta_us = after;
                 }
-                entry.achieved_bps = entry.achieved_bps.saturating_add(lane.lane.achieved_bps);
+                match lane.direction {
+                    lqos_bus::AcmDirection::Download => {
+                        entry.achieved_down_bps =
+                            entry.achieved_down_bps.saturating_add(lane.lane.achieved_bps);
+                    }
+                    lqos_bus::AcmDirection::Upload => {
+                        entry.achieved_up_bps =
+                            entry.achieved_up_bps.saturating_add(lane.lane.achieved_bps);
+                    }
+                }
                 entry.aqm_marks_delta = entry.aqm_marks_delta.saturating_add(vl_marks_d);
                 entry.aqm_drops_delta = entry.aqm_drops_delta.saturating_add(vl_drops_d);
             }
@@ -668,7 +664,7 @@ impl ImpactTracker {
                         cur_tin_backlog[wire_idx].saturating_add(tin.backlog_bytes);
                     tin_backlog[wire_idx] =
                         tin_backlog[wire_idx].saturating_add(tin.backlog_bytes);
-                    let soj_us = dequantize_log2_sojourn_us(tin.sojourn_p99_ns);
+                    let soj_us = representative_sojourn_us(tin.sojourn_p99_ns);
                     cur_tin_max_soj[wire_idx] = cur_tin_max_soj[wire_idx].max(soj_us);
                 }
             }
@@ -1004,7 +1000,7 @@ impl ImpactTracker {
                     !input
                         .vl_tracker
                         .attention_reason_by_key
-                        .contains_key(&(lane.circuit_id.clone(), lane.lane.lane_epoch))
+                        .contains_key(&(lane.circuit_id.clone(), lane.direction, lane.lane.lane_epoch))
                 })
                 .count() as u32
         });
@@ -1027,11 +1023,16 @@ impl ImpactTracker {
             let meta = input.circuit_meta.get(ct.circuit_id);
             let eth_capped = meta.is_some_and(|m| m.ethernet_capped);
             let live_row = input.bridge_snapshot.by_circuit_id.get(ct.circuit_id);
-            let vl_achieved_bps = vl_info.map_or(0, |v| v.achieved_bps);
+            let vl_achieved_down_bps = vl_info.map_or(0, |v| v.achieved_down_bps);
+            let vl_achieved_up_bps = vl_info.map_or(0, |v| v.achieved_up_bps);
             let down_bps = live_row
                 .map(|r| r.bytes_per_second.get_down().saturating_mul(8))
                 .unwrap_or(0)
-                .max(vl_achieved_bps);
+                .max(vl_achieved_down_bps);
+            let up_bps = live_row
+                .map(|r| r.bytes_per_second.get_up().saturating_mul(8))
+                .unwrap_or(0)
+                .max(vl_achieved_up_bps);
             let plan_down_bps = meta.map(|m| m.plan_down_bps).unwrap_or(0);
             let is_active_help =
                 vl_active || ct.ecn_delta > 0 || ct.codel_delta > 0 || (eth_capped && down_bps > 0);
@@ -1041,6 +1042,7 @@ impl ImpactTracker {
             // De-rank idle/trickle circuits (< 500 Kbps with zero active AQM pacing)
             // below actively flowing circuits so live protection wins lead the table.
             let is_actively_flowing = down_bps >= ACTIVE_FLOW_MIN_BPS
+                || up_bps >= ACTIVE_FLOW_MIN_BPS
                 || ct.ecn_delta > 0
                 || ct.codel_delta > 0
                 || vl_aqm_total > 0;
@@ -1252,10 +1254,10 @@ mod tests {
             download: QdiscDirectionRow {
                 // Wire order: [0]=Best Effort, [1]=Bulk, [2]=Video, [3]=Voice
                 tins: vec![
-                    QdiscTinRow { sent_bytes: be_bytes, backlog_bytes: 2_000, sojourn_p99_ns: 3_000_000 },
-                    QdiscTinRow { sent_bytes: bulk_bytes, backlog_bytes: 8_000, sojourn_p99_ns: bulk_soj_ns },
-                    QdiscTinRow { sent_bytes: video_bytes, backlog_bytes: 500, sojourn_p99_ns: 1_500_000 },
-                    QdiscTinRow { sent_bytes: voice_bytes, backlog_bytes: 0, sojourn_p99_ns: voice_soj_ns },
+                    QdiscTinRow { tin: 0, sent_bytes: be_bytes, backlog_bytes: 2_000, sojourn_p99_ns: 3_000_000, ..Default::default() },
+                    QdiscTinRow { tin: 1, sent_bytes: bulk_bytes, backlog_bytes: 8_000, sojourn_p99_ns: bulk_soj_ns, ..Default::default() },
+                    QdiscTinRow { tin: 2, sent_bytes: video_bytes, backlog_bytes: 500, sojourn_p99_ns: 1_500_000, ..Default::default() },
+                    QdiscTinRow { tin: 3, sent_bytes: voice_bytes, backlog_bytes: 0, sojourn_p99_ns: voice_soj_ns, ..Default::default() },
                 ],
                 drop_pkts: drops,
                 drop_pkts_queue_full: overflow,
@@ -1412,6 +1414,7 @@ mod tests {
             active_lanes: vec![
                 AcmV2ResolvedLane {
                     bridge_circuit_id: 1,
+                    direction: lqos_bus::AcmDirection::Download,
                     circuit_id: "c-healthy".to_string(),
                     circuit_name: "Healthy Home".to_string(),
                     parent_node: "AP-1".to_string(),
@@ -1428,6 +1431,7 @@ mod tests {
                 },
                 AcmV2ResolvedLane {
                     bridge_circuit_id: 2,
+                    direction: lqos_bus::AcmDirection::Download,
                     circuit_id: "c-flagged".to_string(),
                     circuit_name: "Distressed NAT".to_string(),
                     parent_node: "AP-1".to_string(),
@@ -1447,10 +1451,19 @@ mod tests {
             ..Default::default()
         };
         let mut entry_peaks = HashMap::new();
-        entry_peaks.insert(("c-healthy".to_string(), 10), 100_000);
-        entry_peaks.insert(("c-flagged".to_string(), 20), 120_000);
+        entry_peaks.insert(
+            ("c-healthy".to_string(), lqos_bus::AcmDirection::Download, 10),
+            100_000,
+        );
+        entry_peaks.insert(
+            ("c-flagged".to_string(), lqos_bus::AcmDirection::Download, 20),
+            120_000,
+        );
         let mut attn = HashMap::new();
-        attn.insert(("c-flagged".to_string(), 20), "overflow_drops".to_string());
+        attn.insert(
+            ("c-flagged".to_string(), lqos_bus::AcmDirection::Download, 20),
+            "overflow_drops".to_string(),
+        );
         let vl = VirtualLanesTrackerSnapshot {
             entry_peak_by_key: entry_peaks,
             active_secs_by_key: HashMap::new(),
@@ -1484,14 +1497,16 @@ mod tests {
     }
 
     #[test]
-    fn dequantize_log2_sojourn_removes_upper_edge_bias_and_keeps_exact_values() {
-        assert_eq!(dequantize_log2_sojourn_us(0), 0);
-        // Exact power-of-2 log2 histogram edges (>= 2^21 ns) map to 0.75 * upper (midpoint).
-        assert_eq!(dequantize_log2_sojourn_us(1 << 25), 25_165); // 33.55 ms -> 25.17 ms
-        assert_eq!(dequantize_log2_sojourn_us(1 << 28), 201_326); // 268.4 ms -> 201.3 ms
-        // Exact non-power-of-2 durations pass through unchanged.
-        assert_eq!(dequantize_log2_sojourn_us(800_000), 800);
-        assert_eq!(dequantize_log2_sojourn_us(11_000_000), 11_000);
+    fn representative_sojourn_removes_all_bucket_edge_bias_but_keeps_exact_values() {
+        assert_eq!(representative_sojourn_us(0), 0);
+        // Every cake histogram upper edge (2^(bin+1)-1), including small bins,
+        // maps to the 0.75 * upper representative estimate.
+        assert_eq!(representative_sojourn_us(131_071), 98); // 131071 ns edge -> 98 us
+        assert_eq!(representative_sojourn_us((1 << 25) - 1), 25_165);
+        assert_eq!(representative_sojourn_us((1 << 28) - 1), 201_326);
+        // Exact/non-edge durations pass through unchanged.
+        assert_eq!(representative_sojourn_us(800_000), 800);
+        assert_eq!(representative_sojourn_us(11_000_000), 11_000);
     }
 
     #[test]
@@ -1546,6 +1561,7 @@ mod tests {
             active_lanes: vec![
                 AcmV2ResolvedLane {
                     bridge_circuit_id: 1,
+                    direction: lqos_bus::AcmDirection::Download,
                     circuit_id: "c-idle".to_string(),
                     circuit_name: "Idle Trickle".to_string(),
                     parent_node: "AP-1".to_string(),
@@ -1560,6 +1576,7 @@ mod tests {
                 },
                 AcmV2ResolvedLane {
                     bridge_circuit_id: 2,
+                    direction: lqos_bus::AcmDirection::Download,
                     circuit_id: "c-busy".to_string(),
                     circuit_name: "Active Streamer".to_string(),
                     parent_node: "AP-1".to_string(),
@@ -1578,8 +1595,14 @@ mod tests {
             ..Default::default()
         };
         let mut entry_peaks = HashMap::new();
-        entry_peaks.insert(("c-idle".to_string(), 1), 300_000);
-        entry_peaks.insert(("c-busy".to_string(), 2), 112_000);
+        entry_peaks.insert(
+            ("c-idle".to_string(), lqos_bus::AcmDirection::Download, 1),
+            300_000,
+        );
+        entry_peaks.insert(
+            ("c-busy".to_string(), lqos_bus::AcmDirection::Download, 2),
+            112_000,
+        );
         let vl = VirtualLanesTrackerSnapshot {
             entry_peak_by_key: entry_peaks,
             ..Default::default()
@@ -1666,6 +1689,7 @@ mod tests {
             enabled: true,
             active_lanes: vec![AcmV2ResolvedLane {
                 bridge_circuit_id: 10,
+                direction: lqos_bus::AcmDirection::Download,
                 circuit_id: "c-vl".to_string(),
                 circuit_name: "Active VL Subscriber".to_string(),
                 parent_node: "AP-1".to_string(),
@@ -1682,7 +1706,10 @@ mod tests {
             ..Default::default()
         };
         let mut entry_peaks = HashMap::new();
-        entry_peaks.insert(("c-vl".to_string(), 5), 240_000);
+        entry_peaks.insert(
+            ("c-vl".to_string(), lqos_bus::AcmDirection::Download, 5),
+            240_000,
+        );
         let vl = VirtualLanesTrackerSnapshot {
             entry_peak_by_key: entry_peaks,
             ..Default::default()

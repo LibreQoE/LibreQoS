@@ -340,6 +340,15 @@ pub struct Config {
     )]
     pub ap_polling: super::ap_polling::ApPollingConfig,
 
+    /// Peer coordination configuration (`[peer_coordination]`). Optional; a
+    /// config without the section is the disabled default and is not
+    /// serialized.
+    #[serde(
+        default,
+        skip_serializing_if = "super::peer_coordination::PeerCoordinationConfig::is_default"
+    )]
+    pub peer_coordination: super::peer_coordination::PeerCoordinationConfig,
+
     /// Dedicated Mikrotik IPv6 enrichment secrets/config path.
     #[serde(default)]
     pub mikrotik_ipv6: super::mikrotik_ipv6::MikrotikIpv6Config,
@@ -352,6 +361,10 @@ pub struct Config {
     /// Netzur Integration configuration. Optional so older configs without this
     /// section still deserialize cleanly.
     pub netzur_integration: Option<super::netzur_integration::NetzurIntegration>,
+
+    /// ISPBox Integration configuration. Optional so older configs without this
+    /// section still deserialize cleanly.
+    pub ispbox_integration: Option<super::ispbox_integration::IspboxIntegration>,
 
     /// VISP Integration configuration. Optional so older configs without this
     /// section still deserialize cleanly.
@@ -495,6 +508,10 @@ impl Config {
             integration.enable_netzur = selected == Some(TopologySource::Netzur);
         }
 
+        if let Some(integration) = self.ispbox_integration.as_mut() {
+            integration.enable_ispbox = selected == Some(TopologySource::Ispbox);
+        }
+
         if let Some(integration) = self.visp_integration.as_mut() {
             integration.enable_visp = selected == Some(TopologySource::Visp);
         }
@@ -597,6 +614,7 @@ impl Config {
         }
         self.maintenance_window.validate()?;
         self.ap_polling.validate()?;
+        self.peer_coordination.validate()?;
         self.check_blocked_prefixes()?;
         if let Some(flows) = &self.flows {
             flows.validate()?;
@@ -786,9 +804,11 @@ impl Default for Config {
             topology_source_runtime: super::topology::TopologySourceRuntime::default(),
             maintenance_window: super::maintenance_window::MaintenanceWindowConfig::default(),
             ap_polling: super::ap_polling::ApPollingConfig::default(),
+            peer_coordination: super::peer_coordination::PeerCoordinationConfig::default(),
             mikrotik_ipv6: super::mikrotik_ipv6::MikrotikIpv6Config::default(),
             splynx_integration: super::splynx_integration::SplynxIntegration::default(),
             netzur_integration: Some(super::netzur_integration::NetzurIntegration::default()),
+            ispbox_integration: None,
             visp_integration: Some(super::visp_integration::VispIntegration::default()),
             uisp_integration: super::uisp_integration::UispIntegration::default(),
             powercode_integration: super::powercode_integration::PowercodeIntegration::default(),
@@ -1347,6 +1367,7 @@ mod test {
         assert!(!config.powercode_integration.enable_powercode);
         assert!(!config.sonar_integration.enable_sonar);
         assert!(!config.netzur_integration.as_ref().unwrap().enable_netzur);
+        assert!(!config.ispbox_integration.as_ref().unwrap().enable_ispbox);
         assert!(!config.visp_integration.as_ref().unwrap().enable_visp);
     }
 
@@ -1355,17 +1376,20 @@ mod test {
         let mut config = Config::load_from_string(include_str!("example.toml"))
             .expect("Cannot read example toml file");
         config.netzur_integration = None;
+        config.ispbox_integration = None;
         config.visp_integration = None;
         config.wispgate_integration = None;
 
         for source in [
             TopologySource::Netzur,
+            TopologySource::Ispbox,
             TopologySource::Visp,
             TopologySource::Wispgate,
         ] {
             config.topology.source = Some(source);
             config.normalize_topology_source_flags();
             assert!(config.netzur_integration.is_none(), "{source:?}");
+            assert!(config.ispbox_integration.is_none(), "{source:?}");
             assert!(config.visp_integration.is_none(), "{source:?}");
             assert!(config.wispgate_integration.is_none(), "{source:?}");
         }
@@ -1617,6 +1641,7 @@ mod test {
                 "splynx_integration",
                 "spylnx_integration",
                 "netzur_integration",
+                "ispbox_integration",
                 "visp_integration",
                 "uisp_integration",
                 "powercode_integration",

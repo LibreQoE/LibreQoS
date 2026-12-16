@@ -106,7 +106,7 @@ multi-cable, NUMA, dimensionamiento de workers y LACP/BFD.
 | `[radius_accounting]` / `[dynamic_circuits]` | `radius_accounting.rs`, `dynamic_circuits.rs` | Receptor de contabilidad RADIUS y circuitos dinámicos. Véase [RADIUS](radius-es.md). |
 | `[stormguard]` | `stormguard.rs` | Controlador de capacidad adaptativa dentro de `lqosd` (`enabled = false`, `dry_run = true` por defecto). |
 | `[topology]` | `topology.rs` | Fuente activa de topología (`ShapedDevices`, `LibreQoS network` o integración CRM). |
-| `[integration_common]` + bloques CRM | `integration_common.rs`, `*_integration.rs` | Intervalo común (`queue_refresh_interval_mins`) y ajustes de UISP/Splynx/Sonar/Powercode/VISP/Netzur/WISPGate. Véase [Integraciones](integrations-es.md). |
+| `[integration_common]` + bloques CRM | `integration_common.rs`, `*_integration.rs` | Intervalo común (`queue_refresh_interval_mins`) y ajustes de UISP/Splynx/Sonar/Powercode/VISP/Netzur/ISPBox/WISPGate. Véase [Integraciones](integrations-es.md). |
 | `[maintenance_window]` / `[ap_polling]` / `[mikrotik_ipv6]` | `maintenance_window.rs`, `ap_polling.rs`, `mikrotik_ipv6.rs` | Ventanas de mantenimiento, sondeo SNMP de APs y sincronización IPv6 MikroTik. |
 | `[tuning]` | `tuning.rs` | Ajustes de NIC Linux — **aplican únicamente a la NIC de gestión**, no a los puertos DPDK. |
 

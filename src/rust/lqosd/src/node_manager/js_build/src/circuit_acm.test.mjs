@@ -288,3 +288,49 @@ test("renderer builds ISP-friendly lanes table and per-lane flow/ASN breakdown w
     const flowsTable = doc.elements.get("acmLaneFlowsWrap").children[1].children[0];
     assert.equal(flowsTable.children[1].children.length, 2);
 });
+
+test("renderer displays both download and upload virtual lane cards when active simultaneously", () => {
+    const doc = fakeDoc();
+    const row = acmFixture();
+    row.virtual_lane = {
+        direction: "download",
+        lane_epoch: 2,
+        state: "hold",
+        lane_rate_bps: 34_200_000,
+        plan_rate_bps: 500_000_000,
+        achieved_bps: 33_100_000,
+        base_rtt_us: 12_000,
+        delta_rtt_us: 14_000,
+        member_flows: 1,
+        member_ipv6_hosts: 0,
+        queued_pkts: 2,
+        aqm_marks: 5,
+        aqm_drops: 2,
+        overflow_drops: 0,
+        deq_bytes: 2_000_000,
+        drain_pulses: 1,
+        probe_steps: 3,
+    };
+    row.virtual_lane_upload = {
+        ...row.virtual_lane,
+        direction: "upload",
+        lane_epoch: 3,
+        lane_rate_bps: 12_000_000,
+        plan_rate_bps: 100_000_000,
+        achieved_bps: 11_500_000,
+    };
+    renderAcmPanel(row, doc, translate, {
+        effectiveEnabled: true,
+        planDownBps: 500_000_000,
+        planUpBps: 100_000_000,
+        deliveredDownBps: 36_000_000,
+        deliveredUpBps: 12_000_000,
+        subscriberRttUs: 15_000,
+        laneFilter: "all",
+        onSelectLaneFilter: () => {},
+        laneFlows: [],
+    });
+    const sankeyGrid = doc.elements.get("acmVirtualLane").children[0].children[0];
+    // Plan Lane + Download Virtual Lane + Upload Virtual Lane = 3 cards
+    assert.equal(sankeyGrid.children[1].children.length, 3);
+});

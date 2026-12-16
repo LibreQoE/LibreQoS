@@ -8,22 +8,27 @@ mod ap_polling;
 mod asn_top;
 mod circuit_queue;
 mod circuit_rollups;
+mod circuit_activity;
 mod circuit_stats;
 mod circuits_at_capacity;
 mod circuits_high_retransmits;
 mod combined_status;
 mod counts;
+mod coverage;
 mod cpu_workers;
 mod current_throughput;
 mod ethernet_caps;
+mod executive;
 mod flow_explorer;
 mod flows;
 mod health_check;
 mod host_counters;
 mod host_counts;
 mod identify;
+mod impact;
 mod lqosd_control;
 mod missing_users;
+mod network_coverage;
 mod network_map;
 mod node_manager_extras;
 mod ping_circuit;
@@ -43,6 +48,7 @@ mod tree_nodes_at_capacity;
 mod tree_nodes_high_retransmits;
 mod tree_summary;
 mod unknown_ips; // Re-enabled: endpoint and bus support available
+mod virtual_lanes;
 pub(crate) mod version;
 // ticket_suggestion removed with chatbot
 mod configuration;
@@ -55,6 +61,7 @@ pub use active_users::*;
 pub use ap_polling::*;
 pub use asn_top::*;
 pub use circuit_queue::*;
+pub use circuit_activity::*;
 pub use circuit_rollups::*;
 pub use circuit_stats::*;
 pub use circuits_at_capacity::*;
@@ -62,17 +69,21 @@ pub use circuits_high_retransmits::*;
 pub use combined_status::*;
 pub use configuration::*;
 pub use counts::*;
+pub use coverage::*;
 pub use cpu_workers::*;
 pub use current_throughput::*;
 pub use ethernet_caps::*;
+pub use executive::*;
 pub use flow_explorer::*;
 pub use flows::*;
 pub use health_check::*;
 pub use host_counters::*;
 pub use host_counts::*;
 pub use identify::*;
+pub use impact::*;
 pub use lqosd_control::*;
 pub use missing_users::*;
+pub use network_coverage::*;
 pub use network_json::*;
 pub use network_map::*;
 pub use node_manager_extras::*;
@@ -95,6 +106,7 @@ pub use tree_nodes_at_capacity::*;
 pub use tree_nodes_high_retransmits::*;
 pub use tree_summary::*;
 pub use unknown_ips::*;
+pub use virtual_lanes::*;
 pub(crate) use version::test_hooks_enabled;
 pub use version::*;
 pub use warnings::*;
@@ -127,6 +139,9 @@ pub struct ApiState {
     /// on a runtime worker. A handle that is cheap in memory but slow on disk is
     /// the one exception this state makes to "handles, not work".
     identify_inventory: fn() -> Result<IdentifyInventory, String>,
+    /// The daemon's readers for the coverage documents (parent ids and the
+    /// executive dashboards). Absent readers answer `unavailable`, never zeros.
+    coverage: CoverageReaders,
 }
 
 impl ApiState {
@@ -137,6 +152,7 @@ impl ApiState {
         circuit_names: fn() -> HashMap<String, String>,
         ap_polling: fn() -> ApPollingResponse,
         identify_inventory: fn() -> Result<IdentifyInventory, String>,
+        coverage: CoverageReaders,
     ) -> Arc<Self> {
         Arc::new(Self {
             cpu_topology,
@@ -144,6 +160,7 @@ impl ApiState {
             circuit_names,
             ap_polling,
             identify_inventory,
+            coverage,
         })
     }
 
@@ -177,5 +194,20 @@ impl ApiState {
     /// async.
     pub fn identify_inventory(&self) -> Result<IdentifyInventory, String> {
         (self.identify_inventory)()
+    }
+
+    /// The daemon's coverage readers, as one value.
+    ///
+    /// A handler reads the reader it needs from here and calls it on the
+    /// blocking pool; a `None` reader is an honest "no source", never an empty
+    /// answer.
+    pub fn coverage(&self) -> CoverageReaders {
+        self.coverage
+    }
+
+    /// The effective logical parent node id for a circuit, or `None` when the
+    /// daemon has not resolved one.
+    pub fn parent_node_id(&self, circuit_id: &str) -> Option<String> {
+        (self.coverage.parent_node_id?)(circuit_id)
     }
 }

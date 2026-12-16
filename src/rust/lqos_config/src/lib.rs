@@ -60,8 +60,9 @@ pub use dynamic_circuits::{
 pub use etc::{
     ApPollingConfig, ApPollingMode, BlockedPrefix, BridgeConfig, BridgeWireConfig, Config, DEFAULT_ANALYTICS_SOCKET, DEFAULT_CONFIG_PATH,
     DataplaneBridgeConfig, DynamicCircuitRangeRule, DynamicCircuitsConfig, LocalApiKeyConfig, MAX_BRIDGE_WIRES,
-    MAX_LOCAL_API_KEYS, MaintenanceWindowConfig, MikrotikIpv6Config, PowerConfig, PowerProfile,
-    QueueMode, RadiusAccountingClient, RadiusAccountingConfig, RadiusClientSource,
+    MAX_LOCAL_API_KEYS, MaintenanceWindowConfig, MikrotikIpv6Config, PeerCoordinationConfig,
+    PowerConfig, PowerProfile, QueueMode, RadiusAccountingClient, RadiusAccountingConfig,
+    RadiusClientSource,
     RadiusDynamicCircuitApplicationConfig, RadiusFallbackSpeedProfile, RadiusSharedSecretSource,
     RateProfileValidationError, RttThresholds, SingleInterfaceConfig, SslConfig, StormguardConfig,
     StormguardStrategy, TopologyConfig, TopologySource, TopologySourceConflict,

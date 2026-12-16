@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "LibreQoS API",
-    "description": "LibreQoS node API. Every request carries an API key in the `x-bearer` header; the node manager creates and revokes keys under [Local API Keys](/config_lts.html).\n\n## Model Context Protocol (MCP)\n\nThis node also serves a read-only [Model Context Protocol](https://modelcontextprotocol.io/) server, on the same listener as this API. It exposes the node's current measurements as tools a client can call; nothing here writes, reloads or changes shaping.\n\n- **Endpoint:** `/api/v3/mcp` — streamable HTTP (`POST` for messages, `GET` for the server stream, `DELETE` to end a session).\n- **Local API key:** send a key from Local API Keys as `x-bearer: <key>` or `Authorization: Bearer <key>`.\n- **OAuth:** when the node's `lqos.conf` carries `[mcp_oauth]`, a client can authorize instead. Protected-resource metadata is at `/.well-known/oauth-protected-resource/api/v3/mcp`; the only scope is `libreqos.read`; the browser signs in with one of the node's own web accounts. Access tokens live in the daemon's memory, so a restart requires authorizing again.\n\nThe server sends these instructions from `initialize`:\n\n> LibreQoS reports network performance now and in the very recent past. These tools are read-only. Use identify to resolve ambiguous circuit or site names, and ask the user when multiple candidates remain. Long-term trends and historical analysis belong to Insight. Missing or unavailable measurements do not mean zero.\n\nEvery tool is read-only. They report what the node measures **now and in the very recent past**; long-term trends and historical analysis belong to Insight. A measurement the node cannot produce is an error, never a zero.\n\n| Tool | Purpose |\n|---|---|\n| `libreqos_identify` | Resolve a circuit id, a site id or name, or an IP address to ranked candidates. |\n| `libreqos_status` | Health, throughput, system and active-user snapshot. |\n| `libreqos_throughput` | Current bits and packets per second, down and up. |\n| `libreqos_circuit` | Current metrics for one circuit by circuit id. |\n| `libreqos_site` | Current network-map entries for one site or node by name. |\n| `libreqos_network_map` | The full current network map with its live rates. |\n| `libreqos_rtt_histogram` | RTT histogram of very recent circuit measurements. |\n| `libreqos_retransmits` | Aggregate TCP retransmit summary and packet counts. |\n| `libreqos_ethernet_caps` | Circuits and topology nodes whose Ethernet speed caps their shaped rate. |\n",
+    "description": "LibreQoS node API. Every request carries an API key in the `x-bearer` header; the node manager creates and revokes keys under [Local API Keys](/config_lts.html).\n\n## Model Context Protocol (MCP)\n\nThis node also serves a [Model Context Protocol](https://modelcontextprotocol.io/) server, on the same listener as this API. It exposes the node's current measurements as tools a client can call, plus one tool that sends a user-directed anonymous suggestion; nothing here writes, reloads or changes this node's shaping or account data.\n\n- **Endpoint:** `/api/v3/mcp` — streamable HTTP (`POST` for messages, `GET` for the server stream, `DELETE` to end a session).\n- **Local API key:** send a key from Local API Keys as `x-bearer: <key>` or `Authorization: Bearer <key>`.\n- **OAuth:** when the node's `lqos.conf` carries `[mcp_oauth]`, a client can authorize instead. Protected-resource metadata is at `/.well-known/oauth-protected-resource/api/v3/mcp`; the only scope is `libreqos.read`; the browser signs in with one of the node's own web accounts. Access tokens live in the daemon's memory, so a restart requires authorizing again.\n\nThe server sends these instructions from `initialize`:\n\n> LibreQoS reports network performance now and in the very recent past. Its measurement tools are read-only; libreqos_submit_suggestion sends a user-directed anonymous suggestion to the Insight team and reads or writes no account data. Use identify to resolve ambiguous circuit or site names, and ask the user when multiple candidates remain. Long-term trends and historical analysis belong to Insight. Missing or unavailable measurements do not mean zero.\n\nEvery measurement tool is read-only. They report what the node measures **now and in the very recent past**; long-term trends and historical analysis belong to Insight. A measurement the node cannot produce is an error, never a zero. The one non-measurement tool, `libreqos_submit_suggestion`, sends a user-directed anonymous suggestion and reads or writes no account data.\n\n| Tool | Purpose |\n|---|---|\n| `libreqos_identify` | Resolve a circuit id, a site id or name, or an IP address to ranked candidates. |\n| `libreqos_status` | Health, throughput, system and active-user snapshot. |\n| `libreqos_throughput` | Current bits and packets per second, down and up. |\n| `libreqos_circuit` | Current metrics for one circuit by circuit id. |\n| `libreqos_site` | Current network-map entries for one site or node by name. |\n| `libreqos_network_map` | The full current network map with its live rates. |\n| `libreqos_rtt_histogram` | RTT histogram of very recent circuit measurements. |\n| `libreqos_retransmits` | Aggregate TCP retransmit summary and packet counts. |\n| `libreqos_ethernet_caps` | Circuits and topology nodes whose Ethernet speed caps their shaped rate. |\n| `libreqos_executive_summary` | Executive dashboard: catalog counts, the current global heatmap and QoO, top ASNs and oversubscribed sites. |\n| `libreqos_executive_heatmap` | One page of per-entity executive history for one metric and one entity kind. |\n| `libreqos_executive_leaderboard` | One page of one executive ranking: worst sites by RTT, oversubscribed sites, upgrade candidates or top ASNs. |\n| `libreqos_network_topology` | The current resolved topology with each node's parents, attachments and saved override. |\n| `libreqos_circuit_ancestors` | One circuit's current effective parent chain up to the synthetic root. |\n| `libreqos_tree_circuits` | The circuits attached to one tree node, with their current live rates. |\n| `libreqos_circuits_live` | Current live metrics for a batch of up to 250 circuit ids. |\n| `libreqos_circuit_activity` | One circuit's current live flows or its top autonomous systems. |\n| `libreqos_virtual_lanes` | The current ACM virtual-lane fleet: active lanes, shared nodes, overrides and impact. |\n| `libreqos_impact` | The current fleet Shaping Impact: KPIs, CAKE tins, QoO and protected subscribers. |\n| `libreqos_submit_suggestion` | Send an anonymous suggestion or feedback message to the Insight team; reads or writes no account data. |\n",
     "contact": {
       "name": "LibreQoS Support",
       "email": "support@libreqos.io"
@@ -720,13 +720,233 @@
         }
       }
     },
+    "/circuit/{circuit_id}/activity": {
+      "get": {
+        "tags": [
+          "Flow Analysis"
+        ],
+        "summary": "Live traffic for one circuit: its flows or its top ASNs",
+        "description": "Return one circuit's live traffic in one of two views. `view=flows` (the default) is the server-paged, server-sorted live flow table: each row carries both directions' rates in bits per second, byte and packet counters, TCP retransmit percentages (null when a direction had no packet denominator), RTT in nanoseconds (null without a sample), QoO in 0-100 score points, the protocol label, the remote address and ASN, and whether the flow is isolated in an ACM virtual lane. `view=top_asns` returns the circuit's top ten autonomous systems with the subscriber-side, internet-side and estimated full RTT legs (the full leg only when both legs exist), plus the ASN count before the cap; it takes `hide_small` only. Flow rows are filtered by `hide_small`, ordered by `sort` and `descending`, then paged with a zero-based `page` and `page_size` clamped to 1..=250 (default 100); `total_rows` counts the matches before paging and a page past the end is an empty list. A known circuit with no live flows answers an empty page; an unknown circuit answers 404.",
+        "operationId": "circuit_activity",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "circuit_id",
+            "in": "path",
+            "description": "The circuit id to report.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "circuit123"
+          },
+          {
+            "name": "view",
+            "in": "query",
+            "description": "View to serve: flows (default) or top_asns.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "flows"
+          },
+          {
+            "name": "hide_small",
+            "in": "query",
+            "description": "Hide flows below the daemon's small-flow threshold. Defaults to false.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "example": false
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Flow-table order: rate (default), protocol, bytes, packets, retransmits, rtt, qoo, asn, country or ip. Flow view only.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "rate"
+          },
+          {
+            "name": "descending",
+            "in": "query",
+            "description": "Whether the flow table runs from largest to smallest. Defaults to true. Flow view only.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "example": true
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0. Flow view only.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100. Flow view only.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The requested view, with `state` set to ok or unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitActivity"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `view` or `sort` is not one of the documented values, a flow-only option is sent with `view=top_asns`, or a parameter is not a number or boolean.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Return 404 Not Found if the circuit id is not a known circuit.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/circuit/{circuit_id}/ancestors": {
+      "get": {
+        "tags": [
+          "Network Map"
+        ],
+        "summary": "A circuit's effective parent chain up to the root",
+        "description": "Return the ancestor chain of one circuit: the circuit's effective logical parent, then each ancestor's `immediate_parent`, up to and including the dataplane's synthetic root. Every hop carries the stable node id (when the tree has one), the display name, the snapshot-local tree index, a signed id-or-name `hash` join hint and the display-name `lts_site_hash` hint the statistics submission uses (null for the synthetic root, which has no statistics join). Both hashes are Rust-version dependent; the stable node id is the authoritative identity, because a display name may be duplicated. The document also carries the parent node id and the circuit's programmed rate in Mbps (decimal). An unknown circuit answers 404. A resolved circuit whose parent cannot be resolved (missing, ambiguous, a circuit leaf, a broken or out-of-range link, or a cycle) answers 200 with `state: unavailable`, a reason and a null `sites` list — never a partial chain and never a fabricated root.",
+        "operationId": "circuit_ancestors",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "circuit_id",
+            "in": "path",
+            "description": "The circuit id to resolve.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "circuit123"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The circuit's ancestor chain, or an explicit unavailable document.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CircuitAncestors"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Return 404 Not Found if the circuit id is not a known circuit.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/circuit/{circuit_id}/queue": {
       "get": {
         "tags": [
           "Monitoring"
         ],
-        "summary": "Cached queue sample for a circuit",
-        "description": "Return the daemon's cached bridge queue sample for one circuit: per-direction backlog, queue depth, memory, counters and per-tin sojourn p99. A circuit with no cached sample answers 200 with available=false and null directions; the endpoint does not manufacture a 404.",
+        "summary": "Queue snapshot for a circuit",
+        "description": "Return the daemon's latest bridge queue snapshot for one circuit: per-direction backlog, queue depth, memory, counters and per-tin rows (diffserv mode/count, stable ids/names, windowed sojourn estimates and, when supported, per-tin drops/marks). A circuit with no snapshot answers 200 with available=false and null directions; the endpoint does not manufacture a 404.",
         "operationId": "get_circuit_queue",
         "parameters": [
           {
@@ -752,7 +972,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The cached queue sample, or an explicit unavailable payload when the bridge has no sample for this circuit.",
+            "description": "The latest queue snapshot row, or an explicit unavailable payload when the bridge has no sample for this circuit.",
             "content": {
               "application/json": {
                 "schema": {
@@ -958,6 +1178,80 @@
           },
           "500": {
             "description": "Return 500 Internal Server Error if the lqosd bus is not available (maybe lqosd isn't running?).",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/circuits/live": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "Current live metrics for a bounded batch of circuits",
+        "description": "Return live metrics for one to 250 circuit ids in one request. `ids` is a URL-encoded JSON array of circuit id strings; blank ids are rejected, duplicates are collapsed keeping the first occurrence, and the response preserves the request's order. Each row reports delivered bytes per second, RTT p50 in nanoseconds (null per direction without a sample), QoO in 0-100 score points, TCP packet and retransmit sample counts, and the age of the last activity as a nanosecond duration (null = never seen, 0 is a valid age). Rows also carry the dataplane that produced them (`kernel` or `bridge`) and its staleness flag. Requested ids the live map has no row for are listed in `missing_ids` rather than reported as zeros.",
+        "operationId": "circuits_live",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "ids",
+            "in": "query",
+            "description": "URL-encoded JSON array of circuit ids, 1..=250 entries, for example [\"circuit-1\",\"circuit-2\"].",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "[\"circuit-1\"]"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The resolved rows in request order and the ids that had no row.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LiveBatch"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `ids` is absent, is not a JSON array of strings, contains a blank id, or carries more than 250 ids.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon reader fails.",
             "content": {
               "text/plain": {
                 "schema": {
@@ -1987,6 +2281,302 @@
         }
       }
     },
+    "/executive/heatmap": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "Paged executive heatmap for one entity kind",
+        "description": "Return one page of the daemon's per-entity executive history for a single entity kind (`site`, `circuit` or `asn`) and one metric (`download`, `upload`, `rtt` or `retransmit`). Each row carries a `unit`: `utilization_percent` (percent of configured plan) for site and circuit throughput, `mbps` (decimal) for ASN throughput, `ms` for RTT and `percent` for retransmit. Rows are filtered by `search` (case-insensitive substring over the label, circuit id and ASN), ordered by `sort` (`latest_value`, `label` or `sample_count`) and `descending`, then paged; `page` is zero-based, `page_size` defaults to 100 and clamps to 1..=250, `total_rows` counts the matches before paging, and a page past the end is an empty list. The normalized query is echoed in the body.",
+        "operationId": "executive_heatmap",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "metric",
+            "in": "query",
+            "description": "Metric to read: download, upload, rtt or retransmit. Required.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "download"
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Entity kind to read: site, circuit or asn. Required.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "site"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive text matched against the row label, circuit id and ASN.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "tower"
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Order: latest_value (default), label or sample_count.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "latest_value"
+          },
+          {
+            "name": "descending",
+            "in": "query",
+            "description": "Whether the order runs from largest/last to smallest/first. Defaults to true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "example": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The filtered page and the total row count before paging.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutiveHeatmapPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `metric` or `kind` is missing or not one of the documented values, `sort` is unknown, or a parameter is not a number or boolean.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon's reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/executive/leaderboard": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "Paged executive leaderboard for one ranked view",
+        "description": "Return one page of one of the daemon's five ranked executive views: `worst_sites_by_rtt`, `oversubscribed_sites`, `sites_due_upgrade`, `circuits_due_upgrade` or `top_asns_by_traffic`. Rows keep the daemon's rank order and publish into one row shape whose inapplicable fields are `null`, never zero: caps and subscriber plans in Mbps (decimal), subscription multiples dimensionless (`2.0` means twice the cap), utilization in percent of plan, median RTT in milliseconds, median retransmit in percent, and the ASN-only traffic estimate in bytes. Rows are filtered by `search`, then paged; `page` is zero-based, `page_size` defaults to 100 and clamps to 1..=250, `total_rows` counts the matches before paging, and a page past the end is an empty list. The normalized query is echoed in the body.",
+        "operationId": "executive_leaderboard",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "View to read: worst_sites_by_rtt, oversubscribed_sites, sites_due_upgrade, circuits_due_upgrade or top_asns_by_traffic. Required.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "oversubscribed_sites"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive text matched against the row's site, circuit or ASN fields.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "tower"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The filtered page and the total row count before paging.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutiveLeaderboardPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `kind` is missing or not one of the documented values, or a parameter is not a number.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon's reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/executive/summary": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "Executive dashboard summary",
+        "description": "Return the executive dashboard header, the global 15-minute heatmap (download and upload as a percentage of configured plan, RTT in milliseconds, retransmit in percent), the global QoO history (0-100 score points), the top ten ASNs by estimated traffic, and the oversubscribed sites. Values are the daemon's own once-per-second executive snapshot; this route does not sample, rank or aggregate anything. Each block carries an explicit `unit` because the publisher mixes utilization percentages (sites and circuits) with Mbps (ASNs); no total is summed across kinds. A section the source cannot produce is `null` with a reason in `unavailable_reasons`, never zeros.",
+        "operationId": "executive_summary",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The executive summary document, with `state` set to ok, partial or unavailable.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ExecutiveSummary"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon's reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/flow_duration": {
       "get": {
         "tags": [
@@ -2981,6 +3571,104 @@
         }
       }
     },
+    "/impact": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "Fleet Shaping Impact: KPIs, CAKE tins, QoO and protected subscribers",
+        "description": "Return the daemon's fleet-wide Shaping Impact report: headline KPIs (monitored circuits, active flows, throughput in bits per second, fleet RTT and DNS in milliseconds, CAKE sojourn in microseconds, protection and loss counters as per-second rates plus 24h totals); one row per CAKE tin in display priority order with its share in percent, sojourn percentiles in microseconds, backlog in bytes and its throughput in bits per second; the QoO tier distribution with its healthy and busy shares in percent; the congestion-attribution counts; the StormGuard and Ethernet-cap layer summaries; the peak-versus-idle comparison; and the tracker's ranked protected-subscriber table, server-paged with `page`/`page_size` (default 100, max 250) and `total_rows` counted before slicing. Pass `window_mins` (15, 60 or 1440) to add the rolling timeline, whose sojourn values are in milliseconds and whose p95 values are medians of per-tick p95s; omit it and no history work happens and `history` is null. Every 24h field covers `history_uptime_secs` of process uptime, not a wall-clock day. A source that has not measured answers `unavailable` with a reason and null sections, never zeros; in observe mode `overflow_free_pct_24h` stays null because nothing was enforced.",
+        "operationId": "impact",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index for the subscriber table. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          },
+          {
+            "name": "window_mins",
+            "in": "query",
+            "description": "Optional history window in minutes: 15, 60 or 1440. Omit to skip history entirely.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "example": 60
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The Impact report with the subscriber table paged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ImpactReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `window_mins` is not 15, 60 or 1440, or a paging parameter is not a number.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/ip_protocol_summary": {
       "get": {
         "tags": [
@@ -3201,6 +3889,92 @@
           }
         },
         "deprecated": true
+      }
+    },
+    "/network/topology": {
+      "get": {
+        "tags": [
+          "Topology & Files"
+        ],
+        "summary": "Resolved topology with parents, attachments and overrides",
+        "description": "Return the daemon's topology-manager read model as a server-paged list of tree nodes ordered by stable node id: each node's current and effective parent, its current, preferred and effective attachment ids and names, and the saved operator override (parent, mode, preference order, and whether the override is live in the runtime topology). The document also carries the runtime snapshot's `source`, its `schema_version`, the snapshot-wide `warnings`, and any failed attachment-health read as a `partial` state with a reason. `writable` is always false: this mount is read-only and publishes no edit affordances. `page` is zero-based, `page_size` defaults to 100 and clamps to 1..=250, and `total_rows` counts the nodes before paging.",
+        "operationId": "network_topology",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The paged topology read model, with `state` set to ok or partial.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TopologyPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when a paging parameter is not a number.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when a required topology file exists but cannot be read.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/network_json/json": {
@@ -7037,6 +7811,142 @@
         }
       }
     },
+    "/tree/circuits": {
+      "get": {
+        "tags": [
+          "Network Map"
+        ],
+        "summary": "Circuits attached to one tree node, with live metrics",
+        "description": "Return the circuits attached to one selected tree node as a server-paged list: the circuit id and name, the effective parent name, the configured plan in Mbps (decimal), the attached device names and IP addresses (each capped at 250 entries with an explicit truncation flag), the Ethernet speed-cap advisory when one was recorded, and the circuit's live metrics or null when the daemon's live snapshot has no row for it. Live throughput is delivered bytes per second, RTT is nanoseconds with null per direction when there is no sample, QoO is 0-100 score points, packet and retransmit counts are one interval's samples, and the age is a duration in nanoseconds (null = never seen, 0 is a valid age). Rows are filtered by `search`, ordered by `sort` (`circuit_name`, `last_seen`, `throughput_down`, `throughput_up`) and `descending`, then paged; a known node with no attached circuits answers an empty list with `total_rows: 0`, and an unknown node id answers 404.",
+        "operationId": "tree_circuits",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "node_id",
+            "in": "query",
+            "description": "The selected tree node's stable id. Required.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "site-1"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Case-insensitive text matched against the circuit name and id, parent node, device names and IP addresses.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "tower"
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "description": "Order: circuit_name (default), last_seen, throughput_down or throughput_up.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "circuit_name"
+          },
+          {
+            "name": "descending",
+            "in": "query",
+            "description": "Whether the order runs from largest/last to smallest/first. Defaults to true.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            },
+            "example": true
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The filtered page, the total matching row count before paging, and each row's live metrics.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachedPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `node_id` is missing or blank, `sort` is unknown, or a paging parameter is not a number or boolean.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Return 404 Not Found if `node_id` is not a node in the loaded tree.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/tree_capacity": {
       "get": {
         "tags": [
@@ -7702,6 +8612,114 @@
         }
       }
     },
+    "/virtual_lanes": {
+      "get": {
+        "tags": [
+          "Monitoring"
+        ],
+        "summary": "ACM virtual lanes: the fleet, its active lanes and its impact",
+        "description": "Return the node's ACM v2 virtual-lane fleet as one paged section at a time. `active_lanes` (the default) lists the circuits currently inside a virtual lane with the controller's reason, how long the lane has been active in seconds, its entry-peak RTT delta in microseconds, overflow drop count and the live lane sample (rates in bits per second, RTT deltas in microseconds). `shared_nodes` lists the AP/OLT nodes currently firing the shared-node signal by the bridge's numeric node id. `overrides` lists the explicit per-circuit opt-in and exclude choices. Every response carries the fleet flags (`enabled`, the configured default, whether the override store could be read), the tracked/monitored/flagged counters, the rolling impact counters (deltas in microseconds, preserved plan in bits per second, a latency reduction percentage, and `history_uptime_secs` bounding every 24h counter), and the echoed query. Pass `window_mins` (15, 60 or 1440) to add the rolling timeline; omit it and no history work happens and `history` is null. A fleet that is legitimately switched off answers `enabled: false` with empty sections; an ACM source that has not measured answers `unavailable` with a reason.",
+        "operationId": "virtual_lanes",
+        "parameters": [
+          {
+            "name": "x-bearer",
+            "in": "header",
+            "description": "A named or legacy local API key.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "lqos_api_<uuid>_<secret>"
+          },
+          {
+            "name": "section",
+            "in": "query",
+            "description": "Section to serve: active_lanes (default), shared_nodes or overrides.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "active_lanes"
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "description": "Zero-based page index. Defaults to 0.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "page_size",
+            "in": "query",
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 100
+          },
+          {
+            "name": "window_mins",
+            "in": "query",
+            "description": "Optional history window in minutes: 15, 60 or 1440. Omit to skip history entirely.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "example": 60
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The fleet document with the requested section paged.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VirtualLanesReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Return 400 Bad Request when `section` is unknown, `window_mins` is not 15, 60 or 1440, or a paging parameter is not a number.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Missing or invalid `x-bearer` API key.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Return 500 Internal Server Error when the daemon reader fails.",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/warnings": {
       "get": {
         "tags": [
@@ -7938,6 +8956,250 @@
             "minimum": 0
           }
         }
+      },
+      "ActivityAsnRow": {
+        "type": "object",
+        "description": "One autonomous system of the circuit, ranked by the daemon.",
+        "required": [
+          "asn_name",
+          "asn_country",
+          "down_bps",
+          "up_bps",
+          "flow_count"
+        ],
+        "properties": {
+          "asn_country": {
+            "type": "string",
+            "description": "Autonomous-system country name, or empty when unresolved."
+          },
+          "asn_name": {
+            "type": "string",
+            "description": "Autonomous-system name, or `Unknown ASN` when unresolved."
+          },
+          "down_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current download rate, in bits per second.",
+            "minimum": 0
+          },
+          "flow_count": {
+            "type": "integer",
+            "description": "Live flows folded into this ASN (flow count).",
+            "minimum": 0
+          },
+          "full_rtt_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The estimated full round trip, in nanoseconds: the sum of the two legs,\npublished only when both exist. `null` otherwise.",
+            "minimum": 0
+          },
+          "internet_rtt_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Internet-side RTT leg, in nanoseconds. `null` = no sample on that leg.",
+            "minimum": 0
+          },
+          "qoo_down": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Download QoO score, in 0–100 points."
+          },
+          "qoo_up": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Upload QoO score, in 0–100 points."
+          },
+          "retransmit_down_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Download TCP retransmit rate, in percent (0–100), or `null` when the\ndirection had no packet denominator."
+          },
+          "retransmit_up_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Upload TCP retransmit rate, in percent (0–100), or `null` as above."
+          },
+          "subscriber_rtt_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Subscriber-side RTT leg, in nanoseconds. `null` = no sample on that leg.",
+            "minimum": 0
+          },
+          "up_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current upload rate, in bits per second.",
+            "minimum": 0
+          }
+        }
+      },
+      "ActivityFlowRow": {
+        "type": "object",
+        "description": "One live flow on the circuit.",
+        "required": [
+          "down_bps",
+          "up_bps",
+          "bytes_sent_down",
+          "bytes_sent_up",
+          "packets_sent_down",
+          "packets_sent_up",
+          "tcp_retransmits_down",
+          "tcp_retransmits_up",
+          "protocol_name",
+          "asn_name",
+          "asn_country",
+          "remote_ip",
+          "virtual_lane"
+        ],
+        "properties": {
+          "asn_country": {
+            "type": "string",
+            "description": "Remote autonomous-system country name, or empty when unresolved."
+          },
+          "asn_name": {
+            "type": "string",
+            "description": "Remote autonomous-system name, or empty when unresolved."
+          },
+          "bytes_sent_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Download bytes sent, in bytes.",
+            "minimum": 0
+          },
+          "bytes_sent_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Upload bytes sent, in bytes.",
+            "minimum": 0
+          },
+          "down_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current download rate, in bits per second.",
+            "minimum": 0
+          },
+          "packets_sent_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Download packets sent (packet count).",
+            "minimum": 0
+          },
+          "packets_sent_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Upload packets sent (packet count).",
+            "minimum": 0
+          },
+          "protocol_name": {
+            "type": "string",
+            "description": "Protocol label as the daemon names it (for example `TCP/443`)."
+          },
+          "qoo_down": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Download QoO score, in 0–100 points. `null` = no score for this flow."
+          },
+          "qoo_up": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Upload QoO score, in 0–100 points. `null` = no score for this flow."
+          },
+          "remote_ip": {
+            "type": "string",
+            "description": "Remote (internet-side) address of the flow."
+          },
+          "retransmit_down_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Download TCP retransmit rate, in percent (0–100). `null` = the direction\nhad no packet denominator, which is not the same as 0 %."
+          },
+          "retransmit_up_percent": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Upload TCP retransmit rate, in percent (0–100), or `null` as above."
+          },
+          "rtt_down_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Download-direction RTT p50, in nanoseconds. `null` = no RTT sample.",
+            "minimum": 0
+          },
+          "rtt_up_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Upload-direction RTT p50, in nanoseconds. `null` = no RTT sample.",
+            "minimum": 0
+          },
+          "tcp_retransmits_down": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Download TCP retransmissions (retry count).",
+            "minimum": 0
+          },
+          "tcp_retransmits_up": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Upload TCP retransmissions (retry count).",
+            "minimum": 0
+          },
+          "up_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Current upload rate, in bits per second.",
+            "minimum": 0
+          },
+          "virtual_lane": {
+            "type": "boolean",
+            "description": "Whether this flow is isolated inside an ACM virtual lane."
+          }
+        }
+      },
+      "ActivityView": {
+        "type": "string",
+        "description": "Which view of the circuit's activity a request selects.",
+        "enum": [
+          "flows",
+          "top_asns"
+        ]
       },
       "AddCircuitSpeedRequest": {
         "type": "object",
@@ -8386,6 +9648,126 @@
           }
         }
       },
+      "AttachedPage": {
+        "type": "object",
+        "description": "One paged page of the selected tree node's attached circuits.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "$ref": "#/components/schemas/TreeCircuitsPageQuery",
+            "description": "The normalized query these rows were produced from."
+          },
+          "rows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/AttachedRow"
+            },
+            "description": "The requested page, or `null` when the source is unavailable. A page past\nthe end is an empty list, not an error."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `unavailable`, following the mount's status convention."
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of matching circuits before paging. `null` = the source is\nunavailable.",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable order."
+          }
+        }
+      },
+      "AttachedRow": {
+        "type": "object",
+        "description": "One circuit attached to the selected tree node.",
+        "required": [
+          "circuit_id",
+          "circuit_name",
+          "parent_node",
+          "plan_mbps",
+          "device_names",
+          "device_names_truncated",
+          "ip_addrs",
+          "ip_addrs_truncated"
+        ],
+        "properties": {
+          "circuit_id": {
+            "type": "string",
+            "description": "Circuit id from `ShapedDevices.csv`."
+          },
+          "circuit_name": {
+            "type": "string",
+            "description": "Circuit name from `ShapedDevices.csv`."
+          },
+          "device_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Device names attached to this circuit, sorted. At most 250 entries."
+          },
+          "device_names_truncated": {
+            "type": "boolean",
+            "description": "Whether `device_names` was truncated to the 250-entry cap."
+          },
+          "ethernet_cap_badge": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EthernetCapBadge",
+                "description": "The Ethernet speed-cap advisory for this circuit, when one was recorded."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ip_addrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IP addresses and subnets attached to this circuit, sorted. At most 250\nentries."
+          },
+          "ip_addrs_truncated": {
+            "type": "boolean",
+            "description": "Whether `ip_addrs` was truncated to the 250-entry cap."
+          },
+          "live": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LiveRow",
+                "description": "Live metrics, or `null` when the daemon's live snapshot has no row for\nthis circuit — never a zeroed measurement."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_node": {
+            "type": "string",
+            "description": "Effective parent node name for display."
+          },
+          "plan_mbps": {
+            "$ref": "#/components/schemas/DownUpF32Transit",
+            "description": "Configured plan, in Mbps (decimal)."
+          }
+        }
+      },
       "AutobalanceSection": {
         "type": "object",
         "properties": {
@@ -8436,6 +9818,169 @@
           "up": {
             "type": "number",
             "format": "float"
+          }
+        }
+      },
+      "BoardRow": {
+        "type": "object",
+        "description": "One leaderboard row. Every view publishes into this one shape; the fields a\nview does not carry are `null`, never zero.",
+        "required": [
+          "row_key",
+          "kind"
+        ],
+        "properties": {
+          "asn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "ASN number, when the row is an autonomous system.",
+            "minimum": 0
+          },
+          "asn_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "ASN name, when the daemon knows one."
+          },
+          "avg_down_util": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Average download utilization, in percent of plan (0–100)."
+          },
+          "avg_up_util": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Average upload utilization, in percent of plan (0–100)."
+          },
+          "cap_down": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Subscription cap, download direction, in Mbps (decimal)."
+          },
+          "cap_up": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Subscription cap, upload direction, in Mbps (decimal)."
+          },
+          "circuit_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Circuit id, when the row is a circuit."
+          },
+          "circuit_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Circuit name, when the row is a circuit."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ExecutiveLeaderboardKind",
+            "description": "The view this row belongs to."
+          },
+          "median_retransmit_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Median TCP retransmit, in percent (0–100)."
+          },
+          "median_rtt_ms": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Median round-trip time in milliseconds."
+          },
+          "ratio_down": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Download subscription multiple: `2.0` means twice the cap.\nDimensionless."
+          },
+          "ratio_max": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "The larger of `ratio_down` and `ratio_up`. Dimensionless."
+          },
+          "ratio_up": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Upload subscription multiple. Dimensionless."
+          },
+          "row_key": {
+            "type": "string",
+            "description": "The daemon's stable row key for this entity."
+          },
+          "site_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Site name, when the row is a site."
+          },
+          "sub_down": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Summed subscriber plans, download direction, in Mbps (decimal)."
+          },
+          "sub_up": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Summed subscriber plans, upload direction, in Mbps (decimal)."
+          },
+          "total_bytes_15m": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Estimated ASN traffic over the retained window, in bytes.",
+            "minimum": 0
+          },
+          "tree": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TreeLocator",
+                "description": "Link back to the tree view, when the daemon's row carries one."
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },
@@ -8554,6 +10099,16 @@
             "$ref": "#/components/schemas/CircuitAcmDirection"
           },
           "virtual_lane": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CircuitAcmVirtualLane"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "virtual_lane_upload": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/CircuitAcmVirtualLane"
@@ -8723,6 +10278,14 @@
           }
         }
       },
+      "CircuitAcmLaneDirection": {
+        "type": "string",
+        "description": "Traffic direction for an ACM v2 virtual lane.",
+        "enum": [
+          "download",
+          "upload"
+        ]
+      },
       "CircuitAcmVirtualLane": {
         "type": "object",
         "description": "ACM v2 live virtual-lane performance snapshot for a circuit.",
@@ -8773,6 +10336,9 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "direction": {
+            "$ref": "#/components/schemas/CircuitAcmLaneDirection"
           },
           "drain_pulses": {
             "type": "integer",
@@ -8835,6 +10401,180 @@
           "blind_hold",
           "dissolving"
         ]
+      },
+      "CircuitActivity": {
+        "type": "object",
+        "description": "One circuit's activity document.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "circuit_id",
+          "view",
+          "query"
+        ],
+        "properties": {
+          "asns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ActivityAsnRow"
+            },
+            "description": "The ASN view's top ten rows, or `null` when this is the flow view or the\nsource is unavailable."
+          },
+          "circuit_id": {
+            "type": "string",
+            "description": "The circuit this document describes."
+          },
+          "query": {
+            "$ref": "#/components/schemas/CircuitActivityQueryEcho",
+            "description": "The normalized query these rows were produced from."
+          },
+          "rows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ActivityFlowRow"
+            },
+            "description": "The flow view's page of rows, or `null` when this is the ASN view or the\nsource is unavailable. A page past the end is an empty list."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `unavailable`, following the mount's status convention."
+          },
+          "total_asns": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The ASN view's ASN count before the ten-row cap (ASN view only); it is the\nonly place the pre-cap total is published.",
+            "minimum": 0
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The number of rows this document publishes, counted before paging: the\nflow view's matching flows, or the ASN view's published ASN rows. `null` =\nthe source is unavailable.",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable order."
+          },
+          "view": {
+            "$ref": "#/components/schemas/ActivityView",
+            "description": "The view that was served."
+          }
+        }
+      },
+      "CircuitActivityQuery": {
+        "type": "object",
+        "description": "The raw `GET /circuit/{circuit_id}/activity` query.",
+        "properties": {
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the flow table runs from largest to smallest. Defaults to true.\nFlow view only."
+          },
+          "hide_small": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Hide flows below the daemon's small-flow threshold. Defaults to false."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index. Defaults to 0. Flow view only.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100. Flow view only.",
+            "minimum": 0
+          },
+          "sort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Flow-table order: `rate` (default), `protocol`, `bytes`, `packets`,\n`retransmits`, `rtt`, `qoo`, `asn`, `country` or `ip`. Flow view only."
+          },
+          "view": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "View to serve: `flows` (default) or `top_asns`."
+          }
+        }
+      },
+      "CircuitActivityQueryEcho": {
+        "type": "object",
+        "description": "The normalized query echoed in the response body.\n\nThe fields a view does not take are `null`: `top_asns` is not paged and not\nsorted by the caller.",
+        "required": [
+          "view",
+          "hide_small"
+        ],
+        "properties": {
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the flow table ran from largest to smallest; `null` for the ASN\nview."
+          },
+          "hide_small": {
+            "type": "boolean",
+            "description": "Whether sub-megabit flows were hidden."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index that was served; `null` for the ASN view.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page that was applied; `null` for the ASN view.",
+            "minimum": 0
+          },
+          "sort": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FlowSort",
+                "description": "The flow-table order that was applied; `null` for the ASN view."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "view": {
+            "$ref": "#/components/schemas/ActivityView",
+            "description": "The view that was served."
+          }
+        }
       },
       "CircuitAdjustmentTransit": {
         "oneOf": [
@@ -9044,6 +10784,60 @@
           }
         ]
       },
+      "CircuitAncestors": {
+        "type": "object",
+        "description": "The circuit's resolved ancestor chain.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "circuit_id"
+        ],
+        "properties": {
+          "circuit_id": {
+            "type": "string",
+            "description": "The circuit id the chain was resolved for."
+          },
+          "effective_rate_mbps": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DownUpF32Transit",
+                "description": "The circuit's programmed rate, in Mbps (decimal). `null` = not measured."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The effective logical parent node id, when the daemon resolved one."
+          },
+          "sites": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/SiteHop"
+            },
+            "description": "The chain from the parent up to the synthetic root, or `null` when it\ncould not be resolved."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `unavailable`, following the mount's status convention."
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for the absent chain, deduped, in a stable order."
+          }
+        }
+      },
       "CircuitCapacityData": {
         "type": "object",
         "required": [
@@ -9184,6 +10978,15 @@
           }
         }
       },
+      "CircuitQueueDiffservMode": {
+        "type": "string",
+        "description": "Configured CAKE diffserv mode for a queue direction.",
+        "enum": [
+          "unknown",
+          "diffserv4",
+          "diffserv8"
+        ]
+      },
       "CircuitQueueDirection": {
         "type": "object",
         "description": "One direction of a circuit's queue sample.",
@@ -9216,6 +11019,10 @@
             "type": "boolean",
             "description": "Whether the cumulative counters are usable. When `false`,\n`sent_bytes`, `drop_pkts` and `aqm_marks` are `null`: a non-CAKE or\nunavailable direction is never presented as a zero rate."
           },
+          "diffserv_mode": {
+            "$ref": "#/components/schemas/CircuitQueueDiffservMode",
+            "description": "Configured CAKE diffserv mode for this direction."
+          },
           "drop_pkts": {
             "type": [
               "integer",
@@ -9235,6 +11042,10 @@
             "description": "Current qdisc memory use in bytes (a gauge).",
             "minimum": 0
           },
+          "per_tin_counters": {
+            "type": "boolean",
+            "description": "Whether each tin row carries per-tin drops/marks (both directions on\nthis wire). When false, drops/marks are direction-level only."
+          },
           "queue_depth_pkts": {
             "type": "integer",
             "format": "int64",
@@ -9250,12 +11061,24 @@
             "description": "Cumulative bytes sent, or `null` when `counters_available` is `false`.",
             "minimum": 0
           },
+          "sojourn_window_ms": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Duration of the sojourn sample window represented by the per-tin\nsojourn statistics, in milliseconds (0 when not reported).",
+            "minimum": 0
+          },
+          "tin_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of active tins in the configured mode (4 for diffserv4, 8 for\ndiffserv8; 0 on a legacy bridge without this field).",
+            "minimum": 0
+          },
           "tins": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/CircuitQueueTin"
             },
-            "description": "One row per CAKE tin; empty when `tins_available` is `false`."
+            "description": "One row per active CAKE tin; empty when `tins_available` is `false`."
           },
           "tins_available": {
             "type": "boolean",
@@ -9265,7 +11088,7 @@
       },
       "CircuitQueueResponse": {
         "type": "object",
-        "description": "One circuit's queue sample, as `/circuit/{circuit_id}/queue` reports it.\n\n`available: false` means the bus answered `RawQueueData(None)`: no bridge\nsample is cached for this circuit, or the circuit is unknown to the bridge.\nThe bus cannot tell those two apart, so neither does this endpoint; every\nsample field is `null` and both directions are `null`. The endpoint never\nzero-fills an unavailable sample, and never answers `404` for one.",
+        "description": "One circuit's queue sample, as `/circuit/{circuit_id}/queue` reports it.\n\n`available: false` means the bus answered `RawQueueData(None)`: no bridge\nsnapshot row exists for this circuit yet, or the circuit is unknown to the\nbridge. The bus cannot tell those two apart, so neither does this endpoint;\nevery sample field is `null` and both directions are `null`. The endpoint\nnever zero-fills an unavailable sample, and never answers `404` for one.",
         "required": [
           "circuit_id",
           "available"
@@ -9407,16 +11230,38 @@
         "type": "object",
         "description": "One CAKE tin's counters and gauges.",
         "required": [
+          "name",
           "sent_bytes",
-          "backlog_bytes",
-          "sojourn_p99_ns"
+          "backlog_bytes"
         ],
         "properties": {
+          "aqm_marks": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative AQM/ECN marks for this tin, or `null` on a legacy bridge.",
+            "minimum": 0
+          },
           "backlog_bytes": {
             "type": "integer",
             "format": "int64",
             "description": "Current backlog in bytes for this tin.",
             "minimum": 0
+          },
+          "drop_pkts": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Cumulative packets dropped by this tin (queue-limit + AQM), or `null`\non a legacy bridge without per-tin drops/marks.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string",
+            "description": "Stable tin name derived from `(diffserv_mode, tin)`: diffserv4 uses\n`best_effort`/`bulk`/`video`/`voice`; diffserv8 uses\n`diffserv8_tin_{index}`."
           },
           "sent_bytes": {
             "type": "integer",
@@ -9425,9 +11270,27 @@
             "minimum": 0
           },
           "sojourn_p99_ns": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Current 99th-percentile sojourn time for this tin, in nanoseconds.",
+            "description": "Representative 99th-percentile sojourn estimate for this tin, in\nnanoseconds. `null` when the bridge reported a valid window with zero\nsamples. Legacy bridges without window metadata keep their raw value.",
+            "minimum": 0
+          },
+          "sojourn_samples": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Number of sojourn samples in the reported window. `null` on a legacy\nbridge without the capability.",
+            "minimum": 0
+          },
+          "tin": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stable CAKE tin id (diffserv4 internal order: 0=best_effort,\n1=bulk, 2=video, 3=voice).",
             "minimum": 0
           }
         }
@@ -9774,6 +11637,13 @@
             ],
             "description": "The device name"
           },
+          "effective_parent_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The circuit's *effective* logical parent node id, resolved by the daemon's\ntopology join. `null` = the daemon has not resolved a parent for this\ncircuit (no topology inputs, or an unknown circuit) — never inferred from\nthe display name and never confused with the configured\n`parent_node_id` column of `ShapedDevices.csv` (published as\n`ShapedDeviceTransit::parent_node_id`).\n\nOnly the by-id and by-IP circuit detail routes resolve it: they ask the\ndaemon once per request. Bare bus conversions leave it `null`."
+          },
           "ip": {
             "type": "string",
             "description": "The IP address of the host."
@@ -9805,6 +11675,10 @@
           "plan": {
             "$ref": "#/components/schemas/DownUpTransit",
             "description": "The current plan for this circuit."
+          },
+          "qoo": {
+            "$ref": "#/components/schemas/QooLatestTransit",
+            "description": "Latest QoO score per direction, in 0–100 points. `null` per direction =\ninsufficient data for that direction, never a zero score."
           },
           "rtt_current_p50_nanos": {
             "$ref": "#/components/schemas/DownUpOptionalU64Transit",
@@ -9883,6 +11757,19 @@
             "type": "number",
             "format": "float",
             "description": "Percentage threshold used to determine \"high retransmits\""
+          }
+        }
+      },
+      "CircuitsLiveQuery": {
+        "type": "object",
+        "description": "The raw `/circuits/live` query.",
+        "properties": {
+          "ids": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A URL-encoded JSON array of circuit ids, for example\n`[\"circuit-1\",\"circuit-2\"]`. Between 1 and 250 non-blank ids."
           }
         }
       },
@@ -10143,6 +12030,75 @@
           }
         }
       },
+      "DashboardHeader": {
+        "type": "object",
+        "description": "Counts the summary header publishes: the objects the daemon is shaping.",
+        "required": [
+          "circuit_count",
+          "device_count",
+          "site_count",
+          "mapped_ip_count",
+          "unmapped_ip_count",
+          "htb_queue_count",
+          "cake_queue_count",
+          "fq_codel_queue_count",
+          "queue_stats_stale"
+        ],
+        "properties": {
+          "cake_queue_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of tracked CAKE queues (object count).",
+            "minimum": 0
+          },
+          "circuit_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of unique shaped circuits (object count).",
+            "minimum": 0
+          },
+          "device_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of shaped devices (object count).",
+            "minimum": 0
+          },
+          "fq_codel_queue_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of tracked fq_codel queues (object count).",
+            "minimum": 0
+          },
+          "htb_queue_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of tracked HTB queues (object count).",
+            "minimum": 0
+          },
+          "mapped_ip_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of mapped (shaped) IP addresses (object count).",
+            "minimum": 0
+          },
+          "queue_stats_stale": {
+            "type": "boolean",
+            "description": "Whether the queue counts above are held at their last known values\ninstead of the current tick. Not a measurement of the tree."
+          },
+          "site_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of sites in the logical tree, excluding the synthetic root\n(object count).",
+            "minimum": 0
+          },
+          "unmapped_ip_count": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Number of unmapped (unknown) IP addresses (object count).",
+            "minimum": 0
+          }
+        }
+      },
       "DataplaneVersion": {
         "type": "object",
         "required": [
@@ -10328,6 +12284,55 @@
           "GigPlus"
         ]
       },
+      "EthernetCapsLayer": {
+        "type": "object",
+        "description": "The Ethernet-cap layer's contribution to the report.",
+        "required": [
+          "total_capped",
+          "circuits_capped",
+          "nodes_capped",
+          "ten_m_count",
+          "hundred_m_count",
+          "prevented_overdrive_down_mbps"
+        ],
+        "properties": {
+          "circuits_capped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capped targets that are circuits (circuit count).",
+            "minimum": 0
+          },
+          "hundred_m_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Targets capped at 100M (target count).",
+            "minimum": 0
+          },
+          "nodes_capped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capped targets that are topology nodes (node count).",
+            "minimum": 0
+          },
+          "prevented_overdrive_down_mbps": {
+            "type": "number",
+            "format": "double",
+            "description": "Download rate the caps prevented from being driven, in Mbps (decimal)."
+          },
+          "ten_m_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Targets capped at 10M (target count).",
+            "minimum": 0
+          },
+          "total_capped": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Capped targets recorded (target count).",
+            "minimum": 0
+          }
+        }
+      },
       "EthernetCapsPage": {
         "type": "object",
         "description": "A server-paged slice of Ethernet-capped circuits.",
@@ -10452,6 +12457,406 @@
           }
         }
       },
+      "ExecutiveEntityKind": {
+        "type": "string",
+        "description": "The entity kind one heatmap document reports, as the `kind` parameter takes\nit. One kind per request keeps the ordering comparable.",
+        "enum": [
+          "site",
+          "circuit",
+          "asn"
+        ]
+      },
+      "ExecutiveHeatmapPage": {
+        "type": "object",
+        "description": "One paged executive heatmap document.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "query"
+        ],
+        "properties": {
+          "generated_at_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix epoch milliseconds when the daemon's cache built this snapshot.\n`null` = no snapshot was read.",
+            "minimum": 0
+          },
+          "query": {
+            "$ref": "#/components/schemas/ExecutiveHeatmapPageQuery",
+            "description": "The normalized query these rows were produced from."
+          },
+          "rows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/HeatRow"
+            },
+            "description": "The requested page of rows, or `null` when the source is unavailable. A\npage past the end is an empty list, not an error."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `partial` or `unavailable`, following the mount's status\nconvention."
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of matching rows before paging. `null` = the source is\nunavailable, so no count was measured.",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable\norder."
+          }
+        }
+      },
+      "ExecutiveHeatmapPageQuery": {
+        "type": "object",
+        "description": "The normalized heatmap query echoed in the response body.",
+        "required": [
+          "metric",
+          "kind",
+          "page",
+          "page_size",
+          "sort",
+          "descending"
+        ],
+        "properties": {
+          "descending": {
+            "type": "boolean",
+            "description": "Whether the order runs from largest/last to smallest/first."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ExecutiveEntityKind",
+            "description": "The single entity kind that was read."
+          },
+          "metric": {
+            "$ref": "#/components/schemas/ExecutiveMetric",
+            "description": "The metric that was read."
+          },
+          "page": {
+            "type": "integer",
+            "description": "Zero-based page index that was served.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Rows per page that was applied, clamped to 1..=250.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The search text that was applied, trimmed and lowercased; `null` = no\nfilter."
+          },
+          "sort": {
+            "$ref": "#/components/schemas/ExecutiveHeatmapSort",
+            "description": "The order that was applied."
+          }
+        }
+      },
+      "ExecutiveHeatmapQuery": {
+        "type": "object",
+        "description": "The raw `GET /executive/heatmap` query. Enum-shaped values arrive as text so\nthis module can name the accepted values in its 400.",
+        "properties": {
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the order runs from largest/last to smallest/first. Defaults to\n`true`."
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Entity kind to read: `site`, `circuit` or `asn`. Required."
+          },
+          "metric": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Metric to read: `download`, `upload`, `rtt` or `retransmit`. Required."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index. Defaults to 0.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Case-insensitive text matched against the row's label, circuit id or ASN."
+          },
+          "sort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Order: `latest_value` (default), `label` or `sample_count`."
+          }
+        }
+      },
+      "ExecutiveHeatmapSort": {
+        "type": "string",
+        "description": "The server-side order of a heatmap page, as the `sort` parameter takes it.",
+        "enum": [
+          "latest_value",
+          "label",
+          "sample_count"
+        ]
+      },
+      "ExecutiveLeaderboardKind": {
+        "type": "string",
+        "description": "One named leaderboard view, as the `kind` parameter takes it.",
+        "enum": [
+          "worst_sites_by_rtt",
+          "oversubscribed_sites",
+          "sites_due_upgrade",
+          "circuits_due_upgrade",
+          "top_asns_by_traffic"
+        ]
+      },
+      "ExecutiveLeaderboardPage": {
+        "type": "object",
+        "description": "One paged executive leaderboard document.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "query"
+        ],
+        "properties": {
+          "generated_at_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix epoch milliseconds when the daemon's cache built this snapshot.\n`null` = no snapshot was read.",
+            "minimum": 0
+          },
+          "query": {
+            "$ref": "#/components/schemas/ExecutiveLeaderboardPageQuery",
+            "description": "The normalized query these rows were produced from."
+          },
+          "rows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/BoardRow"
+            },
+            "description": "The requested page of rows, or `null` when the source is unavailable. A\npage past the end is an empty list, not an error."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `partial` or `unavailable`, following the mount's status\nconvention."
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of matching rows before paging. `null` = the source is\nunavailable, so no count was measured.",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable\norder."
+          }
+        }
+      },
+      "ExecutiveLeaderboardPageQuery": {
+        "type": "object",
+        "description": "The normalized leaderboard query echoed in the response body.",
+        "required": [
+          "kind",
+          "page",
+          "page_size"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ExecutiveLeaderboardKind",
+            "description": "The view that was read."
+          },
+          "page": {
+            "type": "integer",
+            "description": "Zero-based page index that was served.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Rows per page that was applied, clamped to 1..=250.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The search text that was applied, trimmed and lowercased; `null` = no\nfilter."
+          }
+        }
+      },
+      "ExecutiveLeaderboardQuery": {
+        "type": "object",
+        "description": "The raw `GET /executive/leaderboard` query.",
+        "properties": {
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "View to read: `worst_sites_by_rtt`, `oversubscribed_sites`,\n`sites_due_upgrade`, `circuits_due_upgrade` or `top_asns_by_traffic`.\nRequired."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index. Defaults to 0.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Case-insensitive text matched against the row's searchable fields."
+          }
+        }
+      },
+      "ExecutiveMetric": {
+        "type": "string",
+        "description": "One executive metric, spelled as the `metric` query parameter takes it.",
+        "enum": [
+          "download",
+          "upload",
+          "rtt",
+          "retransmit"
+        ]
+      },
+      "ExecutiveSummary": {
+        "type": "object",
+        "description": "The executive dashboard summary document.",
+        "required": [
+          "state",
+          "unavailable_reasons"
+        ],
+        "properties": {
+          "generated_at_unix_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix epoch milliseconds when the daemon's cache built this snapshot.\n`null` = no snapshot was read.",
+            "minimum": 0
+          },
+          "global": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeatBlocks",
+                "description": "The global heatmap, or `null` when the bridge source has not delivered a\nfirst poll."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "global_qoo": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/QooBlocksTransit",
+                "description": "The global QoO/QoQ history (0–100 score points per slot), or `null` when\nthe source has not delivered a first poll."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "header": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DashboardHeader",
+                "description": "The catalog counts, or `null` when the daemon has not loaded a catalog."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "oversubscribed_sites": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/BoardRow"
+            },
+            "description": "Sites whose subscription exceeds their cap, in the daemon's order.\n`[]` = measured empty."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok`, `partial` or `unavailable`, following the mount's status\nconvention."
+          },
+          "top_asns": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/BoardRow"
+            },
+            "description": "The daemon's top ten ASNs by estimated traffic. `[]` = measured empty."
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable\norder."
+          }
+        }
+      },
       "FlowMapPointData": {
         "type": "object",
         "required": [
@@ -10483,6 +12888,22 @@
             "format": "float"
           }
         }
+      },
+      "FlowSort": {
+        "type": "string",
+        "description": "The flow table's sort allowlist.",
+        "enum": [
+          "rate",
+          "protocol",
+          "bytes",
+          "packets",
+          "retransmits",
+          "rtt",
+          "qoo",
+          "asn",
+          "country",
+          "ip"
+        ]
       },
       "FlowTimelineEntryData": {
         "type": "object",
@@ -10731,6 +13152,347 @@
           }
         }
       },
+      "HeatBlocks": {
+        "type": "object",
+        "description": "Fifteen one-minute global slots, oldest to newest, including the current\nin-progress minute.",
+        "required": [
+          "unit",
+          "download",
+          "upload",
+          "rtt",
+          "rtt_p50_down",
+          "rtt_p50_up",
+          "rtt_p90_down",
+          "rtt_p90_up",
+          "retransmit",
+          "retransmit_down",
+          "retransmit_up"
+        ],
+        "properties": {
+          "download": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Download direction per slot, in `unit`. `null` = no samples for that\nminute."
+          },
+          "retransmit": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Median TCP retransmit per slot, in percent (0–100)."
+          },
+          "retransmit_down": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Download-direction TCP retransmit per slot, in percent (0–100)."
+          },
+          "retransmit_up": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Upload-direction TCP retransmit per slot, in percent (0–100)."
+          },
+          "rtt": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Median round-trip time per slot, in milliseconds."
+          },
+          "rtt_p50_down": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Median download-direction RTT per slot, in milliseconds."
+          },
+          "rtt_p50_up": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Median upload-direction RTT per slot, in milliseconds."
+          },
+          "rtt_p90_down": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "90th-percentile download-direction RTT per slot, in milliseconds."
+          },
+          "rtt_p90_up": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "90th-percentile upload-direction RTT per slot, in milliseconds."
+          },
+          "unit": {
+            "type": "string",
+            "description": "Unit shared by `download` and `upload`: `utilization_percent` (percent of\nconfigured plan) for the global roll-up."
+          },
+          "upload": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Upload direction per slot, in `unit`. `null` = no samples for that\nminute."
+          }
+        }
+      },
+      "HeatRow": {
+        "type": "object",
+        "description": "One executive heatmap row: one site, circuit or ASN and its history.",
+        "required": [
+          "row_key",
+          "label",
+          "entity_kind",
+          "unit"
+        ],
+        "properties": {
+          "asn": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "ASN number when the row is an autonomous system.",
+            "minimum": 0
+          },
+          "circuit_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Circuit id when the row is a circuit."
+          },
+          "entity_kind": {
+            "$ref": "#/components/schemas/ExecutiveEntityKind",
+            "description": "The entity kind this row reports."
+          },
+          "label": {
+            "type": "string",
+            "description": "Display label (site name, circuit name, or `AS<number>`)."
+          },
+          "row_key": {
+            "type": "string",
+            "description": "The daemon's stable row key for this entity."
+          },
+          "rtt": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeatRttBlocks",
+                "description": "RTT history for this row, when `metric` is `rtt`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "scalar": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeatScalarBlocks",
+                "description": "Scalar history for this row, when the metric publishes one series."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "split": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HeatSplitBlocks",
+                "description": "Directional history for this row, when the metric publishes both\ndirections."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "tree": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TreeLocator",
+                "description": "Link back to the tree view, when the daemon's row carries one."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "unit": {
+            "type": "string",
+            "description": "Unit for every value in `scalar` and `split`: `utilization_percent`,\n`mbps`, `ms` or `percent`, per the requested metric and kind."
+          }
+        }
+      },
+      "HeatRttBlocks": {
+        "type": "object",
+        "description": "RTT history including the combined series and both directional\npercentiles.",
+        "required": [
+          "rtt",
+          "dl_p50",
+          "dl_p90",
+          "ul_p50",
+          "ul_p90"
+        ],
+        "properties": {
+          "dl_p50": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Download-direction p50 RTT per slot, in milliseconds."
+          },
+          "dl_p90": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Download-direction p90 RTT per slot, in milliseconds."
+          },
+          "rtt": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Combined median RTT per slot, in milliseconds."
+          },
+          "ul_p50": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Upload-direction p50 RTT per slot, in milliseconds."
+          },
+          "ul_p90": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Upload-direction p90 RTT per slot, in milliseconds."
+          }
+        }
+      },
+      "HeatScalarBlocks": {
+        "type": "object",
+        "description": "One scalar history series (download, upload or retransmit).",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Fifteen one-minute slots, oldest to newest, in the enclosing row's\n`unit`. `null` = no samples for that minute."
+          }
+        }
+      },
+      "HeatSplitBlocks": {
+        "type": "object",
+        "description": "One split directional history series, used where the source publishes both\ndirections separately.",
+        "required": [
+          "download",
+          "upload"
+        ],
+        "properties": {
+          "download": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Fifteen one-minute download slots, oldest to newest, in the enclosing\nrow's `unit`. `null` = no samples for that minute."
+          },
+          "upload": {
+            "type": "array",
+            "items": {
+              "type": [
+                "number",
+                "null"
+              ],
+              "format": "float"
+            },
+            "description": "Fifteen one-minute upload slots, oldest to newest, in the enclosing row's\n`unit`. `null` = no samples for that minute."
+          }
+        }
+      },
       "HopNodeTransit": {
         "type": "object",
         "required": [
@@ -10854,6 +13616,838 @@
           }
         }
       },
+      "ImpactAttribution": {
+        "type": "object",
+        "description": "Where congestion lives, by bottleneck attribution.",
+        "required": [
+          "local_wifi",
+          "shared_ap",
+          "plan_limit",
+          "healthy",
+          "ambiguous",
+          "unclassified"
+        ],
+        "properties": {
+          "ambiguous": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits the classifier could not separate (circuit count).",
+            "minimum": 0
+          },
+          "healthy": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits attributed as healthy (circuit count).",
+            "minimum": 0
+          },
+          "local_wifi": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits attributed to local Wi-Fi (circuit count).",
+            "minimum": 0
+          },
+          "plan_limit": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits limited by their own plan (circuit count).",
+            "minimum": 0
+          },
+          "shared_ap": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits attributed to a shared AP/OLT (circuit count).",
+            "minimum": 0
+          },
+          "unclassified": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits the classifier did not classify (circuit count).",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactHistoryPoint": {
+        "type": "object",
+        "description": "One rolling Impact history point.",
+        "required": [
+          "unix_secs",
+          "throughput_down_bps",
+          "throughput_up_bps",
+          "rtt_p50_ms",
+          "rtt_p90_ms",
+          "cake_sojourn_p50_ms",
+          "cake_sojourn_p95_ms",
+          "active_protected_circuits",
+          "ecn_marks_per_sec",
+          "codel_drops_per_sec",
+          "overflow_drops_per_sec"
+        ],
+        "properties": {
+          "active_protected_circuits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Greatest number of circuits protected in the bucket (circuit count).",
+            "minimum": 0
+          },
+          "cake_sojourn_p50_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "CAKE sojourn p50 for the bucket, in **milliseconds** (the summary reports\nthe same statistic in microseconds)."
+          },
+          "cake_sojourn_p95_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "CAKE sojourn p95 for the bucket, in **milliseconds**, as the median of the\nbucket's per-tick p95 samples (not a pooled p95)."
+          },
+          "codel_drops_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "CoDel drops per second, averaged over the bucket (events per second).",
+            "minimum": 0
+          },
+          "ecn_marks_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "ECN marks per second, averaged over the bucket (events per second).",
+            "minimum": 0
+          },
+          "overflow_drops_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Overflow drops per second, averaged over the bucket (events per second).",
+            "minimum": 0
+          },
+          "rtt_p50_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "RTT p50 for the bucket, in milliseconds."
+          },
+          "rtt_p90_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "RTT p90 for the bucket, in milliseconds."
+          },
+          "throughput_down_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delivered download throughput for the bucket, in bits per second.",
+            "minimum": 0
+          },
+          "throughput_up_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delivered upload throughput for the bucket, in bits per second.",
+            "minimum": 0
+          },
+          "unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds this bucket closes on (a timestamp, not a duration).",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactKpis": {
+        "type": "object",
+        "description": "The fleet's headline numbers.",
+        "required": [
+          "monitored_circuits",
+          "active_flows",
+          "throughput_down_bps",
+          "throughput_up_bps",
+          "fleet_rtt_p50_ms",
+          "fleet_rtt_p90_ms",
+          "dns_p50_ms",
+          "dns_p90_ms",
+          "cake_sojourn_p50_us",
+          "cake_sojourn_p95_us",
+          "voice_sojourn_p95_us",
+          "video_sojourn_p95_us",
+          "voice_video_sojourn_p95_us",
+          "cake_active_circuits_now",
+          "cake_paced_circuits_24h",
+          "total_protected_circuits_24h",
+          "ecn_marks_per_sec",
+          "codel_drops_per_sec",
+          "overflow_drops_per_sec",
+          "ecn_marks_24h",
+          "codel_drops_24h",
+          "overflow_drops_24h",
+          "history_uptime_secs"
+        ],
+        "properties": {
+          "active_flows": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Active flows observed in the current tick (flow count).",
+            "minimum": 0
+          },
+          "cake_active_circuits_now": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits with an active CAKE qdisc right now (circuit count).",
+            "minimum": 0
+          },
+          "cake_paced_circuits_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct circuits CAKE paced in the retained window (circuit count).",
+            "minimum": 0
+          },
+          "cake_sojourn_p50_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "CAKE sojourn p50, in microseconds (the summary's unit; history is in ms).",
+            "minimum": 0
+          },
+          "cake_sojourn_p95_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "CAKE sojourn p95, in microseconds (the summary's unit; history is in ms).",
+            "minimum": 0
+          },
+          "codel_drops_24h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "CoDel drops recorded over the retained window (event total).",
+            "minimum": 0
+          },
+          "codel_drops_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "CoDel drops per second in the current tick (events per second).",
+            "minimum": 0
+          },
+          "dns_p50_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "DNS resolution p50, in milliseconds."
+          },
+          "dns_p90_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "DNS resolution p90, in milliseconds."
+          },
+          "ecn_marks_24h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "ECN marks recorded over the retained window (event total).",
+            "minimum": 0
+          },
+          "ecn_marks_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "ECN marks per second in the current tick (events per second).",
+            "minimum": 0
+          },
+          "fleet_rtt_p50_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "Fleet RTT p50, in milliseconds."
+          },
+          "fleet_rtt_p90_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "Fleet RTT p90, in milliseconds."
+          },
+          "history_uptime_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds the tracker has been recording. Every `_24h` field above covers\nthis span, which is process uptime — not a wall-clock day.",
+            "minimum": 0
+          },
+          "monitored_circuits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits the tracker is monitoring right now (circuit count).",
+            "minimum": 0
+          },
+          "overflow_drops_24h": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Overflow drops recorded over the retained window (event total).",
+            "minimum": 0
+          },
+          "overflow_drops_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Overflow drops per second in the current tick (events per second).",
+            "minimum": 0
+          },
+          "overflow_free_pct_24h": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Share of the retained window free of overflow drops, in percent. `null` =\nnot computable, or the tracker is in observe mode and is not enforcing."
+          },
+          "throughput_down_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delivered throughput, download direction, in bits per second.",
+            "minimum": 0
+          },
+          "throughput_up_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delivered throughput, upload direction, in bits per second.",
+            "minimum": 0
+          },
+          "total_protected_circuits_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct circuits protected in the retained window (circuit count).",
+            "minimum": 0
+          },
+          "video_sojourn_p95_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "RT-video-tin sojourn p95, in microseconds.",
+            "minimum": 0
+          },
+          "voice_sojourn_p95_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Voice-tin sojourn p95, in microseconds.",
+            "minimum": 0
+          },
+          "voice_video_sojourn_p95_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Voice-plus-video sojourn p95, in microseconds.",
+            "minimum": 0
+          },
+          "zero_loss_ecn_pct_24h": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Share of the retained window with zero ECN marks, in percent. `null` =\nnot computable (too little history)."
+          }
+        }
+      },
+      "ImpactPeakComparison": {
+        "type": "object",
+        "description": "The peak-hour versus off-peak comparison, available once enough history has\naccumulated.",
+        "required": [
+          "peak_window_start_unix",
+          "peak_throughput_bps",
+          "peak_rtt_p90_ms",
+          "peak_sojourn_p95_ms",
+          "idle_rtt_p90_ms",
+          "idle_sojourn_p95_ms",
+          "peak_vs_idle_rtt_delta_ms"
+        ],
+        "properties": {
+          "idle_rtt_p90_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "RTT p90 while idle, in milliseconds."
+          },
+          "idle_sojourn_p95_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "CAKE sojourn p95 while idle, in milliseconds."
+          },
+          "peak_rtt_p90_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "RTT p90 in the peak bucket, in milliseconds."
+          },
+          "peak_sojourn_p95_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "CAKE sojourn p95 in the peak bucket, in milliseconds."
+          },
+          "peak_throughput_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Throughput measured in the peak bucket, in bits per second.",
+            "minimum": 0
+          },
+          "peak_vs_idle_rtt_delta_ms": {
+            "type": "number",
+            "format": "float",
+            "description": "Peak minus idle RTT p90, in milliseconds."
+          },
+          "peak_window_start_unix": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds at the start of the peak bucket (a timestamp).",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactQoo": {
+        "type": "object",
+        "description": "Fleet Quality-of-Outcome tier distribution.",
+        "required": [
+          "excellent",
+          "good",
+          "fair",
+          "poor",
+          "unscored",
+          "scored_total",
+          "busy_circuits_now",
+          "busy_healthy_now",
+          "busy_circuits_24h",
+          "busy_healthy_24h"
+        ],
+        "properties": {
+          "busy_circuits_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct circuits that were busy in the retained window (circuit count).",
+            "minimum": 0
+          },
+          "busy_circuits_now": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits above the busy-utilisation threshold now (circuit count).",
+            "minimum": 0
+          },
+          "busy_healthy_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Of those, the ones that stayed healthy (circuit count).",
+            "minimum": 0
+          },
+          "busy_healthy_now": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Of those busy circuits, the healthy ones now (circuit count).",
+            "minimum": 0
+          },
+          "busy_healthy_pct_24h": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Healthy share of the busy circuits over the retained window, in percent.\n`null` = no busy circuits recorded."
+          },
+          "excellent": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits scoring 90 or better (circuit count).",
+            "minimum": 0
+          },
+          "fair": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits scoring 50–70 (circuit count).",
+            "minimum": 0
+          },
+          "good": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits scoring 70–90 (circuit count).",
+            "minimum": 0
+          },
+          "healthy_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Healthy share of the scored circuits now, in percent. `null` = nothing\nscored."
+          },
+          "poor": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits scoring below 50 (circuit count).",
+            "minimum": 0
+          },
+          "scored_total": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits with a score this tick (circuit count).",
+            "minimum": 0
+          },
+          "unscored": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits with no QoO score this tick (circuit count).",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactQuery": {
+        "type": "object",
+        "description": "The raw `GET /impact` query.",
+        "properties": {
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index for the subscriber table. Defaults to 0.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "minimum": 0
+          },
+          "window_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional history window in minutes: `15`, `60` or `1440`. Omit for no\nhistory work at all.",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactQueryEcho": {
+        "type": "object",
+        "description": "The normalized query echoed in the response body.",
+        "required": [
+          "page",
+          "page_size"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "description": "Zero-based page index that was served.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Rows per page that was applied, clamped to 1..=250.",
+            "minimum": 0
+          },
+          "window_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The history window that was requested, in minutes, or `null` when no\nhistory was asked for (and none was computed).",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactReport": {
+        "type": "object",
+        "description": "The fleet Shaping Impact report.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "query"
+        ],
+        "properties": {
+          "congestion_attribution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImpactAttribution",
+                "description": "Where congestion lives."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "ethernet_caps": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EthernetCapsLayer",
+                "description": "The Ethernet-cap layer."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "history": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ImpactHistoryPoint"
+            },
+            "description": "The rolling timeline for `window_mins`, or `null` when no window was\nrequested."
+          },
+          "kpis": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImpactKpis",
+                "description": "The headline numbers."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "observe_mode": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the tracker is watching without enforcing. `null` = no tracker\nsample."
+          },
+          "peak_comparison": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImpactPeakComparison",
+                "description": "The peak-versus-idle comparison, or `null` until enough history has\naccumulated."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "qoo": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ImpactQoo",
+                "description": "The QoO tier distribution."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "query": {
+            "$ref": "#/components/schemas/ImpactQueryEcho",
+            "description": "The normalized query these rows were produced from."
+          },
+          "stale": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the tracker is serving last-good data. `null` = no tracker sample."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `unavailable`, following the mount's status convention."
+          },
+          "stormguard": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StormGuardLayer",
+                "description": "The StormGuard layer."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "subscribers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ImpactSubscriber"
+            },
+            "description": "The requested page of the source-ranked protected subscribers, or `null`\nwhen the source is unavailable. The list is bounded by the producer, so a\npage past its end is an empty list."
+          },
+          "tins": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ImpactTin"
+            },
+            "description": "One row per CAKE tin, in display priority order."
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of subscribers the tracker ranked before paging. `null` = the\nsource is unavailable.",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable order."
+          }
+        }
+      },
+      "ImpactSubscriber": {
+        "type": "object",
+        "description": "One protected subscriber, as the tracker ranks them.",
+        "required": [
+          "circuit_id",
+          "circuit_name",
+          "parent_node",
+          "down_bps",
+          "plan_down_bps",
+          "sojourn_p99_us",
+          "ecn_marks_per_sec",
+          "codel_drops_per_sec",
+          "vl_aqm_marks_per_sec",
+          "vl_aqm_drops_per_sec",
+          "vl_active",
+          "vl_delta_saved_us",
+          "vl_before_delta_us",
+          "vl_after_delta_us",
+          "acm_class",
+          "ethernet_capped"
+        ],
+        "properties": {
+          "acm_class": {
+            "type": "string",
+            "description": "The ACM bottleneck class the tracker attributed."
+          },
+          "circuit_id": {
+            "type": "string",
+            "description": "Circuit id from `ShapedDevices.csv`."
+          },
+          "circuit_name": {
+            "type": "string",
+            "description": "Circuit name from `ShapedDevices.csv`."
+          },
+          "codel_drops_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "CoDel drops per second (events per second).",
+            "minimum": 0
+          },
+          "down_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Delivered download rate, in bits per second.",
+            "minimum": 0
+          },
+          "ecn_marks_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "ECN marks per second (events per second).",
+            "minimum": 0
+          },
+          "ethernet_capped": {
+            "type": "boolean",
+            "description": "Whether an Ethernet cap applies to this circuit."
+          },
+          "parent_node": {
+            "type": "string",
+            "description": "Effective parent node name for display."
+          },
+          "plan_down_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The circuit's configured download plan, in bits per second.",
+            "minimum": 0
+          },
+          "qoo_score": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Circuit QoO score, in 0–100 points. `null` = no score."
+          },
+          "sojourn_p99_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Local sojourn p99, in microseconds.",
+            "minimum": 0
+          },
+          "vl_active": {
+            "type": "boolean",
+            "description": "Whether this circuit is inside a virtual lane right now."
+          },
+          "vl_after_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sojourn delta after the virtual lane engaged, in microseconds.",
+            "minimum": 0
+          },
+          "vl_aqm_drops_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Virtual-lane AQM drops per second (events per second).",
+            "minimum": 0
+          },
+          "vl_aqm_marks_per_sec": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Virtual-lane AQM marks per second (events per second).",
+            "minimum": 0
+          },
+          "vl_before_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sojourn delta before the virtual lane engaged, in microseconds.",
+            "minimum": 0
+          },
+          "vl_delta_saved_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sojourn saved by the virtual lane, in microseconds.",
+            "minimum": 0
+          }
+        }
+      },
+      "ImpactTin": {
+        "type": "object",
+        "description": "One CAKE tin's protection telemetry, in display priority order.",
+        "required": [
+          "tin_key",
+          "throughput_bps",
+          "traffic_share_pct",
+          "sojourn_p50_us",
+          "sojourn_p95_us",
+          "backlog_bytes",
+          "active_circuits"
+        ],
+        "properties": {
+          "active_circuits": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Circuits with traffic in this tin this tick (circuit count).",
+            "minimum": 0
+          },
+          "backlog_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tin backlog, in bytes (a gauge, not a rate).",
+            "minimum": 0
+          },
+          "sojourn_p50_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tin sojourn p50, in microseconds.",
+            "minimum": 0
+          },
+          "sojourn_p95_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Tin sojourn p95, in microseconds.",
+            "minimum": 0
+          },
+          "throughput_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Tin throughput, in bits per second, at the tracker's nominal 1 Hz cadence.",
+            "minimum": 0
+          },
+          "tin_key": {
+            "type": "string",
+            "description": "Tin key: `voice`, `video`, `best_effort` or `bulk`."
+          },
+          "traffic_share_pct": {
+            "type": "number",
+            "format": "float",
+            "description": "Share of the tick's total tin traffic, in percent (0–100)."
+          }
+        }
+      },
       "IpstatsTransit": {
         "type": "object",
         "required": [
@@ -10915,6 +14509,208 @@
           }
         }
       },
+      "LaneHistoryPoint": {
+        "type": "object",
+        "description": "One rolling Virtual Lanes history point.",
+        "required": [
+          "unix_secs",
+          "active_lanes_max",
+          "median_entry_delta_us",
+          "median_current_delta_us",
+          "shared_veto_nodes"
+        ],
+        "properties": {
+          "active_lanes_max": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Greatest number of simultaneously active lanes in the bucket (lane count).",
+            "minimum": 0
+          },
+          "median_current_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Median current RTT delta over the bucket, in microseconds.",
+            "minimum": 0
+          },
+          "median_entry_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Median entry RTT delta over the bucket, in microseconds.",
+            "minimum": 0
+          },
+          "shared_veto_nodes": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Greatest number of shared-node vetoes in the bucket (node count).",
+            "minimum": 0
+          },
+          "unix_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix seconds this bucket closes on (a timestamp, not a duration).",
+            "minimum": 0
+          }
+        }
+      },
+      "LaneImpact": {
+        "type": "object",
+        "description": "Fleet-wide Virtual Lanes impact counters.",
+        "required": [
+          "median_entry_delta_us",
+          "median_current_delta_us",
+          "unique_circuits_24h",
+          "episodes_24h",
+          "preserved_plan_bps",
+          "shared_veto_nodes_24h",
+          "history_uptime_secs"
+        ],
+        "properties": {
+          "episodes_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Virtual-lane episodes started in the retained window (episode count).",
+            "minimum": 0
+          },
+          "history_uptime_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Seconds the tracker has been recording. Every `_24h` counter above covers\nthis span, which is process uptime — not a wall-clock day.",
+            "minimum": 0
+          },
+          "latency_reduction_pct": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Latency reduction from the entry peak to the current delta, in percent.\n`null` = not computable from the retained samples."
+          },
+          "median_current_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Median current RTT delta across active lanes, in microseconds.",
+            "minimum": 0
+          },
+          "median_entry_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Median entry RTT delta across active lanes, in microseconds.",
+            "minimum": 0
+          },
+          "preserved_plan_bps": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Subscriber plan rate preserved while a lane absorbed congestion, in bits\nper second.",
+            "minimum": 0
+          },
+          "shared_veto_nodes_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "AP/OLT nodes whose shared-node veto fired in the retained window (node\ncount).",
+            "minimum": 0
+          },
+          "unique_circuits_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Distinct circuits that used a virtual lane in the retained window\n(circuit count).",
+            "minimum": 0
+          }
+        }
+      },
+      "LaneOverrideRow": {
+        "type": "object",
+        "description": "One explicit per-circuit ACM v2 override.",
+        "required": [
+          "circuit_id",
+          "enabled"
+        ],
+        "properties": {
+          "circuit_id": {
+            "type": "string",
+            "description": "Circuit id the override applies to."
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "`true` = force virtual lanes on for this circuit, `false` = exclude it."
+          }
+        }
+      },
+      "LaneRow": {
+        "type": "object",
+        "description": "One circuit currently inside an ACM v2 virtual lane.",
+        "required": [
+          "circuit_id",
+          "circuit_name",
+          "parent_node",
+          "reason",
+          "active_secs",
+          "entry_peak_delta_us",
+          "overflow_drops"
+        ],
+        "properties": {
+          "active_secs": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How long this lane has been active, in elapsed seconds.",
+            "minimum": 0
+          },
+          "attention_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why this lane needs an operator's attention, when the tracker flagged it."
+          },
+          "circuit_id": {
+            "type": "string",
+            "description": "Circuit id from `ShapedDevices.csv`."
+          },
+          "circuit_name": {
+            "type": "string",
+            "description": "Circuit name from `ShapedDevices.csv`."
+          },
+          "entry_peak_delta_us": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The lane's entry-peak RTT delta, in microseconds.",
+            "minimum": 0
+          },
+          "lane": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CircuitAcmVirtualLane",
+                "description": "The live lane sample: rates in bits per second, RTT deltas in\nmicroseconds, queue and member gauges as counts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "overflow_drops": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Packets dropped because the lane overflowed (drop count).",
+            "minimum": 0
+          },
+          "parent_node": {
+            "type": "string",
+            "description": "Effective parent node name for display."
+          },
+          "reason": {
+            "type": "string",
+            "description": "The controller's reason code for opening the lane."
+          }
+        }
+      },
+      "LaneSection": {
+        "type": "string",
+        "description": "Which Virtual Lanes table a request selects.",
+        "enum": [
+          "active_lanes",
+          "shared_nodes",
+          "overrides"
+        ]
+      },
       "LibreqosVersion": {
         "type": "object",
         "required": [
@@ -10934,6 +14730,65 @@
           },
           "version": {
             "type": "string"
+          }
+        }
+      },
+      "LiveBatch": {
+        "type": "object",
+        "description": "One bounded batch of live circuit metrics.",
+        "required": [
+          "state",
+          "unavailable_reasons"
+        ],
+        "properties": {
+          "missing_ids": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Requested circuit ids the daemon's live map had no row for, in request\norder. `null` = the source is unavailable, so nothing was looked up."
+          },
+          "rows": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/LiveCircuitRow"
+            },
+            "description": "One row per resolved id, in request order. `null` = the source is\nunavailable; `[]` = every requested id was missing."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `unavailable`, following the mount's status convention."
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable order."
+          }
+        }
+      },
+      "LiveCircuitRow": {
+        "type": "object",
+        "description": "One resolved live row of a batch request.",
+        "required": [
+          "circuit_id",
+          "live"
+        ],
+        "properties": {
+          "circuit_id": {
+            "type": "string",
+            "description": "The circuit id this row was requested for."
+          },
+          "live": {
+            "$ref": "#/components/schemas/LiveRow",
+            "description": "The circuit's live metrics, in the same shape the tree document uses."
           }
         }
       },
@@ -10960,6 +14815,62 @@
           "removed_count": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "LiveRow": {
+        "type": "object",
+        "description": "The live metrics the tree and batch documents publish for one circuit.\n\nEvery value is what the daemon's live map holds: throughput is *delivered*\nbytes per second (never multiplied by eight), RTT is nanoseconds, packet and\nretransmit counts come from one sampling interval, and the age is a duration.",
+        "required": [
+          "bytes_per_second",
+          "rtt_current_p50_nanos",
+          "qoo",
+          "tcp_packets",
+          "tcp_retransmits"
+        ],
+        "properties": {
+          "bytes_per_second": {
+            "$ref": "#/components/schemas/DownUpTransit",
+            "description": "Delivered throughput per direction, in bytes per second."
+          },
+          "last_seen_age_nanos": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Age of this row's last activity, in nanoseconds (a duration, not a\ntimestamp). `null` = the circuit has not been seen; `0` is a valid age.",
+            "minimum": 0
+          },
+          "qoo": {
+            "$ref": "#/components/schemas/QooLatestTransit",
+            "description": "Latest QoO score per direction, in 0–100 points. `null` per direction =\ninsufficient data for that direction."
+          },
+          "rtt_current_p50_nanos": {
+            "$ref": "#/components/schemas/DownUpOptionalU64Transit",
+            "description": "Current RTT p50 per direction, in nanoseconds. `null` per direction = no\nRTT sample for this circuit."
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The dataplane that produced this row: `kernel` or `bridge`. `null` = the\nproducer serving this document does not distinguish dataplanes."
+          },
+          "stale": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether this row is last-good data held while the source was away.\n`null` = the producer does not report staleness."
+          },
+          "tcp_packets": {
+            "$ref": "#/components/schemas/DownUpTransit",
+            "description": "TCP packets in the current sample, per direction (packet count)."
+          },
+          "tcp_retransmits": {
+            "$ref": "#/components/schemas/DownUpTransit",
+            "description": "TCP retransmissions in the current sample, per direction (retry count)."
           }
         }
       },
@@ -11294,6 +15205,13 @@
           "parents"
         ],
         "properties": {
+          "active_attachment_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The attachment this site's traffic is attributed to, when runtime\nsquashing collapsed attachment nodes into a site-centric tree."
+          },
           "current_cake_drops_percent": {
             "type": "array",
             "items": false,
@@ -11427,6 +15345,13 @@
             ],
             "description": "Current UDP packets"
           },
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The node's stable `network.json` identifier, when the source carries\none. This is the authoritative identity; `name` may duplicate."
+          },
           "immediate_parent": {
             "type": [
               "integer",
@@ -11434,6 +15359,22 @@
             ],
             "description": "The immediate parent node in the tree",
             "minimum": 0
+          },
+          "latitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Node latitude in decimal degrees, when `network.json` carries it."
+          },
+          "longitude": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float",
+            "description": "Node longitude in decimal degrees, when `network.json` carries it."
           },
           "max_permitted_throughput_mbps": {
             "type": "array",
@@ -11461,6 +15402,28 @@
               "minimum": 0
             },
             "description": "Node indices of parents"
+          },
+          "qoo": {
+            "$ref": "#/components/schemas/QooLatestTransit",
+            "description": "Latest QoO score per direction, in 0–100 points. `null` per direction =\ninsufficient data, never a zero score."
+          },
+          "subtree_circuit_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of unique circuits attached to this node or any descendant\n(object count).",
+            "minimum": 0
+          },
+          "subtree_device_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of shaped devices attached to this node or any descendant\n(object count).",
+            "minimum": 0
+          },
+          "subtree_site_count": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Number of descendant tree nodes below this node, excluding the node\nitself (object count).",
+            "minimum": 0
           },
           "tcp_round_trip_time_ms_95th": {
             "type": "number",
@@ -12224,6 +16187,13 @@
           "parent_hash"
         ],
         "properties": {
+          "anchor_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The configured `Anchor Node ID` column of `ShapedDevices.csv`, when the\nrow carries one."
+          },
           "circuit_hash": {
             "type": "integer",
             "format": "int64",
@@ -12313,6 +16283,13 @@
             "type": "string",
             "description": "The parent node of the device, derived from `network.json`"
           },
+          "parent_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The configured `Parent Node ID` column of `ShapedDevices.csv`, when the\nrow carries one. This is the operator's configured identifier — it is\nNOT the effective parent the dataplane attributes traffic to (see\n`CircuitTransit::effective_parent_node_id`), and the two can differ."
+          },
           "sqm_override": {
             "type": [
               "string",
@@ -12371,6 +16348,33 @@
           }
         }
       },
+      "SharedNodeRow": {
+        "type": "object",
+        "description": "One AP/OLT node currently firing the ACM shared-node signal.",
+        "required": [
+          "node_id",
+          "node_name",
+          "signals"
+        ],
+        "properties": {
+          "node_id": {
+            "type": "integer",
+            "format": "int32",
+            "description": "The bridge's numeric node identifier (not a `network.json` id).",
+            "minimum": 0
+          },
+          "node_name": {
+            "type": "string",
+            "description": "Node name as the bridge reports it."
+          },
+          "signals": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Signals observed for this node in the current interval (signal count).",
+            "minimum": 0
+          }
+        }
+      },
       "SimpleDownUp": {
         "type": "object",
         "required": [
@@ -12386,6 +16390,51 @@
           "up": {
             "type": "integer",
             "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "SiteHop": {
+        "type": "object",
+        "description": "One step of a circuit's effective parent chain, from the circuit's parent up\nto the synthetic root (inclusive).",
+        "required": [
+          "name",
+          "tree_index",
+          "hash",
+          "synthetic"
+        ],
+        "properties": {
+          "hash": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Signed `i64` join hint over the trimmed node id (or the trimmed name when\nthe node has no id). Rust-version dependent; collisions are possible."
+          },
+          "lts_site_hash": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Signed `i64` join hint over the display name, the same identity the\nstatistics submission hashes. `null` for the synthetic root, which has no\nLTS join. Rust-version dependent."
+          },
+          "name": {
+            "type": "string",
+            "description": "Display name. May be duplicated; use `node_id` when present."
+          },
+          "node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable node id, when the node carries one. Authoritative identity."
+          },
+          "synthetic": {
+            "type": "boolean",
+            "description": "Whether this hop is the dataplane's synthetic root rather than a node\nfrom `network.json`."
+          },
+          "tree_index": {
+            "type": "integer",
+            "description": "Snapshot-local index of this node in the loaded tree (an index, not an\nid).",
             "minimum": 0
           }
         }
@@ -12428,6 +16477,40 @@
                 "type": "null"
               }
             ]
+          }
+        }
+      },
+      "StormGuardLayer": {
+        "type": "object",
+        "description": "The StormGuard layer's contribution to the report.",
+        "required": [
+          "enabled",
+          "monitored_sites",
+          "clamped_sites_now",
+          "interventions_24h"
+        ],
+        "properties": {
+          "clamped_sites_now": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sites StormGuard has clamped right now (site count).",
+            "minimum": 0
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether StormGuard is enabled on this node."
+          },
+          "interventions_24h": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Rate interventions made over the retained window (event total).",
+            "minimum": 0
+          },
+          "monitored_sites": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Sites StormGuard is monitoring (site count).",
+            "minimum": 0
           }
         }
       },
@@ -12583,12 +16666,270 @@
           }
         }
       },
+      "TopologyNode": {
+        "type": "object",
+        "description": "One tree node's resolved parent, attachment and override state.\n\nThe operator's edit affordances (`can_move`, the allowed-parent list) are\ndeliberately not published: this mount is read-only.",
+        "required": [
+          "node_id",
+          "node_name",
+          "has_override",
+          "override_attachment_preference_ids",
+          "override_attachment_preference_names",
+          "override_live",
+          "warnings"
+        ],
+        "properties": {
+          "current_attachment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Concrete attachment id of the current integration snapshot."
+          },
+          "current_attachment_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Concrete attachment label of the current integration snapshot."
+          },
+          "current_parent_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Immediate parent id of the current integration snapshot."
+          },
+          "current_parent_node_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Immediate parent name of the current integration snapshot."
+          },
+          "effective_attachment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Attachment id currently selected for runtime shaping."
+          },
+          "effective_attachment_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Attachment label for [`Self::effective_attachment_id`]."
+          },
+          "effective_parent_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical parent id the runtime effective topology attributes traffic to."
+          },
+          "effective_parent_node_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Logical parent name for [`Self::effective_parent_node_id`]."
+          },
+          "has_override": {
+            "type": "boolean",
+            "description": "Whether a saved operator override exists for this node."
+          },
+          "node_id": {
+            "type": "string",
+            "description": "Stable node identifier from `network.json` metadata. Authoritative."
+          },
+          "node_name": {
+            "type": "string",
+            "description": "Display name. May be duplicated across nodes."
+          },
+          "override_attachment_preference_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Saved attachment preference ids, in preference order."
+          },
+          "override_attachment_preference_names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Saved attachment preference names, in preference order."
+          },
+          "override_live": {
+            "type": "boolean",
+            "description": "Whether the saved override is reflected in the runtime effective topology."
+          },
+          "override_mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Saved attachment mode: `auto` or `preferred_order`."
+          },
+          "override_parent_node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Saved override parent id."
+          },
+          "override_parent_node_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Saved override parent name."
+          },
+          "preferred_attachment_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Attachment id preferred after combining operator intent and runtime data."
+          },
+          "preferred_attachment_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Attachment label for [`Self::preferred_attachment_id`]."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Non-fatal warnings about this node's saved overrides."
+          }
+        }
+      },
+      "TopologyPage": {
+        "type": "object",
+        "description": "One paged page of the topology read model.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "warnings",
+          "writable",
+          "query"
+        ],
+        "properties": {
+          "nodes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/TopologyNode"
+            },
+            "description": "Nodes ordered by stable node id, or `null` when the source is unavailable."
+          },
+          "query": {
+            "$ref": "#/components/schemas/TopologyPageQuery",
+            "description": "The normalized query these rows were produced from."
+          },
+          "schema_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Schema version of the runtime snapshot (a version, not an index).",
+            "minimum": 0
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The integration source string of the runtime snapshot."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `partial`, following the mount's status convention."
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of nodes before paging. `null` = the source is unavailable.",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable order."
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Snapshot-wide warnings, such as saved overrides for nodes that vanished."
+          },
+          "writable": {
+            "type": "boolean",
+            "description": "Always `false` on this mount: every route here is read-only."
+          }
+        }
+      },
+      "TopologyPageQuery": {
+        "type": "object",
+        "description": "The normalized `/network/topology` query echoed in the response body.",
+        "required": [
+          "page",
+          "page_size"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "description": "Zero-based page index that was served.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Rows per page that was applied, clamped to 1..=250.",
+            "minimum": 0
+          }
+        }
+      },
       "TopologyParentOverrideModeTransit": {
         "type": "string",
         "enum": [
           "pinned",
           "preferred_order"
         ]
+      },
+      "TopologyQuery": {
+        "type": "object",
+        "description": "The topologies' query: the standard page pair and nothing else.",
+        "properties": {
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index. Defaults to 0.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "minimum": 0
+          }
+        }
       },
       "TracerouteCircuitResponse": {
         "type": "object",
@@ -12662,6 +17003,139 @@
             }
           }
         ]
+      },
+      "TreeCircuitSort": {
+        "type": "string",
+        "description": "Sort options for the selected node's attached circuits.",
+        "enum": [
+          "circuit_name",
+          "last_seen",
+          "throughput_down",
+          "throughput_up"
+        ]
+      },
+      "TreeCircuitsPageQuery": {
+        "type": "object",
+        "description": "The normalized `/tree/circuits` query echoed in the response body.",
+        "required": [
+          "node_id",
+          "page",
+          "page_size",
+          "sort",
+          "descending"
+        ],
+        "properties": {
+          "descending": {
+            "type": "boolean",
+            "description": "Whether the order runs from largest/last to smallest/first."
+          },
+          "node_id": {
+            "type": "string",
+            "description": "The selected tree node id."
+          },
+          "page": {
+            "type": "integer",
+            "description": "Zero-based page index that was served.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Rows per page that was applied, clamped to 1..=250.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The search text that was applied, trimmed and lowercased; `null` = no\nfilter."
+          },
+          "sort": {
+            "$ref": "#/components/schemas/TreeCircuitSort",
+            "description": "The order that was applied."
+          }
+        }
+      },
+      "TreeCircuitsQuery": {
+        "type": "object",
+        "description": "The raw `/tree/circuits` query. Enum-shaped values arrive as text so this\nmodule can name the accepted values in its 400.",
+        "properties": {
+          "descending": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the order runs from largest/last to smallest/first. Defaults to\n`true`."
+          },
+          "node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The selected tree node's stable id. Required."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index. Defaults to 0.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "minimum": 0
+          },
+          "search": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Case-insensitive text matched against the circuit name and id, the parent\nnode, and the circuit's device names and IP addresses."
+          },
+          "sort": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Order: `circuit_name` (default), `last_seen`, `throughput_down` or\n`throughput_up`."
+          }
+        }
+      },
+      "TreeLocator": {
+        "type": "object",
+        "description": "The stable locator that links an executive row back to the tree view.",
+        "properties": {
+          "node_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Stable `network.json` node id of the row's node, when the daemon's row\ncarries one."
+          },
+          "node_path": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Node names from the root down to the row's node, when the daemon's row\ncarries them. Snapshot-local labels, not identifiers."
+          },
+          "parent_index": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Snapshot-local index of the row's parent node. A tree index, not an id.",
+            "minimum": 0
+          }
+        }
       },
       "TreeNodeCapacityData": {
         "type": "object",
@@ -12929,6 +17403,13 @@
                     "parents"
                   ],
                   "properties": {
+                    "active_attachment_name": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The attachment this site's traffic is attributed to, when runtime\nsquashing collapsed attachment nodes into a site-centric tree."
+                    },
                     "current_cake_drops_percent": {
                       "type": "array",
                       "items": false,
@@ -13062,6 +17543,13 @@
                       ],
                       "description": "Current UDP packets"
                     },
+                    "id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The node's stable `network.json` identifier, when the source carries\none. This is the authoritative identity; `name` may duplicate."
+                    },
                     "immediate_parent": {
                       "type": [
                         "integer",
@@ -13069,6 +17557,22 @@
                       ],
                       "description": "The immediate parent node in the tree",
                       "minimum": 0
+                    },
+                    "latitude": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "format": "float",
+                      "description": "Node latitude in decimal degrees, when `network.json` carries it."
+                    },
+                    "longitude": {
+                      "type": [
+                        "number",
+                        "null"
+                      ],
+                      "format": "float",
+                      "description": "Node longitude in decimal degrees, when `network.json` carries it."
                     },
                     "max_permitted_throughput_mbps": {
                       "type": "array",
@@ -13096,6 +17600,28 @@
                         "minimum": 0
                       },
                       "description": "Node indices of parents"
+                    },
+                    "qoo": {
+                      "$ref": "#/components/schemas/QooLatestTransit",
+                      "description": "Latest QoO score per direction, in 0–100 points. `null` per direction =\ninsufficient data, never a zero score."
+                    },
+                    "subtree_circuit_count": {
+                      "type": "integer",
+                      "format": "int32",
+                      "description": "Number of unique circuits attached to this node or any descendant\n(object count).",
+                      "minimum": 0
+                    },
+                    "subtree_device_count": {
+                      "type": "integer",
+                      "format": "int32",
+                      "description": "Number of shaped devices attached to this node or any descendant\n(object count).",
+                      "minimum": 0
+                    },
+                    "subtree_site_count": {
+                      "type": "integer",
+                      "format": "int32",
+                      "description": "Number of descendant tree nodes below this node, excluding the node\nitself (object count).",
+                      "minimum": 0
                     },
                     "tcp_round_trip_time_ms_95th": {
                       "type": "number",
@@ -13378,6 +17904,238 @@
               "type": "string"
             },
             "description": "Sorted dotted keys for every component/value that could not be read."
+          }
+        }
+      },
+      "VirtualLanesQuery": {
+        "type": "object",
+        "description": "The raw `GET /virtual_lanes` query.",
+        "properties": {
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Zero-based page index. Defaults to 0.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rows per page, clamped to 1..=250. Defaults to 100.",
+            "minimum": 0
+          },
+          "section": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Section to serve: `active_lanes` (default), `shared_nodes` or\n`overrides`."
+          },
+          "window_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Optional history window in minutes: `15`, `60` or `1440`. Omit for no\nhistory work at all.",
+            "minimum": 0
+          }
+        }
+      },
+      "VirtualLanesQueryEcho": {
+        "type": "object",
+        "description": "The normalized query echoed in the response body.",
+        "required": [
+          "section",
+          "page",
+          "page_size"
+        ],
+        "properties": {
+          "page": {
+            "type": "integer",
+            "description": "Zero-based page index that was served.",
+            "minimum": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "description": "Rows per page that was applied, clamped to 1..=250.",
+            "minimum": 0
+          },
+          "section": {
+            "$ref": "#/components/schemas/LaneSection",
+            "description": "The section that was served."
+          },
+          "window_mins": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The history window that was requested, in minutes, or `null` when no\nhistory was asked for (and none was computed).",
+            "minimum": 0
+          }
+        }
+      },
+      "VirtualLanesReport": {
+        "type": "object",
+        "description": "The whole ACM v2 fleet document for one section.",
+        "required": [
+          "state",
+          "unavailable_reasons",
+          "query"
+        ],
+        "properties": {
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the bridge reports ACM v2 as enabled right now. `false` with empty\nsections is a legitimately switched-off fleet, not an error. `null` = no\nfleet state was read."
+          },
+          "flagged_lanes_now": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Lanes flagged for attention right now (lane count).",
+            "minimum": 0
+          },
+          "global_default_enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "The node's configured default for virtual lanes. `null` = not read."
+          },
+          "history": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/LaneHistoryPoint"
+            },
+            "description": "The rolling history for `window_mins`, or `null` when no window was\nrequested."
+          },
+          "impact": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LaneImpact",
+                "description": "Fleet-wide impact counters."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "lanes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/LaneRow"
+            },
+            "description": "The `active_lanes` section's page, or `null` for another section or an\nunavailable source."
+          },
+          "monitored_circuits": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Circuits the bridge is monitoring for ACM (circuit count).",
+            "minimum": 0
+          },
+          "overrides": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/LaneOverrideRow"
+            },
+            "description": "The `overrides` section's page, or `null` for another section, an\nunavailable source, or a failed override read."
+          },
+          "overrides_exclude": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Explicit exclude overrides (circuit count).",
+            "minimum": 0
+          },
+          "overrides_load_failed": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "Whether the override store could not be read. `overrides_opt_in` and\n`overrides_exclude` are `null` when this is true or when nothing was read."
+          },
+          "overrides_opt_in": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Explicit opt-in overrides (circuit count).",
+            "minimum": 0
+          },
+          "query": {
+            "$ref": "#/components/schemas/VirtualLanesQueryEcho",
+            "description": "The normalized query these rows were produced from."
+          },
+          "shared_node_signals": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Shared-node signals observed this interval (signal count).",
+            "minimum": 0
+          },
+          "shared_nodes": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/SharedNodeRow"
+            },
+            "description": "The `shared_nodes` section's page, or `null` for another section or an\nunavailable source."
+          },
+          "state": {
+            "type": "string",
+            "description": "`ok` or `unavailable`, following the mount's status convention."
+          },
+          "total_rows": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Number of rows in the selected section before paging. `null` = the source\nis unavailable.",
+            "minimum": 0
+          },
+          "tracked_dirs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Directional rate pairs the bridge is tracking (count).",
+            "minimum": 0
+          },
+          "unavailable_reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Honest reasons for every unavailable section, deduped, in a stable order."
           }
         }
       },

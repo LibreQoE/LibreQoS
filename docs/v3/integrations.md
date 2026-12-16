@@ -32,6 +32,7 @@ writing `network.json` and `ShapedDevices.csv` as in v2.0.
 - [Splynx](integrations-splynx.md)
 - [UISP](integrations-uisp.md)
 - [Netzur](integrations-netzur.md)
+- [ISPBox](integrations-ispbox.md)
 - [VISP](integrations-visp.md)
 - [WISPGate](integrations-wispgate.md)
 - [Powercode](integrations-powercode.md)
@@ -43,6 +44,7 @@ writing `network.json` and `ShapedDevices.csv` as in v2.0.
 integrations-splynx
 integrations-uisp
 integrations-netzur
+integrations-ispbox
 integrations-visp
 integrations-wispgate
 integrations-powercode
@@ -91,6 +93,7 @@ remains the fallback, so names must still be unique.
 | Splynx | Yes | Network sites and AP/site nodes. |
 | Sonar | Yes | Site and AP nodes. |
 | Netzur | Partial | Only when the zone data has a stable zone ID. |
+| ISPBox | Yes | Site, AP, and router nodes with stable IDs (`ispbox:*`). |
 | VISP | Partial | When VISP IRM relationships are populated; otherwise flat attachment. |
 | Powercode | No | Builds no topology nodes. |
 | WISPGate | No | Builds no topology nodes. |

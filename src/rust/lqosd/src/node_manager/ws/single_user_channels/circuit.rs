@@ -5,7 +5,7 @@ use crate::node_manager::ws::messages::{CircuitDevicesResult, WsResponse, encode
 use crate::node_manager::ws::single_user_channels::try_send_private_payload;
 use crate::node_manager::ws::ticker::all_circuits;
 use crate::rtt_exclusions;
-use crate::shaped_devices_tracker::{catalog_rows_to_circuits, overlay_device_rates};
+use crate::shaped_devices_tracker::{catalog_rows_to_circuits, overlay_device_rates_with_catalog};
 use crate::throughput_tracker::{circuit_current_qoo, circuit_current_rtt_p50_nanos};
 use lqos_bus::{BusRequest, Circuit};
 use lqos_utils::hash_to_i64;
@@ -92,12 +92,18 @@ fn summarize_from_bridge_row(
     // lqos-74t.47: compose the three-way legs from the two per-direction medians.
     let (subscriber_rtt_nanos, internet_rtt_nanos, full_rtt_nanos) =
         crate::shaped_devices_tracker::circuit_live::rtt_legs_nanos(row.rtt_current_p50_nanos);
-    let (acm_v2_enabled, acm_override, acm_effective_enabled, acm_virtual_lane) =
-        acm_summary_for_circuit(circuit);
+    let (
+        acm_v2_enabled,
+        acm_override,
+        acm_effective_enabled,
+        acm_virtual_lane,
+        acm_virtual_lane_upload,
+    ) = acm_summary_for_circuit(circuit);
     CircuitSummaryData {
         circuit_id: circuit.to_string(),
         bytes_per_second,
         actual_bytes_per_second,
+        peer_reserved_kbps: crate::peer_coordination::peer_reserved_kbps(circuit),
         rtt_current_p50_nanos: row.rtt_current_p50_nanos,
         subscriber_rtt_nanos,
         internet_rtt_nanos,
@@ -109,6 +115,7 @@ fn summarize_from_bridge_row(
         acm_override,
         acm_effective_enabled,
         acm_virtual_lane,
+        acm_virtual_lane_upload,
         lane_flows: circuit_lane_flows(circuit),
         active_flow_count,
         // No ASN attribution exists on the bridge snapshot — asserted
@@ -125,18 +132,34 @@ fn acm_summary_for_circuit(
     Option<bool>,
     bool,
     Option<lqos_bus::AcmVirtualLaneSample>,
+    Option<lqos_bus::AcmVirtualLaneSample>,
 ) {
     let snap = crate::bridge_analytics::acm_v2_snapshot();
     let global_enabled = snap.as_ref().as_ref().is_some_and(|s| s.enabled);
     let override_val = crate::acm_overrides::override_for_circuit(circuit);
     let effective = override_val.unwrap_or(global_enabled);
-    let active_lane = snap.as_ref().as_ref().and_then(|s| {
-        s.active_lanes
-            .iter()
-            .find(|l| l.circuit_id == circuit)
-            .map(|l| l.lane)
-    });
-    (global_enabled, override_val, effective, active_lane)
+    let mut down_lane = None;
+    let mut up_lane = None;
+    if let Some(s) = snap.as_ref().as_ref() {
+        for l in &s.active_lanes {
+            if l.circuit_id != circuit {
+                continue;
+            }
+            match l.direction {
+                lqos_bus::AcmDirection::Download => {
+                    if down_lane.is_none() {
+                        down_lane = Some(l.lane);
+                    }
+                }
+                lqos_bus::AcmDirection::Upload => {
+                    if up_lane.is_none() {
+                        up_lane = Some(l.lane);
+                    }
+                }
+            }
+        }
+    }
+    (global_enabled, override_val, effective, down_lane, up_lane)
 }
 
 fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSummaryData {
@@ -208,12 +231,18 @@ fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSumma
     let (subscriber_rtt_nanos, internet_rtt_nanos, full_rtt_nanos) =
         crate::shaped_devices_tracker::circuit_live::rtt_legs_nanos(rtt_current_p50_nanos);
 
-    let (acm_v2_enabled, acm_override, acm_effective_enabled, acm_virtual_lane) =
-        acm_summary_for_circuit(circuit);
+    let (
+        acm_v2_enabled,
+        acm_override,
+        acm_effective_enabled,
+        acm_virtual_lane,
+        acm_virtual_lane_upload,
+    ) = acm_summary_for_circuit(circuit);
     CircuitSummaryData {
         circuit_id: circuit.to_string(),
         bytes_per_second,
         actual_bytes_per_second,
+        peer_reserved_kbps: crate::peer_coordination::peer_reserved_kbps(circuit),
         rtt_current_p50_nanos,
         subscriber_rtt_nanos,
         internet_rtt_nanos,
@@ -225,6 +254,7 @@ fn summarize_circuit_devices(circuit: &str, devices: &[Circuit]) -> CircuitSumma
         acm_override,
         acm_effective_enabled,
         acm_virtual_lane,
+        acm_virtual_lane_upload,
         lane_flows: circuit_lane_flows(circuit),
         active_flow_count,
         active_asn_count,
@@ -251,11 +281,11 @@ pub async fn circuit_devices_snapshot(
     // E2 by_ip join. All-or-nothing per the T2 pin: the legacy kernel
     // path is untouched when the analytics actor is inactive.
     if crate::bridge_analytics::is_active() {
-        let snapshot = crate::bridge_analytics::snapshot();
+        let snapshot = crate::bridge_analytics::snapshot_arc();
         let catalog = lqos_network_devices::shaped_devices_catalog();
         let catalog_devices = catalog.devices_for_circuit_id(circuit);
         let mut devices = catalog_rows_to_circuits(&catalog_devices);
-        overlay_device_rates(&mut devices, &snapshot.by_ip, &snapshot.by_circuit_id);
+        overlay_device_rates_with_catalog(&mut devices, &snapshot, &catalog);
         return devices;
     }
     all_circuits(bus_tx)
@@ -308,8 +338,39 @@ pub fn circuit_devices_result(circuit: String, devices: Vec<Circuit>) -> WsRespo
 mod t2a_tests {
     use super::*;
     use crate::bridge_analytics::IpLiveRow;
-    use fxhash::FxHashSet;
+    use fxhash::{FxHashMap, FxHashSet};
+    use lqos_config::{ConfigShapedDevices, ShapedDevice};
     use std::net::IpAddr;
+    use std::sync::Arc;
+
+    fn overlay_for_test(
+        devices: &mut [Circuit],
+        by_ip: &FxHashMap<IpAddr, IpLiveRow>,
+    ) {
+        let catalog_devices = devices
+            .iter()
+            .map(|device| ShapedDevice {
+                circuit_id: device.circuit_id.clone().unwrap_or_default(),
+                circuit_name: device.circuit_name.clone().unwrap_or_default(),
+                device_id: device.device_id.clone().unwrap_or_default(),
+                device_name: device.device_name.clone().unwrap_or_default(),
+                parent_node: device.parent_node.clone().unwrap_or_default(),
+                ipv4: match device.ip {
+                    IpAddr::V4(ip) => vec![(ip, 32)],
+                    IpAddr::V6(_) => Vec::new(),
+                },
+                ..Default::default()
+            })
+            .collect::<Vec<_>>();
+        let mut shaped = ConfigShapedDevices::default();
+        shaped.replace_with_new_data(catalog_devices);
+        let catalog = lqos_network_devices::ShapedDevicesCatalog::from_shaped_devices(Arc::new(shaped));
+        let snapshot = Arc::new(crate::bridge_analytics::BridgeStatsSnapshot {
+            by_ip: by_ip.clone(),
+            ..Default::default()
+        });
+        overlay_device_rates_with_catalog(devices, &snapshot, &catalog);
+    }
 
     fn device(ip: IpAddr) -> Circuit {
         Circuit {
@@ -339,10 +400,10 @@ mod t2a_tests {
                 DownUpOrder { down: 0, up: 0 },
             ),
             circuit_id: Some("c1".to_string()),
-            device_id: Some("d1".to_string()),
+            device_id: Some(format!("dev-{ip}")),
             parent_node: Some("ap".to_string()),
             circuit_name: Some("c1".to_string()),
-            device_name: Some("dev1".to_string()),
+            device_name: Some(format!("dev-{ip}")),
             plan: DownUpOrder { down: 0.0, up: 0.0 },
             last_seen_nanos: 0,
         }
@@ -372,7 +433,7 @@ mod t2a_tests {
         );
 
         let mut devices = vec![device(ip_a), device(ip_b)];
-        overlay_device_rates(&mut devices, &by_ip_map, &fxhash::FxHashMap::default());
+        overlay_for_test(&mut devices, &by_ip_map);
 
         // Matched device: shaped headline + actual companion + sample.
         assert_eq!(devices[0].bytes_per_second.down, 900);
@@ -420,7 +481,7 @@ mod t2a_tests {
             },
         );
         let mut devices = vec![device(ip_a), device(ip_b)];
-        overlay_device_rates(&mut devices, &by_ip_map, &fxhash::FxHashMap::default());
+        overlay_for_test(&mut devices, &by_ip_map);
 
         let mut dns_histogram = vec![0u64; 50];
         dns_histogram[1] = 2;
@@ -542,6 +603,42 @@ mod t2a_tests {
             &[other_slot_flow, slot_flow_a, slot_flow_b],
         );
         assert_eq!(active.active_flow_count, 2);
+    }
+
+    #[test]
+    fn bridge_path_summary_carries_published_peer_reserved_kbps_by_exact_circuit_id() {
+        let _guard = crate::peer_coordination::PeerReservationsTestGuard::new();
+        let reservations = std::sync::Arc::new(
+            crate::peer_coordination::PeerReservations::from_entries(&[("c1", 5_000, 2_500)]),
+        );
+        crate::peer_coordination::publish_peer_reserved_kbps(Some(&reservations));
+        let devices = vec![device("100.97.0.1".parse().expect("test invariant"))];
+        let row = crate::bridge_analytics::translate::CircuitLiveRow::default();
+
+        let c1 = summarize_from_bridge_row("c1", &devices, &row, &FxHashSet::default(), &[]);
+        assert_eq!(
+            c1.peer_reserved_kbps,
+            DownUpOrder::new(5_000, 2_500)
+        );
+        let other = summarize_from_bridge_row("c2", &devices, &row, &FxHashSet::default(), &[]);
+        assert_eq!(other.peer_reserved_kbps, DownUpOrder::zeroed());
+    }
+
+    #[test]
+    fn kernel_path_summary_carries_published_peer_reserved_kbps_by_exact_circuit_id() {
+        let _guard = crate::peer_coordination::PeerReservationsTestGuard::new();
+        let _mode = crate::bridge_analytics::with_bridge_mode(false);
+        let reservations = std::sync::Arc::new(
+            crate::peer_coordination::PeerReservations::from_entries(&[("c1", 1_000, 500)]),
+        );
+        crate::peer_coordination::publish_peer_reserved_kbps(Some(&reservations));
+        let devices = vec![device("100.97.0.1".parse().expect("test invariant"))];
+
+        let c1 = summarize_circuit_devices("c1", &devices);
+        assert_eq!(c1.peer_reserved_kbps, DownUpOrder::new(1_000, 500));
+        assert_eq!(c1.circuit_id, "c1");
+        let other = summarize_circuit_devices("c2", &devices);
+        assert_eq!(other.peer_reserved_kbps, DownUpOrder::zeroed());
     }
 }
 

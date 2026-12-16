@@ -57,6 +57,13 @@ mod published_channels;
 mod single_user_channels;
 mod ticker;
 
+/// The ACM v2 summary mapping, shared with the `/api/v3/virtual_lanes` document.
+///
+/// The module stays private to the ticker; only this one pure function is
+/// re-exported, so the API reads the same fleet mapping the Virtual Lanes page
+/// does without widening the WebSocket surface.
+pub(crate) use ticker::acm_v2::acm_v2_summary_data_with_context;
+
 const WS_VERSION: &str = include_str!("../../../../VERSION_STRING");
 const HANDSHAKE_TIMEOUT_SECS: u64 = 10;
 const CONTROL_CHANNEL_SEND_TIMEOUT: Duration = Duration::from_secs(5);

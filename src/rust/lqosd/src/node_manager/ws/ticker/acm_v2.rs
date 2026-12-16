@@ -62,7 +62,7 @@ pub(crate) fn acm_v2_summary_data_with_context(
             .active_lanes
             .iter()
             .map(|row| {
-                let key = (row.circuit_id.clone(), row.lane.lane_epoch);
+                let key = (row.circuit_id.clone(), row.direction, row.lane.lane_epoch);
                 let entry_peak_delta_us = tracker
                     .entry_peak_by_key
                     .get(&key)
@@ -72,6 +72,7 @@ pub(crate) fn acm_v2_summary_data_with_context(
                 let attention_reason = tracker.attention_reason_by_key.get(&key).cloned();
                 AcmV2LaneSummaryRow {
                     bridge_circuit_id: row.bridge_circuit_id,
+                    direction: row.direction,
                     circuit_id: row.circuit_id.clone(),
                     circuit_name: row.circuit_name.clone(),
                     parent_node: row.parent_node.clone(),
@@ -89,6 +90,7 @@ pub(crate) fn acm_v2_summary_data_with_context(
             .iter()
             .map(|node| AcmV2SharedNodeSummaryRow {
                 node_id: node.node_id,
+                direction: node.direction,
                 node_name: node.node_name.clone(),
                 signals: node.signals,
             })
@@ -165,12 +167,14 @@ mod tests {
             shared_node_signals: 7,
             active_lanes: vec![AcmV2ResolvedLane {
                 bridge_circuit_id: 1,
+                direction: lqos_bus::AcmDirection::Download,
                 circuit_id: "cust-101".to_string(),
                 circuit_name: "Smith Home".to_string(),
                 parent_node: "AP-North-1".to_string(),
                 reason: "LocalMultiFlowSiblingFlow".to_string(),
                 member_flow_hashes: vec![0x1234, 0x5678],
                 lane: AcmVirtualLaneSample {
+                    direction: lqos_bus::AcmDirection::Download,
                     lane_epoch: 3,
                     state: AcmVirtualLaneState::Hold,
                     lane_rate_bps: 34_200_000,
@@ -191,6 +195,7 @@ mod tests {
             }],
             shared_nodes: vec![AcmV2ResolvedSharedNode {
                 node_id: 2,
+                direction: lqos_bus::AcmDirection::Download,
                 node_name: "AP-South-2".to_string(),
                 signals: 7,
             }],
@@ -218,12 +223,14 @@ mod tests {
             shared_node_signals: 0,
             active_lanes: vec![AcmV2ResolvedLane {
                 bridge_circuit_id: 2,
+                direction: lqos_bus::AcmDirection::Upload,
                 circuit_id: "cust-202".to_string(),
                 circuit_name: "Jones".to_string(),
                 parent_node: "AP-East".to_string(),
                 reason: "LocalMultiFlowSiblingFlow".to_string(),
                 member_flow_hashes: vec![],
                 lane: AcmVirtualLaneSample {
+                    direction: lqos_bus::AcmDirection::Upload,
                     lane_epoch: 5,
                     state: AcmVirtualLaneState::Hold,
                     lane_rate_bps: 25_000_000,
@@ -238,7 +245,10 @@ mod tests {
             shared_nodes: vec![],
         };
         let mut peaks = HashMap::new();
-        peaks.insert(("cust-202".to_string(), 5), 95_000);
+        peaks.insert(
+            ("cust-202".to_string(), lqos_bus::AcmDirection::Upload, 5),
+            95_000,
+        );
         let tracker = VirtualLanesTrackerSnapshot {
             entry_peak_by_key: peaks,
             active_secs_by_key: HashMap::new(),

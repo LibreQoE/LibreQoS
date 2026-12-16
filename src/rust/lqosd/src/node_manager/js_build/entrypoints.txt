@@ -41,6 +41,7 @@ config_integration.js
 config_integrations.js
 config_splynx.js
 config_netzur.js
+config_ispbox.js
 config_visp.js
 config_uisp.js
 config_powercode.js
@@ -51,6 +52,7 @@ config_network.js
 config_devices.js
 config_users.js
 config_wispgate.js
+config_peer_coordination.js
 chatbot.js
 executive_worst_sites.js
 executive_oversubscribed_sites.js

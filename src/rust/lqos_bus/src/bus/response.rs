@@ -85,6 +85,10 @@ pub struct LtsCapabilitiesSummary {
     /// `None` when the host exposes no usable identifier.
     #[serde(default)]
     pub hardware_id: Option<String>,
+    /// Negotiated Insight ingest wire protocol (`None` before negotiation,
+    /// `Some(2)` sticky fallback, `Some(3)` negotiated v3).
+    #[serde(default)]
+    pub wire_protocol: Option<u8>,
 }
 
 /// QoO history and latest values for a dashboard entity.

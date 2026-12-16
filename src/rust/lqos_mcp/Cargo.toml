@@ -21,6 +21,7 @@ serde_json = "1"
 
 [dev-dependencies]
 lqos_config = { path = "../lqos_config" }
+lqos_utils = { path = "../lqos_utils" }
 reqwest = { version = "0.13", default-features = false }
 rmcp = { version = "=3.11.0", default-features = false, features = [
     "client",

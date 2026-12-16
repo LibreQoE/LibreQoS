@@ -1442,7 +1442,8 @@ pub async fn build_imported_full2_bundle(
     require_configured_root_site: bool,
 ) -> Result<ImportedTopologyBundle, UispIntegrationError> {
     let build_started = Instant::now();
-    let uisp_data = UispData::fetch_uisp_data(config.clone(), ip_ranges).await?;
+    let (uisp_data, telemetry_candidates) =
+        UispData::fetch_uisp_data(config.clone(), ip_ranges).await?;
     // §`lqos-74t.11` G2: the no-path latch lives in ONE poll-scoped instance,
     // loaded here and persisted after a successful build. The integration runs
     // as a FRESH subprocess per poll, so the state MUST be file-backed.
@@ -1459,9 +1460,24 @@ pub async fn build_imported_full2_bundle(
         now_unix,
     )
     .await;
+    // Failed polls send nothing; successful polls always emit a snapshot,
+    // including an empty `[]` when no shaped device matched.
+    let poll_snapshot = crate::device_telemetry::telemetry_snapshot_for_poll(
+        result
+            .as_ref()
+            .ok()
+            .map(|bundle| &bundle.shaped_devices),
+        &telemetry_candidates,
+    );
     if result.is_ok() {
         latch.prune();
         latch.save();
+    }
+    if let Some(snapshot) = poll_snapshot
+        && let Err(err) =
+            crate::device_telemetry::submit_device_telemetry_snapshot(&snapshot).await
+    {
+        warn!("Unable to submit device telemetry snapshot: {err:?}");
     }
     result
 }

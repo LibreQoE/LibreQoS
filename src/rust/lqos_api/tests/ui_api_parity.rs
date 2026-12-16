@@ -93,6 +93,10 @@ fn measured_direction() -> QueueSampleDirection {
         kind: "cake".to_string(),
         tins_available: true,
         counters_available: true,
+        diffserv_mode: lqos_bus::QueueDiffservMode::Diffserv4,
+        tin_count: 4,
+        sojourn_window_ms: 1_000,
+        per_tin_counters: true,
         sent_bytes: Some(123_456_789),
         drop_pkts: Some(7),
         aqm_marks: Some(11),
@@ -101,14 +105,22 @@ fn measured_direction() -> QueueSampleDirection {
         memory_used: 98_304,
         tins: vec![
             QueueSampleTin {
+                tin: 0,
                 sent_bytes: 100_000_000,
                 backlog_bytes: 49_152,
                 sojourn_p99_ns: 3_500_000,
+                sojourn_samples: Some(4),
+                drop_pkts: Some(3),
+                aqm_marks: Some(2),
             },
             QueueSampleTin {
+                tin: 1,
                 sent_bytes: 23_456_789,
                 backlog_bytes: 16_384,
                 sojourn_p99_ns: 1_250_000,
+                sojourn_samples: Some(2),
+                drop_pkts: Some(1),
+                aqm_marks: Some(1),
             },
         ],
     }
@@ -128,6 +140,7 @@ fn unmeasured_direction() -> QueueSampleDirection {
         queue_depth_pkts: 3,
         memory_used: 4_096,
         tins: Vec::new(),
+        ..QueueSampleDirection::default()
     }
 }
 
@@ -149,7 +162,9 @@ fn direction_with_tins_but_no_tin_attribution() -> QueueSampleDirection {
             sent_bytes: 900,
             backlog_bytes: 256,
             sojourn_p99_ns: 1_000_000,
+            ..Default::default()
         }],
+        ..QueueSampleDirection::default()
     }
 }
 
@@ -216,8 +231,17 @@ fn queue_sample_maps_gauges_counters_flags_and_tins() {
     assert_eq!(download.backlog_bytes, 65_536);
     assert_eq!(download.queue_depth_pkts, 42);
     assert_eq!(download.memory_used, 98_304);
+    assert_eq!(download.diffserv_mode, lqos_api::api::CircuitQueueDiffservMode::Diffserv4);
+    assert_eq!(download.tin_count, 4);
+    assert_eq!(download.sojourn_window_ms, 1_000);
+    assert!(download.per_tin_counters);
     assert_eq!(download.tins.len(), 2);
-    assert_eq!(download.tins[0].sojourn_p99_ns, 3_500_000);
+    assert_eq!(download.tins[0].tin, 0);
+    assert_eq!(download.tins[0].name, "best_effort");
+    assert_eq!(download.tins[0].sojourn_p99_ns, Some(3_500_000));
+    assert_eq!(download.tins[0].sojourn_samples, Some(4));
+    assert_eq!(download.tins[0].drop_pkts, Some(3));
+    assert_eq!(download.tins[0].aqm_marks, Some(2));
     assert_eq!(download.tins[0].sent_bytes, 100_000_000);
     assert_eq!(download.tins[1].backlog_bytes, 16_384);
 
@@ -317,6 +341,7 @@ fn queue_acm_maps_the_detector_row_and_stays_optional() {
         },
         upload: AcmDirectionSample::default(),
         virtual_lane: None,
+        virtual_lane_upload: None,
     };
     let mut store = snapshot_with(measured_direction(), measured_direction());
     store.acm = Some(acm);
@@ -338,9 +363,10 @@ fn queue_acm_maps_the_detector_row_and_stays_optional() {
     assert_eq!(json["acm"]["download"]["p50_rtt_us"], 58);
     assert!(json["acm"]["virtual_lane"].is_null());
 
-    // ACM v2 active virtual lane maps cleanly through API JSON.
+    // ACM v2 active virtual lanes (download + upload) map cleanly through API JSON.
     let mut acm_with_lane = acm;
     acm_with_lane.virtual_lane = Some(lqos_bus::AcmVirtualLaneSample {
+        direction: lqos_bus::AcmDirection::Download,
         lane_epoch: 2,
         state: lqos_bus::AcmVirtualLaneState::Hold,
         lane_rate_bps: 34_200_000,
@@ -358,6 +384,14 @@ fn queue_acm_maps_the_detector_row_and_stays_optional() {
         drain_pulses: 2,
         probe_steps: 6,
     });
+    acm_with_lane.virtual_lane_upload = Some(lqos_bus::AcmVirtualLaneSample {
+        direction: lqos_bus::AcmDirection::Upload,
+        lane_epoch: 3,
+        lane_rate_bps: 12_000_000,
+        plan_rate_bps: 100_000_000,
+        achieved_bps: 11_500_000,
+        ..acm_with_lane.virtual_lane.unwrap()
+    });
     let mut store_lane = snapshot_with(measured_direction(), measured_direction());
     store_lane.acm = Some(acm_with_lane);
     let payload_lane = lqos_api::api::CircuitQueueResponse::from_bus(
@@ -365,8 +399,11 @@ fn queue_acm_maps_the_detector_row_and_stays_optional() {
         Some(store_lane),
     );
     let json_lane = serde_json::to_value(&payload_lane).expect("serialize lane payload");
+    assert_eq!(json_lane["acm"]["virtual_lane"]["direction"], "download");
     assert_eq!(json_lane["acm"]["virtual_lane"]["state"], "hold");
     assert_eq!(json_lane["acm"]["virtual_lane"]["lane_rate_bps"], 34_200_000);
+    assert_eq!(json_lane["acm"]["virtual_lane_upload"]["direction"], "upload");
+    assert_eq!(json_lane["acm"]["virtual_lane_upload"]["lane_rate_bps"], 12_000_000);
 
     // Detector off / no row: the field is null and must not be fabricated.
     let absent = lqos_api::api::CircuitQueueResponse::from_bus(

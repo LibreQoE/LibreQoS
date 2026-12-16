@@ -93,6 +93,19 @@ pub struct AcmDirectionSample {
     pub leaf_memory_bytes: u64,
 }
 
+/// Traffic direction for an ACM v2 virtual lane or shared-node signal.
+#[derive(
+    Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default,
+    Allocative,
+)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum AcmDirection {
+    #[default]
+    Download,
+    Upload,
+}
+
 /// ACM v2 virtual-lane rate-controller state, mirrored from the bridge.
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +124,8 @@ pub enum AcmVirtualLaneState {
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
 #[allow(missing_docs)]
 pub struct AcmVirtualLaneSample {
+    #[serde(default)]
+    pub direction: AcmDirection,
     pub lane_epoch: u64,
     #[serde(default)]
     pub state: AcmVirtualLaneState,
@@ -140,6 +155,8 @@ pub struct AcmCircuitSample {
     pub upload: AcmDirectionSample,
     #[serde(default)]
     pub virtual_lane: Option<AcmVirtualLaneSample>,
+    #[serde(default)]
+    pub virtual_lane_upload: Option<AcmVirtualLaneSample>,
 }
 
 /// `.115`: one bridge collector sample of a circuit's qdisc state.
@@ -173,12 +190,34 @@ pub struct QueueSampleSnapshot {
 /// `.115`: one direction's sample. `sent_bytes`/`drop_pkts`/`aqm_marks` are
 /// cumulative and `None` when `counters_available=false` (non-CAKE/unavailable);
 /// `backlog_bytes`/`queue_depth_pkts`/`memory_used` are gauges.
+/// CAKE diffserv mode carried on the bus queue sample. Additive enum; old
+/// daemons omit it (`Unknown`) and use the legacy positional tin rows.
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default, Allocative)]
+#[serde(rename_all = "snake_case")]
+#[allow(missing_docs)]
+pub enum QueueDiffservMode {
+    #[default]
+    Unknown,
+    Diffserv4,
+    Diffserv8,
+}
+
 #[allow(missing_docs)]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, Allocative)]
 pub struct QueueSampleDirection {
     pub kind: String,
     pub tins_available: bool,
     pub counters_available: bool,
+    #[serde(default)]
+    pub diffserv_mode: QueueDiffservMode,
+    #[serde(default)]
+    pub tin_count: u8,
+    #[serde(default)]
+    pub sojourn_window_ms: u64,
+    /// Whether each tin row carries per-tin drops/marks (new bridge wire).
+    /// When false the rows are legacy and drops/marks stay direction-level.
+    #[serde(default)]
+    pub per_tin_counters: bool,
     pub sent_bytes: Option<u64>,
     pub drop_pkts: Option<u64>,
     pub aqm_marks: Option<u64>,
@@ -193,9 +232,22 @@ pub struct QueueSampleDirection {
 #[allow(missing_docs)]
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, Allocative)]
 pub struct QueueSampleTin {
+    #[serde(default)]
+    pub tin: u8,
     pub sent_bytes: u64,
     pub backlog_bytes: u64,
+    /// Representative estimate in ns when the bridge supplied a window; the
+    /// legacy upper-edge value for old bridges.
     pub sojourn_p99_ns: u64,
+    /// Window sample count; `None` on a legacy bridge without the capability.
+    #[serde(default)]
+    pub sojourn_samples: Option<u64>,
+    /// Per-tin cumulative drops; `None` on a legacy bridge.
+    #[serde(default)]
+    pub drop_pkts: Option<u64>,
+    /// Per-tin cumulative AQM/ECN marks; `None` on a legacy bridge.
+    #[serde(default)]
+    pub aqm_marks: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Default, Allocative)]

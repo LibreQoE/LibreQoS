@@ -1,12 +1,12 @@
-//! `/circuit/{circuit_id}/queue`: the daemon's cached bridge queue sample for
-//! one circuit.
+//! `/circuit/{circuit_id}/queue`: the daemon's bridge queue snapshot for one
+//! circuit.
 //!
 //! This is the REST home for the per-circuit qdisc gauges and per-tin counters
 //! the circuit page reads over the web UI's socket. The source is the daemon's
-//! in-process bridge-analytics cache (`BusRequest::GetRawQueueData`), so the
-//! endpoint reports exactly what the bridge last collected: no poll of its own,
-//! no second sampler, and no synthesized zero for a value the bridge did not
-//! measure.
+//! always-on in-process bridge-analytics snapshot (`BusRequest::GetRawQueueData`),
+//! built for every live circuit by the existing bridge poll: no poll of its own,
+//! no second sampler, no UI/subscription dependency, and no synthesized zero for
+//! a value the bridge did not measure.
 
 use axum::{Json, extract::Path, http::StatusCode};
 use lqos_bus::{
@@ -19,10 +19,10 @@ use utoipa::ToSchema;
 /// One circuit's queue sample, as `/circuit/{circuit_id}/queue` reports it.
 ///
 /// `available: false` means the bus answered `RawQueueData(None)`: no bridge
-/// sample is cached for this circuit, or the circuit is unknown to the bridge.
-/// The bus cannot tell those two apart, so neither does this endpoint; every
-/// sample field is `null` and both directions are `null`. The endpoint never
-/// zero-fills an unavailable sample, and never answers `404` for one.
+/// snapshot row exists for this circuit yet, or the circuit is unknown to the
+/// bridge. The bus cannot tell those two apart, so neither does this endpoint;
+/// every sample field is `null` and both directions are `null`. The endpoint
+/// never zero-fills an unavailable sample, and never answers `404` for one.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq)]
 pub struct CircuitQueueResponse {
     /// The circuit ID the sample was requested for.
@@ -108,6 +108,15 @@ pub struct CircuitAcmDirection {
     pub leaf_memory_bytes: u64,
 }
 
+/// Traffic direction for an ACM v2 virtual lane.
+#[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitAcmLaneDirection {
+    #[default]
+    Download,
+    Upload,
+}
+
 /// ACM v2 virtual-lane controller state (mirrors the bridge).
 #[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -124,6 +133,8 @@ pub enum CircuitAcmVirtualLaneState {
 /// ACM v2 live virtual-lane performance snapshot for a circuit.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct CircuitAcmVirtualLane {
+    #[serde(default)]
+    pub direction: CircuitAcmLaneDirection,
     pub lane_epoch: u64,
     #[serde(default)]
     pub state: CircuitAcmVirtualLaneState,
@@ -152,6 +163,8 @@ pub struct CircuitAcm {
     pub upload: CircuitAcmDirection,
     #[serde(default)]
     pub virtual_lane: Option<CircuitAcmVirtualLane>,
+    #[serde(default)]
+    pub virtual_lane_upload: Option<CircuitAcmVirtualLane>,
 }
 
 impl From<lqos_bus::AcmClass> for CircuitAcmClass {
@@ -198,6 +211,15 @@ impl From<lqos_bus::AcmDirectionSample> for CircuitAcmDirection {
     }
 }
 
+impl From<lqos_bus::AcmDirection> for CircuitAcmLaneDirection {
+    fn from(value: lqos_bus::AcmDirection) -> Self {
+        match value {
+            lqos_bus::AcmDirection::Download => Self::Download,
+            lqos_bus::AcmDirection::Upload => Self::Upload,
+        }
+    }
+}
+
 impl From<lqos_bus::AcmVirtualLaneState> for CircuitAcmVirtualLaneState {
     fn from(value: lqos_bus::AcmVirtualLaneState) -> Self {
         use lqos_bus::AcmVirtualLaneState as From;
@@ -215,6 +237,7 @@ impl From<lqos_bus::AcmVirtualLaneState> for CircuitAcmVirtualLaneState {
 impl From<lqos_bus::AcmVirtualLaneSample> for CircuitAcmVirtualLane {
     fn from(value: lqos_bus::AcmVirtualLaneSample) -> Self {
         Self {
+            direction: value.direction.into(),
             lane_epoch: value.lane_epoch,
             state: value.state.into(),
             lane_rate_bps: value.lane_rate_bps,
@@ -243,7 +266,42 @@ impl From<lqos_bus::AcmCircuitSample> for CircuitAcm {
             download: value.download.into(),
             upload: value.upload.into(),
             virtual_lane: value.virtual_lane.map(CircuitAcmVirtualLane::from),
+            virtual_lane_upload: value.virtual_lane_upload.map(CircuitAcmVirtualLane::from),
         }
+    }
+}
+
+/// Configured CAKE diffserv mode for a queue direction.
+#[derive(Serialize, Deserialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CircuitQueueDiffservMode {
+    #[default]
+    Unknown,
+    Diffserv4,
+    Diffserv8,
+}
+
+impl From<lqos_bus::QueueDiffservMode> for CircuitQueueDiffservMode {
+    fn from(value: lqos_bus::QueueDiffservMode) -> Self {
+        match value {
+            lqos_bus::QueueDiffservMode::Unknown => Self::Unknown,
+            lqos_bus::QueueDiffservMode::Diffserv4 => Self::Diffserv4,
+            lqos_bus::QueueDiffservMode::Diffserv8 => Self::Diffserv8,
+        }
+    }
+}
+
+/// Stable API name for a CAKE tin id in the configured diffserv mode.
+fn tin_name(mode: CircuitQueueDiffservMode, tin: u8) -> String {
+    match (mode, tin) {
+        // cake_core internal diffserv4 order: BE=0, Bulk=1, Video=2, Voice=3.
+        (CircuitQueueDiffservMode::Diffserv4, 0) => "best_effort".to_string(),
+        (CircuitQueueDiffservMode::Diffserv4, 1) => "bulk".to_string(),
+        (CircuitQueueDiffservMode::Diffserv4, 2) => "video".to_string(),
+        (CircuitQueueDiffservMode::Diffserv4, 3) => "voice".to_string(),
+        (CircuitQueueDiffservMode::Diffserv8, index) => format!("diffserv8_tin_{index}"),
+        (CircuitQueueDiffservMode::Unknown, index) => format!("tin_{index}"),
+        (CircuitQueueDiffservMode::Diffserv4, index) => format!("diffserv4_tin_{index}"),
     }
 }
 
@@ -258,6 +316,21 @@ pub struct CircuitQueueDirection {
     /// `sent_bytes`, `drop_pkts` and `aqm_marks` are `null`: a non-CAKE or
     /// unavailable direction is never presented as a zero rate.
     pub counters_available: bool,
+    /// Configured CAKE diffserv mode for this direction.
+    #[serde(default)]
+    pub diffserv_mode: CircuitQueueDiffservMode,
+    /// Number of active tins in the configured mode (4 for diffserv4, 8 for
+    /// diffserv8; 0 on a legacy bridge without this field).
+    #[serde(default)]
+    pub tin_count: u8,
+    /// Duration of the sojourn sample window represented by the per-tin
+    /// sojourn statistics, in milliseconds (0 when not reported).
+    #[serde(default)]
+    pub sojourn_window_ms: u64,
+    /// Whether each tin row carries per-tin drops/marks (both directions on
+    /// this wire). When false, drops/marks are direction-level only.
+    #[serde(default)]
+    pub per_tin_counters: bool,
     /// Cumulative bytes sent, or `null` when `counters_available` is `false`.
     pub sent_bytes: Option<u64>,
     /// Cumulative packets dropped, or `null` when `counters_available` is
@@ -272,29 +345,55 @@ pub struct CircuitQueueDirection {
     pub queue_depth_pkts: u64,
     /// Current qdisc memory use in bytes (a gauge).
     pub memory_used: u64,
-    /// One row per CAKE tin; empty when `tins_available` is `false`.
+    /// One row per active CAKE tin; empty when `tins_available` is `false`.
     pub tins: Vec<CircuitQueueTin>,
 }
 
 /// One CAKE tin's counters and gauges.
 #[derive(Serialize, Deserialize, ToSchema, Clone, Debug, PartialEq)]
 pub struct CircuitQueueTin {
+    /// Stable CAKE tin id (diffserv4 internal order: 0=best_effort,
+    /// 1=bulk, 2=video, 3=voice).
+    #[serde(default)]
+    pub tin: u8,
+    /// Stable tin name derived from `(diffserv_mode, tin)`: diffserv4 uses
+    /// `best_effort`/`bulk`/`video`/`voice`; diffserv8 uses
+    /// `diffserv8_tin_{index}`.
+    pub name: String,
     /// Cumulative bytes sent through this tin.
     pub sent_bytes: u64,
     /// Current backlog in bytes for this tin.
     pub backlog_bytes: u64,
-    /// Current 99th-percentile sojourn time for this tin, in nanoseconds.
-    pub sojourn_p99_ns: u64,
+    /// Representative 99th-percentile sojourn estimate for this tin, in
+    /// nanoseconds. `null` when the bridge reported a valid window with zero
+    /// samples. Legacy bridges without window metadata keep their raw value.
+    pub sojourn_p99_ns: Option<u64>,
+    /// Number of sojourn samples in the reported window. `null` on a legacy
+    /// bridge without the capability.
+    #[serde(default)]
+    pub sojourn_samples: Option<u64>,
+    /// Cumulative packets dropped by this tin (queue-limit + AQM), or `null`
+    /// on a legacy bridge without per-tin drops/marks.
+    #[serde(default)]
+    pub drop_pkts: Option<u64>,
+    /// Cumulative AQM/ECN marks for this tin, or `null` on a legacy bridge.
+    #[serde(default)]
+    pub aqm_marks: Option<u64>,
 }
 
 impl From<QueueSampleDirection> for CircuitQueueDirection {
     fn from(value: QueueSampleDirection) -> Self {
         let counters = value.counters_available;
         let tins_available = value.tins_available;
+        let diffserv_mode: CircuitQueueDiffservMode = value.diffserv_mode.into();
         Self {
             kind: value.kind,
             tins_available,
             counters_available: counters,
+            diffserv_mode,
+            tin_count: value.tin_count,
+            sojourn_window_ms: value.sojourn_window_ms,
+            per_tin_counters: value.per_tin_counters,
             // The availability flag is authoritative: a direction the bridge
             // marked unavailable keeps its counters `null` even if the wire
             // carried a stale number.
@@ -310,10 +409,21 @@ impl From<QueueSampleDirection> for CircuitQueueDirection {
                 value
                     .tins
                     .into_iter()
-                    .map(|tin| CircuitQueueTin {
-                        sent_bytes: tin.sent_bytes,
-                        backlog_bytes: tin.backlog_bytes,
-                        sojourn_p99_ns: tin.sojourn_p99_ns,
+                    .map(|tin| {
+                        let sojourn_p99_ns = match tin.sojourn_samples {
+                            Some(0) => None,
+                            Some(_) | None => Some(tin.sojourn_p99_ns),
+                        };
+                        CircuitQueueTin {
+                            tin: tin.tin,
+                            name: tin_name(diffserv_mode, tin.tin),
+                            sent_bytes: tin.sent_bytes,
+                            backlog_bytes: tin.backlog_bytes,
+                            sojourn_p99_ns,
+                            sojourn_samples: tin.sojourn_samples,
+                            drop_pkts: tin.drop_pkts,
+                            aqm_marks: tin.aqm_marks,
+                        }
                     })
                     .collect()
             } else {
@@ -437,17 +547,18 @@ async fn fetch_circuit_queue(
     ))
 }
 
-/// Return the daemon's cached bridge queue sample for one circuit.
+/// Return the daemon's latest bridge queue snapshot for one circuit.
 ///
-/// This is a read of the daemon's cache, not a poll: the sample's own age is
-/// carried in the payload so a client can decide whether it is fresh enough.
+/// This is a read of the daemon's always-on snapshot, not a poll: the sample's
+/// own age is carried in the payload so a client can decide whether it is fresh
+/// enough.
 #[utoipa::path(
     get,
     path = "/circuit/{circuit_id}/queue",
-    summary = "Cached queue sample for a circuit",
-    description = "Return the daemon's cached bridge queue sample for one circuit: per-direction backlog, queue depth, memory, counters and per-tin sojourn p99. A circuit with no cached sample answers 200 with available=false and null directions; the endpoint does not manufacture a 404.",
+    summary = "Queue snapshot for a circuit",
+    description = "Return the daemon's latest bridge queue snapshot for one circuit: per-direction backlog, queue depth, memory, counters and per-tin rows (diffserv mode/count, stable ids/names, windowed sojourn estimates and, when supported, per-tin drops/marks). A circuit with no snapshot answers 200 with available=false and null directions; the endpoint does not manufacture a 404.",
     responses(
-        (status = 200, description = "The cached queue sample, or an explicit unavailable payload when the bridge has no sample for this circuit.", body = CircuitQueueResponse),
+        (status = 200, description = "The latest queue snapshot row, or an explicit unavailable payload when the bridge has no sample for this circuit.", body = CircuitQueueResponse),
         (status = 401, description = "Return 401 Unauthorized if the x-bearer API key is missing or invalid.", body = String),
         (status = 500, description = "Return 500 Internal Server Error if the lqosd bus is not available or answers with an unexpected payload.", body = String),
     ),

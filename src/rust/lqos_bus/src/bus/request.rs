@@ -352,6 +352,21 @@ pub enum BusRequest {
         blob: Vec<u8>,
     },
 
+    /// Submit one ordered chunk of a CBOR-encoded `Vec<DeviceTelemetry>`
+    /// snapshot. All chunks of one snapshot share `snapshot_id` and
+    /// `total_parts`; only a contiguous `part` sequence `0..total_parts` is
+    /// assembled and decoded by `lqosd`.
+    DeviceTelemetryBlob {
+        /// Producer-assigned snapshot identifier (strictly increasing).
+        snapshot_id: u64,
+        /// Zero-based ordered chunk index.
+        part: u32,
+        /// Total chunks expected for this snapshot.
+        total_parts: u32,
+        /// Chunk bytes (at most `DEVICE_TELEMETRY_BLOB_CHUNK_BYTES`).
+        blob: Vec<u8>,
+    },
+
     /// Finish a blackboard session
     BlackboardFinish,
 
@@ -583,6 +598,7 @@ impl BusRequest {
             Self::IpProtocolSummary => "IpProtocolSummary",
             Self::BlackboardData { .. } => "BlackboardData",
             Self::BlackboardBlob { .. } => "BlackboardBlob",
+            Self::DeviceTelemetryBlob { .. } => "DeviceTelemetryBlob",
             Self::BlackboardFinish => "BlackboardFinish",
             Self::GetStormguardStats => "GetStormguardStats",
             Self::GetStormguardDebug => "GetStormguardDebug",
@@ -748,6 +764,16 @@ mod tests {
             }
             .kind(),
             "TopFlows"
+        );
+        assert_eq!(
+            BusRequest::DeviceTelemetryBlob {
+                snapshot_id: 1,
+                part: 0,
+                total_parts: 1,
+                blob: vec![0x80],
+            }
+            .kind(),
+            "DeviceTelemetryBlob"
         );
     }
 }

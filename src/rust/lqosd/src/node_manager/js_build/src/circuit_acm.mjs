@@ -106,6 +106,7 @@ function acmCatalogKeyRefs() {
         t("circuit.acm.lanes.plan_lane"),
         t("circuit.acm.lanes.plan_state"),
         t("circuit.acm.lanes.virtual_lane_down"),
+        t("circuit.acm.lanes.virtual_lane_up"),
         t("circuit.acm.lanes.filter.all"),
         t("circuit.acm.lanes.filter.virtual"),
         t("circuit.acm.lanes.filter.plan"),
@@ -300,18 +301,25 @@ export function acmRows(acm) {
     ];
 }
 
-function resolveStatusBanner(acm, lane, context, translate) {
-    if (lane) {
+function resolveStatusBanner(acm, laneDown, laneUp, context, translate) {
+    const primaryLane = laneDown || laneUp;
+    if (primaryLane) {
+        const isUpOnly = !laneDown && Boolean(laneUp);
+        const totalFlows = Number(laneDown?.member_flows ?? 0) + Number(laneUp?.member_flows ?? 0);
+        const peakDelta = Math.max(Number(laneDown?.delta_rtt_us ?? 0), Number(laneUp?.delta_rtt_us ?? 0));
+        const fallbackPlan = isUpOnly
+            ? (context?.planUpBps || 0)
+            : (context?.planDownBps || 0);
         return {
             badgeClass: "badge text-bg-primary",
             badgeText: translate("circuit.acm.status.active"),
-            modeBadgeClass: `badge ${acmLaneStateBadge(lane.state)}`,
-            modeBadgeText: acmLaneStateLabel(lane.state, translate),
+            modeBadgeClass: `badge ${acmLaneStateBadge(primaryLane.state)}`,
+            modeBadgeText: acmLaneStateLabel(primaryLane.state, translate),
             summaryText: translate("circuit.acm.explain.active", {
-                flows: lane.member_flows ?? 0,
-                rate: formatAcmBps(lane.lane_rate_bps),
-                delta: formatAcmUs(lane.delta_rtt_us),
-                plan: formatAcmBps(lane.plan_rate_bps || context?.planDownBps || 0),
+                flows: totalFlows,
+                rate: formatAcmBps(primaryLane.lane_rate_bps),
+                delta: formatAcmUs(peakDelta),
+                plan: formatAcmBps(primaryLane.plan_rate_bps || fallbackPlan),
             }),
         };
     }
@@ -324,7 +332,10 @@ function resolveStatusBanner(acm, lane, context, translate) {
             summaryText: translate("circuit.acm.explain.off"),
         };
     }
-    const sojournUs = Number(acm?.download?.local_sojourn_p99_us ?? 0);
+    const sojournUs = Math.max(
+        Number(acm?.download?.local_sojourn_p99_us ?? 0),
+        Number(acm?.upload?.local_sojourn_p99_us ?? 0),
+    );
     if (acm?.class === "own_queue" || sojournUs >= 50_000) {
         return {
             badgeClass: "badge text-bg-info",
@@ -619,7 +630,9 @@ function buildSankeySvg(lane, vlFlows, planFlows, context, doc, translate) {
                 });
                 const shortAsn = (flow.asn_name || "").trim()
                     || (flow.asn_id > 0 ? `AS${flow.asn_id}` : flow.remote_ip);
-                strandLbl.textContent = `${shortAsn} (${formatAcmBps(flow.down_bps)})`;
+                const isUpLane = lane.direction === "upload";
+                const flowRate = isUpLane ? flow.up_bps : flow.down_bps;
+                strandLbl.textContent = `${shortAsn} (${formatAcmBps(flowRate)})`;
                 vlGroup.appendChild(strandLbl);
             }
         }
@@ -664,7 +677,11 @@ function buildSankeySvg(lane, vlFlows, planFlows, context, doc, translate) {
             "font-size": "11",
             "font-weight": "600",
         });
-        vlTitle.textContent = `${translate("circuit.acm.lanes.virtual_lane_down")} · ${formatAcmBps(laneRate)} · ${acmLaneStateLabel(lane.state, translate)}`;
+        const isUpLane = lane.direction === "upload";
+        const vlTitleKey = isUpLane
+            ? "circuit.acm.lanes.virtual_lane_up"
+            : "circuit.acm.lanes.virtual_lane_down";
+        vlTitle.textContent = `${translate(vlTitleKey)} · ${formatAcmBps(laneRate)} · ${acmLaneStateLabel(lane.state, translate)}`;
         vlGroup.appendChild(vlTitle);
 
         const vlSub = svgEl(doc, "text", {
@@ -676,7 +693,7 @@ function buildSankeySvg(lane, vlFlows, planFlows, context, doc, translate) {
             "font-size": "10",
             "font-family": MONO_FONT,
         });
-        vlSub.textContent = `${formatAcmBps(vlAchieved)} ↓ · ${formatAcmUs(lane.base_rtt_us)} (+${formatAcmUs(lane.delta_rtt_us)})`;
+        vlSub.textContent = `${formatAcmBps(vlAchieved)} ${isUpLane ? "↑" : "↓"} · ${formatAcmUs(lane.base_rtt_us)} (+${formatAcmUs(lane.delta_rtt_us)})`;
         vlGroup.appendChild(vlSub);
     } else {
         // Standby / no virtual lane active: clean subtle dashed branch showing empty standby slot
@@ -731,8 +748,65 @@ function buildMetricRow(doc, label, value) {
     return row;
 }
 
-function renderLanesTable(container, lane, flows, context, doc, translate) {
+function buildVirtualLaneCard(laneObj, titleKey, arrow, laneFilter, onSelect, doc, translate) {
+    const vlCard = doc.createElement("div");
+    vlCard.className = laneObj
+        ? `lqos-vl-lane-card lqos-vl-lane-card--virtual${laneFilter === "virtual" ? " is-selected" : ""}`
+        : "lqos-vl-lane-card lqos-vl-lane-card--standby";
+    if (laneObj && onSelect && typeof vlCard.addEventListener === "function") {
+        vlCard.addEventListener("click", () => onSelect(laneFilter === "virtual" ? "all" : "virtual"));
+    }
+    const vlHdr = doc.createElement("div");
+    vlHdr.className = "d-flex justify-content-between align-items-center gap-1 mb-1";
+    const vlTitle = doc.createElement("strong");
+    vlTitle.className = "small";
+    vlTitle.textContent = laneObj
+        ? `${translate(titleKey)} #${laneObj.lane_epoch ?? 1}`
+        : translate(titleKey);
+    const vlBadge = doc.createElement("span");
+    vlBadge.className = laneObj
+        ? `badge ${acmLaneStateBadge(laneObj.state)}`
+        : "badge text-bg-secondary";
+    vlBadge.textContent = laneObj
+        ? acmLaneStateLabel(laneObj.state, translate)
+        : translate("circuit.acm.status.monitoring");
+    vlHdr.appendChild(vlTitle);
+    vlHdr.appendChild(vlBadge);
+    vlCard.appendChild(vlHdr);
+
+    if (laneObj) {
+        vlCard.appendChild(buildMetricRow(
+            doc,
+            translate("circuit.acm.lanes.col.ceiling"),
+            `${formatAcmBps(laneObj.lane_rate_bps)} / ${formatAcmBps(laneObj.plan_rate_bps)}`,
+        ));
+        vlCard.appendChild(buildMetricRow(
+            doc,
+            translate("circuit.acm.lanes.col.throughput"),
+            `${formatAcmBps(laneObj.achieved_bps)} ${arrow}`,
+        ));
+        vlCard.appendChild(buildMetricRow(
+            doc,
+            translate("circuit.acm.lanes.col.latency"),
+            `${formatAcmUs(laneObj.base_rtt_us)} (+${formatAcmUs(laneObj.delta_rtt_us)})`,
+        ));
+        vlCard.appendChild(buildMetricRow(
+            doc,
+            translate("circuit.acm.lanes.col.aqm"),
+            `${laneObj.aqm_marks ?? 0} / ${laneObj.aqm_drops ?? 0}`,
+        ));
+    } else {
+        const idleNote = doc.createElement("div");
+        idleNote.className = "small text-body-secondary";
+        idleNote.textContent = translate("circuit.acm.flows.empty");
+        vlCard.appendChild(idleNote);
+    }
+    return vlCard;
+}
+
+function renderLanesTable(container, laneDown, laneUp, flows, context, doc, translate) {
     container.innerHTML = "";
+    const primaryLane = laneDown || laneUp;
     const laneFilter = context?.laneFilter || "all";
     const onSelect = typeof context?.onSelectLaneFilter === "function"
         ? context.onSelectLaneFilter
@@ -746,9 +820,9 @@ function renderLanesTable(container, lane, flows, context, doc, translate) {
     grid.className = "lqos-vl-sankey-grid";
 
     // Left: Herbert-inspired Flow-Split SVG Sankey
-    grid.appendChild(buildSankeySvg(lane, vlFlows, planFlows, context, doc, translate));
+    grid.appendChild(buildSankeySvg(primaryLane, vlFlows, planFlows, context, doc, translate));
 
-    // Right: Two live lane readout cards (Plan Lane blue + Virtual Lane amber)
+    // Right: Live lane readout cards (Plan Lane blue + active Download/Upload Virtual Lanes)
     const cards = doc.createElement("div");
     cards.className = "lqos-vl-sankey-cards";
 
@@ -770,8 +844,8 @@ function renderLanesTable(container, lane, flows, context, doc, translate) {
     planHdr.appendChild(planBadge);
     planCard.appendChild(planHdr);
 
-    const planDown = Number(context?.planDownBps || lane?.plan_rate_bps || 0);
-    const planUp = Number(context?.planUpBps || 0);
+    const planDown = Number(context?.planDownBps || laneDown?.plan_rate_bps || 0);
+    const planUp = Number(context?.planUpBps || laneUp?.plan_rate_bps || 0);
     const delDown = Number(context?.deliveredDownBps || 0);
     const delUp = Number(context?.deliveredUpBps || 0);
     const subRttUs = Number(context?.subscriberRttUs || 0);
@@ -793,64 +867,33 @@ function renderLanesTable(container, lane, flows, context, doc, translate) {
     planCard.appendChild(buildMetricRow(
         doc,
         translate("circuit.acm.lanes.col.aqm"),
-        `${Number(context?.cakeMarksDown ?? 0)} / ${Number(context?.cakeDropsDown ?? 0)}`,
+        `${Number(context?.cakeMarksDown ?? 0) + Number(context?.cakeMarksUp ?? 0)} / ${Number(context?.cakeDropsDown ?? 0) + Number(context?.cakeDropsUp ?? 0)}`,
     ));
     cards.appendChild(planCard);
 
-    // Bottom Card — Virtual Lane (Amber)
-    const vlCard = doc.createElement("div");
-    vlCard.className = lane
-        ? `lqos-vl-lane-card lqos-vl-lane-card--virtual${laneFilter === "virtual" ? " is-selected" : ""}`
-        : "lqos-vl-lane-card lqos-vl-lane-card--standby";
-    if (lane && onSelect && typeof vlCard.addEventListener === "function") {
-        vlCard.addEventListener("click", () => onSelect(laneFilter === "virtual" ? "all" : "virtual"));
+    // Virtual Lane Card(s): Download (or standby when neither active) + Upload when active
+    if (laneDown || !laneUp) {
+        cards.appendChild(buildVirtualLaneCard(
+            laneDown,
+            "circuit.acm.lanes.virtual_lane_down",
+            "↓",
+            laneFilter,
+            onSelect,
+            doc,
+            translate,
+        ));
     }
-    const vlHdr = doc.createElement("div");
-    vlHdr.className = "d-flex justify-content-between align-items-center gap-1 mb-1";
-    const vlTitle = doc.createElement("strong");
-    vlTitle.className = "small";
-    vlTitle.textContent = lane
-        ? `${translate("circuit.acm.lanes.virtual_lane_down")} #${lane.lane_epoch ?? 1}`
-        : translate("circuit.acm.lanes.virtual_lane_down");
-    const vlBadge = doc.createElement("span");
-    vlBadge.className = lane
-        ? `badge ${acmLaneStateBadge(lane.state)}`
-        : "badge text-bg-secondary";
-    vlBadge.textContent = lane
-        ? acmLaneStateLabel(lane.state, translate)
-        : translate("circuit.acm.status.monitoring");
-    vlHdr.appendChild(vlTitle);
-    vlHdr.appendChild(vlBadge);
-    vlCard.appendChild(vlHdr);
-
-    if (lane) {
-        vlCard.appendChild(buildMetricRow(
+    if (laneUp) {
+        cards.appendChild(buildVirtualLaneCard(
+            laneUp,
+            "circuit.acm.lanes.virtual_lane_up",
+            "↑",
+            laneFilter,
+            onSelect,
             doc,
-            translate("circuit.acm.lanes.col.ceiling"),
-            `${formatAcmBps(lane.lane_rate_bps)} / ${formatAcmBps(lane.plan_rate_bps)}`,
+            translate,
         ));
-        vlCard.appendChild(buildMetricRow(
-            doc,
-            translate("circuit.acm.lanes.col.throughput"),
-            `${formatAcmBps(lane.achieved_bps)} ↓`,
-        ));
-        vlCard.appendChild(buildMetricRow(
-            doc,
-            translate("circuit.acm.lanes.col.latency"),
-            `${formatAcmUs(lane.base_rtt_us)} (+${formatAcmUs(lane.delta_rtt_us)})`,
-        ));
-        vlCard.appendChild(buildMetricRow(
-            doc,
-            translate("circuit.acm.lanes.col.aqm"),
-            `${lane.aqm_marks ?? 0} / ${lane.aqm_drops ?? 0}`,
-        ));
-    } else {
-        const idleNote = doc.createElement("div");
-        idleNote.className = "small text-body-secondary";
-        idleNote.textContent = translate("circuit.acm.flows.empty");
-        vlCard.appendChild(idleNote);
     }
-    cards.appendChild(vlCard);
 
     grid.appendChild(cards);
     wrap.appendChild(grid);
@@ -912,8 +955,15 @@ function renderLaneFlowsTable(container, flows, lane, context, doc, translate) {
         badge.className = flow.virtual_lane
             ? "badge lqos-vl-badge-virtual"
             : "badge lqos-vl-badge-plan";
+        const dirSuffix = flow.virtual_lane_down && flow.virtual_lane_up
+            ? " ↓↑"
+            : flow.virtual_lane_up
+                ? " ↑"
+                : flow.virtual_lane_down
+                    ? " ↓"
+                    : "";
         badge.textContent = flow.virtual_lane
-            ? translate("circuit.acm.flows.badge_virtual")
+            ? `${translate("circuit.acm.flows.badge_virtual")}${dirSuffix}`
             : translate("circuit.acm.flows.badge_plan");
         laneTd.appendChild(badge);
         tr.appendChild(laneTd);
@@ -1004,7 +1054,9 @@ export function renderAcmPanel(
     const tbody = doc.getElementById("acmRows");
     const censusEl = doc.getElementById("acmCensus");
 
-    const lane = acm?.virtual_lane ?? context?.activeLane ?? null;
+    const laneDown = acm?.virtual_lane ?? context?.activeLane ?? null;
+    const laneUp = acm?.virtual_lane_upload ?? context?.activeLaneUp ?? null;
+    const anyLane = laneDown || laneUp;
     const flows = Array.isArray(context?.laneFlows) ? context.laneFlows : [];
 
     // Legacy / no-context unavailable state (when called with null and no circuit context).
@@ -1049,7 +1101,7 @@ export function renderAcmPanel(
         return;
     }
 
-    const status = resolveStatusBanner(acm, lane, context, translate);
+    const status = resolveStatusBanner(acm, laneDown, laneUp, context, translate);
     if (classEl) {
         if (context) {
             classEl.textContent = status.badgeText;
@@ -1060,7 +1112,7 @@ export function renderAcmPanel(
         }
     }
     if (modeBadgeEl) {
-        if (lane) {
+        if (anyLane) {
             modeBadgeEl.textContent = context
                 ? status.modeBadgeText
                 : translate("circuit.acm.lane.active_badge");
@@ -1082,12 +1134,12 @@ export function renderAcmPanel(
         body.classList.remove("d-none");
     }
 
-    renderLaneFilterButtons(filterGroupEl, lane, flows, context, doc, translate);
+    renderLaneFilterButtons(filterGroupEl, anyLane, flows, context, doc, translate);
 
     if (virtualLaneEl) {
-        if (context || lane) {
+        if (context || anyLane) {
             virtualLaneEl.classList.remove("d-none");
-            renderLanesTable(virtualLaneEl, lane, flows, context, doc, translate);
+            renderLanesTable(virtualLaneEl, laneDown, laneUp, flows, context, doc, translate);
         } else {
             virtualLaneEl.classList.add("d-none");
             virtualLaneEl.innerHTML = "";
@@ -1095,7 +1147,7 @@ export function renderAcmPanel(
     }
     if (laneFlowsEl) {
         if (context) {
-            renderLaneFlowsTable(laneFlowsEl, flows, lane, context, doc, translate);
+            renderLaneFlowsTable(laneFlowsEl, flows, anyLane, context, doc, translate);
         } else {
             laneFlowsEl.innerHTML = "";
         }

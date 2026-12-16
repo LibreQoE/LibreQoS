@@ -5,7 +5,7 @@
 // under Node to pair every `static2/config_*.html` page with its rail entry —
 // importing `config_helper.js` there would drag in the websocket client and the
 // DOM. The rail keeps its own grouping, order, icons and label keys in
-// `config_helper.js` (`page_translations_contract.test.mjs` pins those 19 label
+// `config_helper.js` (`page_translations_contract.test.mjs` pins those 20 label
 // keys there); this list is the one source for *which pages exist*, so a page
 // cannot appear in the rail and be missing from the search index, or the reverse.
 
@@ -17,6 +17,7 @@ export const INTEGRATION_PAGES = [
     { href: "config_splynx.html", text: "Splynx", id: "splynx" },
     { href: "config_visp.html", text: "VISP", id: "visp" },
     { href: "config_netzur.html", text: "Netzur", id: "netzur" },
+    { href: "config_ispbox.html", text: "ISPBox", id: "ispbox" },
     { href: "config_powercode.html", text: "Powercode", id: "powercode" },
     { href: "config_sonar.html", text: "Sonar", id: "sonar" },
     { href: "config_wispgate.html", text: "WispGate", id: "wispgate" },
@@ -44,6 +45,7 @@ const CONFIG_PAGES = [
     { id: "stormguard", href: "config_stormguard.html" },
     { id: "rtt", href: "config_rtt.html" },
     { id: "flows", href: "config_flows.html" },
+    { id: "peer_coordination", href: "config_peer_coordination.html" },
 ];
 
 const PAGES_BY_ID = new Map([...CONFIG_PAGES, ...INTEGRATION_PAGES].map((page) => [page.id, page]));
@@ -143,6 +145,7 @@ export function configMenuStructure(currentPage) {
                 { ...item("stormguard", "fa-bolt"), text: "StormGuard" },
                 item("rtt", "fa-stopwatch"),
                 item("flows", "fa-diagram-next"),
+                item("peer_coordination", "fa-network-wired"),
             ],
         },
     ];

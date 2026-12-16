@@ -24,6 +24,11 @@ pub struct CircuitSummaryData {
     pub bytes_per_second: DownUpOrder<u64>,
     #[serde(default)]
     pub actual_bytes_per_second: DownUpOrder<u64>,
+    /// Bandwidth reserved by active peer-cap coordination for this circuit, in
+    /// kbps per direction (`base ceiling - effective capped ceiling`); zeros
+    /// when peer coordination is disabled or no remote peer caps the circuit.
+    #[serde(default)]
+    pub peer_reserved_kbps: DownUpOrder<u32>,
     pub rtt_current_p50_nanos: DownUpOrder<Option<u64>>,
     /// `lqos-74t.47` three-way RTT: the SUBSCRIBER-side (near) leg in nanos.
     #[serde(default)]
@@ -46,9 +51,12 @@ pub struct CircuitSummaryData {
     /// Effective ACM enablement on this circuit (`acm_override.unwrap_or(acm_v2_enabled)`).
     #[serde(default)]
     pub acm_effective_enabled: bool,
-    /// Live ACM v2 virtual lane for this circuit (if actively shaping right now).
+    /// Live ACM v2 download virtual lane for this circuit (if actively shaping right now).
     #[serde(default)]
     pub acm_virtual_lane: Option<lqos_bus::AcmVirtualLaneSample>,
+    /// Live ACM v2 upload virtual lane for this circuit (if actively shaping right now).
+    #[serde(default)]
+    pub acm_virtual_lane_upload: Option<lqos_bus::AcmVirtualLaneSample>,
     /// Compact top active flows tagged by lane (`Plan` vs `Virtual Lane`),
     /// capped at 16 rows (Virtual Lane flows first, then highest throughput).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -143,6 +151,10 @@ pub struct CircuitTrafficFlowsQuery {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct CircuitLaneFlowRow {
     pub virtual_lane: bool,
+    #[serde(default)]
+    pub virtual_lane_down: bool,
+    #[serde(default)]
+    pub virtual_lane_up: bool,
     pub asn_id: u32,
     pub asn_name: String,
     pub protocol_name: String,
@@ -177,6 +189,10 @@ pub struct CircuitTrafficFlowRow {
     pub remote_ip: String,
     #[serde(default)]
     pub virtual_lane: bool,
+    #[serde(default)]
+    pub virtual_lane_down: bool,
+    #[serde(default)]
+    pub virtual_lane_up: bool,
     pub opacity: f64,
     pub sort_rate_bps: f64,
 }
@@ -255,6 +271,8 @@ struct CircuitFlowSnapshotRow {
     remote_ip: String,
     subscriber_ip: String,
     virtual_lane: bool,
+    virtual_lane_down: bool,
+    virtual_lane_up: bool,
     down_bps: u32,
     up_bps: u32,
     bytes_sent_down: u64,
@@ -265,6 +283,11 @@ struct CircuitFlowSnapshotRow {
     tcp_retransmits_up: u16,
     retransmit_down_pct: f64,
     retransmit_up_pct: f64,
+    /// Whether the DOWN retransmit fraction had a TCP-packet denominator. The
+    /// fraction is 0.0 without one, so presence cannot be recovered from it.
+    retransmit_down_known: bool,
+    /// Whether the UP retransmit fraction had a TCP-packet denominator.
+    retransmit_up_known: bool,
     rtt_down_nanos: u64,
     rtt_up_nanos: u64,
     qoo_down: Option<f32>,
@@ -344,16 +367,10 @@ fn circuit_flow_snapshot_row_from_flow(
     let packets_sent_up = flow.packets_sent.up;
     let tcp_retransmits_down = flow.tcp_retransmits.down;
     let tcp_retransmits_up = flow.tcp_retransmits.up;
-    let retransmit_down_pct = if tcp_retransmits_down > 0 && packets_sent_down > 0 {
-        tcp_retransmits_down as f64 / packets_sent_down as f64
-    } else {
-        0.0
-    };
-    let retransmit_up_pct = if tcp_retransmits_up > 0 && packets_sent_up > 0 {
-        tcp_retransmits_up as f64 / packets_sent_up as f64
-    } else {
-        0.0
-    };
+    let (retransmit_down_pct, retransmit_down_known) =
+        retransmit_fraction(u64::from(tcp_retransmits_down), packets_sent_down);
+    let (retransmit_up_pct, retransmit_up_known) =
+        retransmit_fraction(u64::from(tcp_retransmits_up), packets_sent_up);
     let age_nanos = flow.age_nanos(now_as_nanos);
 
     CircuitFlowSnapshotRow {
@@ -365,6 +382,8 @@ fn circuit_flow_snapshot_row_from_flow(
         remote_ip: display.remote_ip.clone(),
         subscriber_ip: String::new(),
         virtual_lane: false,
+        virtual_lane_down: false,
+        virtual_lane_up: false,
         down_bps: display_rate.down,
         up_bps: display_rate.up,
         bytes_sent_down: flow.bytes_sent.down,
@@ -375,6 +394,8 @@ fn circuit_flow_snapshot_row_from_flow(
         tcp_retransmits_up,
         retransmit_down_pct,
         retransmit_up_pct,
+        retransmit_down_known,
+        retransmit_up_known,
         rtt_down_nanos: flow.rtt_nanos.down,
         rtt_up_nanos: flow.rtt_nanos.up,
         qoo_down: flow.qoo.down,
@@ -387,6 +408,20 @@ fn circuit_flow_snapshot_row_from_flow(
             ),
         sort_rate_bps: current_rate as f64,
     }
+}
+
+/// One direction's retransmit fraction and whether it has a denominator.
+///
+/// The two flow arms use DIFFERENT denominators — the kernel arm's published
+/// packet column, the bridge arm's wire `tcp_sent_packets` — so the presence must
+/// travel with the value: the fraction is `0.0` both for "no retransmits" and for
+/// "nothing to divide by". This is the one place the pair is computed, so the
+/// "null when the denominator is zero" invariant is edited once.
+pub(crate) fn retransmit_fraction(retransmits: u64, packets: u64) -> (f64, bool) {
+    if packets == 0 {
+        return (0.0, false);
+    }
+    (retransmits as f64 / packets as f64, true)
 }
 
 fn current_and_recent_cutoff_nanos() -> Option<(u64, u64)> {
@@ -463,14 +498,15 @@ fn bridge_flow_snapshot_rows(circuit_id: &str) -> Vec<CircuitFlowSnapshotRow> {
     let requested_hash = hash_to_i64(circuit_id);
     let catalog = lqos_network_devices::network_devices_catalog();
     let slot_circuits = crate::bridge_broker::applied_slot_circuits_snapshot();
-    let virtual_lane_hashes = crate::bridge_analytics::acm_v2_member_hashes_for_circuit(circuit_id);
+    let (vl_down_hashes, vl_up_hashes) =
+        crate::bridge_analytics::acm_v2_member_hashes_by_dir_for_circuit(circuit_id);
     snapshot
         .active_flows
         .iter()
         .filter_map(|flow| {
-            let device = catalog.device_longest_match_for_ip(
-                &lqos_utils::XdpIpAddress::from_ip(flow.id.subscriber_ip),
-            );
+            let device = catalog.device_longest_match_for_ip(&lqos_utils::XdpIpAddress::from_ip(
+                flow.id.subscriber_ip,
+            ));
             let device_circuit = device
                 .as_ref()
                 .map(|(_, device)| device.circuit_id.as_str());
@@ -500,7 +536,9 @@ fn bridge_flow_snapshot_rows(circuit_id: &str) -> Vec<CircuitFlowSnapshotRow> {
                     .get(&flow.id)
                     .copied(),
             );
-            row.virtual_lane = virtual_lane_hashes.contains(&flow.id.flow_hash);
+            row.virtual_lane_down = vl_down_hashes.contains(&flow.id.flow_hash);
+            row.virtual_lane_up = vl_up_hashes.contains(&flow.id.flow_hash);
+            row.virtual_lane = row.virtual_lane_down || row.virtual_lane_up;
             Some(row)
         })
         .collect()
@@ -553,19 +591,16 @@ fn bridge_row_from_flow(
     };
     let sort_rate_bps = down_bits.saturating_add(up_bits) as f64;
     let rtt_down_nanos =
-        crate::bridge_analytics::translate::percentile_nanos(&flow.rtt_samples_down_us).unwrap_or(0);
+        crate::bridge_analytics::translate::percentile_nanos(&flow.rtt_samples_down_us)
+            .unwrap_or(0);
     let rtt_up_nanos =
         crate::bridge_analytics::translate::percentile_nanos(&flow.rtt_samples_up_us).unwrap_or(0);
-    let retransmit_down_pct = if flow.tcp_sent_packets_down > 0 {
-        flow.tcp_retransmits_down as f64 / flow.tcp_sent_packets_down as f64
-    } else {
-        0.0
-    };
-    let retransmit_up_pct = if flow.tcp_sent_packets_up > 0 {
-        flow.tcp_retransmits_up as f64 / flow.tcp_sent_packets_up as f64
-    } else {
-        0.0
-    };
+    // The bridge denominator is the wire's TCP-packet count, which the published
+    // row does not carry — so its presence travels with the row.
+    let (retransmit_down_pct, retransmit_down_known) =
+        retransmit_fraction(flow.tcp_retransmits_down, flow.tcp_sent_packets_down);
+    let (retransmit_up_pct, retransmit_up_known) =
+        retransmit_fraction(flow.tcp_retransmits_up, flow.tcp_sent_packets_up);
     // The bridge path returns the ACTIVE flow set: these rows are current by
     // definition. The wire FlowRow.last_seen_millis is not populated for the
     // tunnel/class rows (it is 0), which used to make the age huge, the opacity
@@ -592,6 +627,8 @@ fn bridge_row_from_flow(
         remote_ip: flow.id.remote_ip.to_string(),
         subscriber_ip: flow.id.subscriber_ip.to_string(),
         virtual_lane: false,
+        virtual_lane_down: false,
+        virtual_lane_up: false,
         down_bps: down_bits.min(u32::MAX as u64) as u32,
         up_bps: up_bits.min(u32::MAX as u64) as u32,
         bytes_sent_down: down_bytes,
@@ -602,6 +639,8 @@ fn bridge_row_from_flow(
         tcp_retransmits_up: flow.tcp_retransmits_up.min(u16::MAX as u64) as u16,
         retransmit_down_pct,
         retransmit_up_pct,
+        retransmit_down_known,
+        retransmit_up_known,
         rtt_down_nanos,
         rtt_up_nanos,
         qoo_down: None,
@@ -728,7 +767,35 @@ pub fn circuit_flow_counts(circuit_id: &str) -> (usize, usize) {
     (flow_count, asns.len())
 }
 
-pub fn circuit_traffic_flows_page(query: &CircuitTrafficFlowsQuery) -> CircuitTrafficFlowsPage {
+/// One published flow row plus whether each direction's retransmit fraction had
+/// a denominator.
+///
+/// The wire row cannot express the second part — its fraction is `0.0` both for
+/// "no retransmits" and for "no packets to divide by" — so the projection carries
+/// it beside the unchanged row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CircuitTrafficFlowProjection {
+    /// The row the WebSocket page publishes, byte for byte.
+    pub row: CircuitTrafficFlowRow,
+    /// Whether the DOWN retransmit fraction had a TCP-packet denominator.
+    pub retransmit_down_known: bool,
+    /// Whether the UP retransmit fraction had a TCP-packet denominator.
+    pub retransmit_up_known: bool,
+}
+
+/// One page of flows with each row's retransmit-denominator presence.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CircuitTrafficFlowsProjection {
+    pub query: CircuitTrafficFlowsQuery,
+    pub total_rows: usize,
+    pub rows: Vec<CircuitTrafficFlowProjection>,
+}
+
+/// The only flow scan on this path: [`circuit_traffic_flows_page`] and the
+/// `/api/v3` activity document both read it.
+pub(crate) fn circuit_traffic_flows_projection(
+    query: &CircuitTrafficFlowsQuery,
+) -> CircuitTrafficFlowsProjection {
     let mut rows = flow_snapshot_rows(&query.circuit);
     if query.hide_small {
         rows.retain(|row| {
@@ -746,35 +813,51 @@ pub fn circuit_traffic_flows_page(query: &CircuitTrafficFlowsQuery) -> CircuitTr
         .into_iter()
         .skip(start)
         .take(page_size)
-        .map(|row| CircuitTrafficFlowRow {
-            protocol_name: row.protocol_name,
-            down_bps: row.down_bps,
-            up_bps: row.up_bps,
-            bytes_sent_down: row.bytes_sent_down,
-            bytes_sent_up: row.bytes_sent_up,
-            packets_sent_down: row.packets_sent_down,
-            packets_sent_up: row.packets_sent_up,
-            tcp_retransmits_down: row.tcp_retransmits_down,
-            tcp_retransmits_up: row.tcp_retransmits_up,
-            retransmit_down_pct: row.retransmit_down_pct,
-            retransmit_up_pct: row.retransmit_up_pct,
-            rtt_down_nanos: row.rtt_down_nanos,
-            rtt_up_nanos: row.rtt_up_nanos,
-            qoo_down: row.qoo_down,
-            qoo_up: row.qoo_up,
-            asn_name: row.asn_name,
-            asn_country: row.asn_country,
-            remote_ip: row.remote_ip,
-            virtual_lane: row.virtual_lane,
-            opacity: row.opacity,
-            sort_rate_bps: row.sort_rate_bps,
+        .map(|row| CircuitTrafficFlowProjection {
+            row: CircuitTrafficFlowRow {
+                protocol_name: row.protocol_name,
+                down_bps: row.down_bps,
+                up_bps: row.up_bps,
+                bytes_sent_down: row.bytes_sent_down,
+                bytes_sent_up: row.bytes_sent_up,
+                packets_sent_down: row.packets_sent_down,
+                packets_sent_up: row.packets_sent_up,
+                tcp_retransmits_down: row.tcp_retransmits_down,
+                tcp_retransmits_up: row.tcp_retransmits_up,
+                retransmit_down_pct: row.retransmit_down_pct,
+                retransmit_up_pct: row.retransmit_up_pct,
+                rtt_down_nanos: row.rtt_down_nanos,
+                rtt_up_nanos: row.rtt_up_nanos,
+                qoo_down: row.qoo_down,
+                qoo_up: row.qoo_up,
+                asn_name: row.asn_name,
+                asn_country: row.asn_country,
+                remote_ip: row.remote_ip,
+                virtual_lane: row.virtual_lane,
+                virtual_lane_down: row.virtual_lane_down,
+                virtual_lane_up: row.virtual_lane_up,
+                opacity: row.opacity,
+                sort_rate_bps: row.sort_rate_bps,
+            },
+            retransmit_down_known: row.retransmit_down_known,
+            retransmit_up_known: row.retransmit_up_known,
         })
         .collect();
 
-    CircuitTrafficFlowsPage {
+    CircuitTrafficFlowsProjection {
         query: query.clone(),
         total_rows,
         rows: paged,
+    }
+}
+
+/// One server-paged page of the live `Traffic Flows` table (the WebSocket shape).
+pub fn circuit_traffic_flows_page(query: &CircuitTrafficFlowsQuery) -> CircuitTrafficFlowsPage {
+    let projection = circuit_traffic_flows_projection(query);
+    CircuitTrafficFlowsPage {
+        query: projection.query,
+        total_rows: projection.total_rows,
+        rows: projection.rows.into_iter().map(|row| row.row).collect(),
     }
 }
 
@@ -793,6 +876,8 @@ pub fn circuit_lane_flows(circuit_id: &str) -> Vec<CircuitLaneFlowRow> {
         .take(MAX_LANE_FLOWS)
         .map(|row| CircuitLaneFlowRow {
             virtual_lane: row.virtual_lane,
+            virtual_lane_down: row.virtual_lane_down,
+            virtual_lane_up: row.virtual_lane_up,
             asn_id: row.asn_id,
             asn_name: row.asn_name,
             protocol_name: row.protocol_name,
@@ -806,7 +891,29 @@ pub fn circuit_lane_flows(circuit_id: &str) -> Vec<CircuitLaneFlowRow> {
         .collect()
 }
 
-pub fn circuit_top_asns_data(query: &CircuitTopAsnsQuery) -> CircuitTopAsnsData {
+/// One published ASN row plus whether each direction's retransmit fraction had a
+/// packet denominator. The wire row's fraction is `0.0` without one, so presence
+/// travels beside the unchanged row.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CircuitTopAsnProjection {
+    /// The row the WebSocket page publishes, byte for byte.
+    pub row: CircuitTopAsnRow,
+    /// Whether the DOWN retransmit fraction had a packet denominator.
+    pub retransmit_down_known: bool,
+    /// Whether the UP retransmit fraction had a packet denominator.
+    pub retransmit_up_known: bool,
+}
+
+/// The ranked ASN list with each row's retransmit-denominator presence.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CircuitTopAsnsProjection {
+    pub total_asns: usize,
+    pub rows: Vec<CircuitTopAsnProjection>,
+}
+
+/// The only ASN fold on this path: [`circuit_top_asns_data`] and the `/api/v3`
+/// activity document both read it.
+pub(crate) fn circuit_top_asns_projection(query: &CircuitTopAsnsQuery) -> CircuitTopAsnsProjection {
     #[derive(Default)]
     struct AsnBucket {
         asn_name: String,
@@ -881,7 +988,7 @@ pub fn circuit_top_asns_data(query: &CircuitTopAsnsQuery) -> CircuitTopAsnsData 
     }
 
     let total_asns = buckets.len();
-    let mut bucket_rows: Vec<CircuitTopAsnRow> = buckets
+    let mut bucket_rows: Vec<CircuitTopAsnProjection> = buckets
         .into_values()
         .map(|mut row| {
             let rtt_down_nanos = median_u64(&mut row.rtt_down_nanos).unwrap_or_default();
@@ -894,46 +1001,57 @@ pub fn circuit_top_asns_data(query: &CircuitTopAsnsQuery) -> CircuitTopAsnsData 
                 (Some(s), Some(i)) => Some(s.saturating_add(i)),
                 _ => None,
             };
-            CircuitTopAsnRow {
-            asn_name: row.asn_name,
-            asn_country: row.asn_country,
-            down_bps: row.down_bps,
-            up_bps: row.up_bps,
-            rtt_down_nanos,
-            rtt_up_nanos,
-            subscriber_rtt_nanos,
-            internet_rtt_nanos,
-            full_rtt_nanos,
-            qoo_down: median_f32(&mut row.qoo_down),
-            qoo_up: median_f32(&mut row.qoo_up),
-            retransmit_down_pct: if row.packets_sent_down > 0 {
-                row.tcp_retransmits_down as f64 / row.packets_sent_down as f64
-            } else {
-                0.0
-            },
-            retransmit_up_pct: if row.packets_sent_up > 0 {
-                row.tcp_retransmits_up as f64 / row.packets_sent_up as f64
-            } else {
-                0.0
-            },
-            flow_count: row.flow_count,
+            // Captured before the bucket's counters are consumed by the row.
+            let (retransmit_down_pct, retransmit_down_known) =
+                retransmit_fraction(row.tcp_retransmits_down, row.packets_sent_down);
+            let (retransmit_up_pct, retransmit_up_known) =
+                retransmit_fraction(row.tcp_retransmits_up, row.packets_sent_up);
+            let wire = CircuitTopAsnRow {
+                asn_name: row.asn_name,
+                asn_country: row.asn_country,
+                down_bps: row.down_bps,
+                up_bps: row.up_bps,
+                rtt_down_nanos,
+                rtt_up_nanos,
+                subscriber_rtt_nanos,
+                internet_rtt_nanos,
+                full_rtt_nanos,
+                qoo_down: median_f32(&mut row.qoo_down),
+                qoo_up: median_f32(&mut row.qoo_up),
+                retransmit_down_pct,
+                retransmit_up_pct,
+                flow_count: row.flow_count,
+            };
+            CircuitTopAsnProjection {
+                row: wire,
+                retransmit_down_known,
+                retransmit_up_known,
             }
         })
         .collect();
 
     bucket_rows.sort_by(|a, b| {
-        let a_rate = a.down_bps + a.up_bps;
-        let b_rate = b.down_bps + b.up_bps;
+        let a_rate = a.row.down_bps + a.row.up_bps;
+        let b_rate = b.row.down_bps + b.row.up_bps;
         b_rate
             .cmp(&a_rate)
-            .then_with(|| b.flow_count.cmp(&a.flow_count))
-            .then_with(|| a.asn_name.cmp(&b.asn_name))
+            .then_with(|| b.row.flow_count.cmp(&b.row.flow_count))
+            .then_with(|| a.row.asn_name.cmp(&b.row.asn_name))
     });
     bucket_rows.truncate(TOP_ASN_LIMIT);
 
-    CircuitTopAsnsData {
+    CircuitTopAsnsProjection {
         total_asns,
         rows: bucket_rows,
+    }
+}
+
+/// Server-side payload for the circuit `Top ASNs` table (the WebSocket shape).
+pub fn circuit_top_asns_data(query: &CircuitTopAsnsQuery) -> CircuitTopAsnsData {
+    let projection = circuit_top_asns_projection(query);
+    CircuitTopAsnsData {
+        total_asns: projection.total_asns,
+        rows: projection.rows.into_iter().map(|row| row.row).collect(),
     }
 }
 
@@ -959,10 +1077,10 @@ pub fn circuit_flow_sankey_rows(circuit_id: &str) -> Vec<CircuitFlowSankeyRow> {
 #[cfg(test)]
 mod tests {
     use super::{
-        CircuitFlowSankeyRow, CircuitTopAsnsQuery, CircuitTrafficFlowsQuery,
-        circuit_flow_counts, circuit_flow_sankey_rows, circuit_flow_snapshot_row_from_flow,
-        circuit_top_asns_data, circuit_traffic_flows_page, flow_snapshot_rows, median_f32,
-        median_u64, resolve_flow_circuit,
+        CircuitFlowSankeyRow, CircuitTopAsnsQuery, CircuitTrafficFlowsQuery, circuit_flow_counts,
+        circuit_flow_sankey_rows, circuit_flow_snapshot_row_from_flow, circuit_top_asns_data,
+        circuit_traffic_flows_page, flow_snapshot_rows, median_f32, median_u64,
+        resolve_flow_circuit, retransmit_fraction,
     };
     use crate::test_support::{ActiveFlowSnapshotTestContext, active_flow_entry};
     use crate::throughput_tracker::flow_data::{
@@ -974,6 +1092,24 @@ mod tests {
     use lqos_utils::units::DownUpOrder;
     use lqos_utils::{XdpIpAddress, hash_to_i64};
     use std::net::{IpAddr, Ipv4Addr};
+
+    /// The one place the "null, not 0 %" contract is decided: a zero packet
+    /// denominator is unmeasured, and a zero retransmit count over a real
+    /// denominator is a measured zero.
+    #[test]
+    fn a_retransmit_fraction_is_known_only_with_a_denominator() {
+        assert_eq!(
+            retransmit_fraction(0, 0),
+            (0.0, false),
+            "nothing to divide by is unmeasured, not 0 %"
+        );
+        assert_eq!(
+            retransmit_fraction(0, 100),
+            (0.0, true),
+            "no retransmits over a real denominator is a measured zero"
+        );
+        assert_eq!(retransmit_fraction(5, 100), (0.05, true));
+    }
 
     #[test]
     fn median_u64_handles_even_and_odd_lengths() {
@@ -1049,9 +1185,8 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let now_nanos =
-            std::time::Duration::from(lqos_utils::unix_time::time_since_boot().unwrap())
-                .as_nanos() as u64;
+        let now_nanos = std::time::Duration::from(lqos_utils::unix_time::time_since_boot().unwrap())
+            .as_nanos() as u64;
         let fresh = now_nanos.saturating_sub(2 * 1_000_000_000);
         let fresh_small = now_nanos.saturating_sub(4 * 1_000_000_000);
         let stale = now_nanos.saturating_sub(40 * 1_000_000_000);
@@ -1189,9 +1324,8 @@ mod tests {
                 ..Default::default()
             }],
         );
-        let now_nanos =
-            std::time::Duration::from(lqos_utils::unix_time::time_since_boot().unwrap())
-                .as_nanos() as u64;
+        let now_nanos = std::time::Duration::from(lqos_utils::unix_time::time_since_boot().unwrap())
+            .as_nanos() as u64;
         let fresh = now_nanos.saturating_sub(1_000_000_000);
 
         let mut first = active_flow_entry(
@@ -1516,6 +1650,7 @@ mod dns_summary_tests {
                 down: 1_200,
                 up: 600,
             },
+            peer_reserved_kbps: DownUpOrder { down: 0, up: 0 },
             rtt_current_p50_nanos: DownUpOrder {
                 down: Some(2_000_000),
                 up: Some(2_000_000),
@@ -1533,6 +1668,7 @@ mod dns_summary_tests {
             acm_override: None,
             acm_effective_enabled: false,
             acm_virtual_lane: None,
+            acm_virtual_lane_upload: None,
             lane_flows: Vec::new(),
             active_flow_count: 3,
             active_asn_count: 0,
@@ -1600,5 +1736,52 @@ mod dns_summary_tests {
         assert_eq!(decoded.dns, None);
         assert_eq!(decoded.circuit_id, legacy.circuit_id);
         assert_eq!(decoded.bytes_per_second, legacy.bytes_per_second);
+    }
+
+    #[test]
+    fn circuit_summary_round_trips_nonzero_peer_reserved_kbps_in_cbor_and_json() {
+        let mut summary = circuit_summary(None);
+        summary.peer_reserved_kbps = DownUpOrder::new(5_000, 2_500);
+
+        let encoded = serde_cbor::to_vec(&summary).expect("summary encodes");
+        let decoded: CircuitSummaryData =
+            serde_cbor::from_slice(&encoded).expect("summary decodes");
+        assert_eq!(decoded, summary);
+        assert_eq!(decoded.peer_reserved_kbps, DownUpOrder::new(5_000, 2_500));
+
+        let json = serde_json::to_value(&summary).expect("summary serializes to JSON");
+        assert_eq!(
+            json["peer_reserved_kbps"],
+            serde_json::json!({"down": 5_000, "up": 2_500})
+        );
+        let decoded_json: CircuitSummaryData =
+            serde_json::from_value(json).expect("summary decodes from JSON");
+        assert_eq!(decoded_json.peer_reserved_kbps, DownUpOrder::new(5_000, 2_500));
+    }
+
+    #[test]
+    fn circuit_summary_peer_reserved_kbps_defaults_to_zero_when_absent() {
+        let mut source = circuit_summary(None);
+        source.peer_reserved_kbps = DownUpOrder::new(5_000, 2_500);
+
+        let value = serde_cbor::value::to_value(&source).expect("summary to CBOR value");
+        let serde_cbor::Value::Map(mut map) = value else {
+            panic!("CircuitSummaryData encodes as a CBOR map");
+        };
+        map.remove(&serde_cbor::Value::Text(
+            "peer_reserved_kbps".to_string(),
+        ));
+        let decoded: CircuitSummaryData =
+            serde_cbor::value::from_value(serde_cbor::Value::Map(map))
+                .expect("summary decodes without the peer_reserved_kbps key");
+        assert_eq!(decoded.peer_reserved_kbps, DownUpOrder::zeroed());
+
+        let mut json = serde_json::to_value(&source).expect("summary serializes to JSON");
+        json.as_object_mut()
+            .expect("summary serializes as a JSON object")
+            .remove("peer_reserved_kbps");
+        let decoded_json: CircuitSummaryData =
+            serde_json::from_value(json).expect("summary decodes without peer_reserved_kbps");
+        assert_eq!(decoded_json.peer_reserved_kbps, DownUpOrder::zeroed());
     }
 }

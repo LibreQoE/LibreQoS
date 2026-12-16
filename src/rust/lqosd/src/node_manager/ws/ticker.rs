@@ -12,7 +12,7 @@ use tokio::join;
 use tokio::sync::mpsc::Sender;
 use tokio::time::{Duration, timeout};
 use tracing::{debug, warn};
-mod acm_v2;
+pub(super) mod acm_v2;
 mod impact;
 mod asn_top;
 mod cadence;

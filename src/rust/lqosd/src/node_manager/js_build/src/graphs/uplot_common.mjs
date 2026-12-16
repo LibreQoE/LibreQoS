@@ -5,7 +5,7 @@
 // share one palette, axis style and "nice" y-scale. The charts stay separate;
 // only the pieces that must look identical live here.
 
-import {scaleNumber, toNumber} from "../lq_js_common/helpers/scaling";
+import {scaleNumber, toNumber} from "../lq_js_common/helpers/scaling.js";
 
 // translatable: false — "11px InterVar, -apple-system, BlinkMacSystemFont, sans-serif" is the axis font stack, not a label
 export const AXIS_FONT = "11px InterVar, -apple-system, BlinkMacSystemFont, sans-serif";
@@ -46,6 +46,7 @@ export function getWaveformTheme(direction = "down") {
             throughputAreaBottom: "rgba(9, 20, 31, 0.03)",
             rttLine: "#b7a5ff",
             ceilingInactive: "rgba(255, 255, 255, 0.32)",
+            peerReservedLine: "#e25c5c",
             rttBandGood: "rgba(42, 168, 108, 0.08)",
             rttBandWarn: "rgba(228, 154, 44, 0.07)",
             rttBandBad: "rgba(225, 84, 84, 0.08)",
@@ -62,6 +63,7 @@ export function getWaveformTheme(direction = "down") {
         throughputAreaBottom: "rgba(255, 255, 255, 0.02)",
         rttLine: "#6f63cf",
         ceilingInactive: "rgba(110, 120, 134, 0.34)",
+        peerReservedLine: "#c44545",
         rttBandGood: "rgba(46, 163, 111, 0.06)",
         rttBandWarn: "rgba(214, 148, 40, 0.06)",
         rttBandBad: "rgba(196, 82, 82, 0.06)",

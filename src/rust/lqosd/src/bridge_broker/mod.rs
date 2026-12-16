@@ -39,11 +39,13 @@ mod oracle1_live_tests;
 #[cfg(test)]
 mod test_fixtures;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::peer_coordination::{PeerActivity, PeerReservations};
 use analytics_ipc::WorkerAffinityReport;
 use lqos_config::topology_dataplane_transaction_path;
 use lqos_bus::{UrgentSeverity, UrgentSource};
@@ -244,11 +246,6 @@ struct BrokerState {
     /// A3 cadence: a terminal reject (or the A1 no-base HOLD) marks a re-read
     /// DUE immediately — the minimum cadence (read after a reject).
     report_reread_due: bool,
-    /// `lqos-74t.101`: while set, `reconcile_from_report` is being called by
-    /// the ACK-silence late-adopt path. The report must match the current
-    /// desired content key + generation, and a matching report is adopted
-    /// without surfacing the interim ack-fold as a divergence.
-    late_adopt: bool,
     /// `lqos-8h8`: the `[maintenance_window]` gate config.
     maintenance: lqos_config::MaintenanceWindowConfig,
     /// `lqos-8h8`: the RESOLVED site TZ (`None` = server-local).
@@ -680,7 +677,10 @@ pub fn print_applied_report(socket_override: Option<PathBuf>, artifact_override:
     0
 }
 
-pub fn start_bridge_broker(config: &lqos_config::Config) {
+pub fn start_bridge_broker(
+    config: &lqos_config::Config,
+    peer_activity: Option<Arc<PeerActivity>>,
+) {
     if STARTED.set(()).is_err() {
         return;
     }
@@ -732,6 +732,7 @@ pub fn start_bridge_broker(config: &lqos_config::Config) {
                 socket_path,
                 maintenance,
                 maintenance_override_ops,
+                peer_activity,
             )
         })
         .map(|_| ())
@@ -1856,6 +1857,7 @@ fn actor(
     socket_path: Option<std::path::PathBuf>,
     maintenance: lqos_config::MaintenanceWindowConfig,
     maintenance_override_ops: Option<usize>,
+    peer_activity: Option<Arc<PeerActivity>>,
 ) {
     if maintenance.enabled && maintenance.window_minutes().is_none() {
         warn!(
@@ -1920,7 +1922,6 @@ fn actor(
         backoff_until: None,
         report_reread_at: None,
         report_reread_due: false,
-            late_adopt: false,
         maintenance,
         maintenance_tz,
         maintenance_override_ops,
@@ -1935,8 +1936,14 @@ fn actor(
         block_list_source: BlockListSource::Live,
         block_list_load_failed: false,
     };
+    let mut effective_cache = EffectiveCache::default();
     loop {
-        step(&artifact, &mut state);
+        step_with_activity(
+            &artifact,
+            &mut state,
+            peer_activity.as_deref(),
+            &mut effective_cache,
+        );
         std::thread::sleep(POLL_ARTIFACT);
     }
 }
@@ -2121,7 +2128,30 @@ fn classify_slot_order(
 /// `cadence` distinguishes the periodic re-read (quieter: it does not re-raise
 /// the `BRIDGE_STATE_REPORT_UNAVAILABLE` urgent — the A1 surface already stands
 /// while there is no base) from the attach read.
+#[cfg(test)]
 fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
+    reconcile_from_report_with(state, cadence, None, None)
+}
+
+/// The pending publish identity an ACK-silence late-adopt report must match:
+/// the generation and captured desired-world key from the in-flight attempt,
+/// not the live (possibly moved) desired key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LateAdoptIdentity<'a> {
+    generation: &'a str,
+    desired_key: &'a str,
+}
+
+/// The report-reconcile implementation with the effective desired world for
+/// this step (peer-cap overlay included) when one is available. When
+/// `late_expected` is present this call is an ACK-silence late-adopt probe and
+/// only a report matching that exact pending identity may adopt.
+fn reconcile_from_report_with(
+    state: &mut BrokerState,
+    cadence: bool,
+    effective: Option<&EffectiveDesired>,
+    late_expected: Option<&LateAdoptIdentity<'_>>,
+) -> bool {
     let Some(socket) = state.socket_path.clone() else {
         return false;
     };
@@ -2247,13 +2277,16 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
         desired_world_content_key
     };
     // `lqos-74t.101`: the ACK-silence late-adopt path may only accept the
-    // bridge's report when it proves the CURRENT desired world (DESIRED key +
-    // generation). An old/partial report is not a late apply; returning false
-    // keeps the pending attempt held without a false terminal reject.
-    let late = state.late_adopt;
-    if late
-        && (state.last_desired_world_key.as_deref() != Some(desired_world_content_key.as_str())
-            || state.last_desired_generation.as_deref() != Some(tx.generation.as_str()))
+    // bridge's report when it proves the PENDING attempt's world (its captured
+    // desired-world key + generation). The live desired key can move with
+    // peer-cap overlay churn while a publish is in flight, so it is not the
+    // attempt identity. An old/partial/unrelated report is not a late apply;
+    // returning false keeps the pending attempt held without a false terminal
+    // reject.
+    let late = late_expected.is_some();
+    if let Some(expected) = late_expected
+        && (desired_world_content_key != expected.desired_key
+            || tx.generation != expected.generation)
     {
         return false;
     }
@@ -2266,13 +2299,19 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
         slot_numbers: slot_numbers.clone(),
     };
     // PLACEMENT_STALE latch fix: the converged-map snapshot is judged against
-    // the desired world the broker last read (the cached artifact). None before
-    // the first artifact read: then nothing is snapshotted.
-    let desired_world = state
-        .artifact_cache
-        .as_ref()
-        .map(|(_, _, artifact)| Arc::clone(artifact));
-    let desired_tx = desired_world.as_deref().map(|artifact| &artifact.tx);
+    // the desired world the broker last read (the effective artifact, peer-cap
+    // overlay included). None before the first artifact read: then nothing is
+    // snapshotted.
+    let fallback_effective = if effective.is_none() {
+        state
+            .artifact_cache
+            .as_ref()
+            .map(|(_, _, artifact)| EffectiveDesired::from_base(Arc::clone(artifact)))
+    } else {
+        None
+    };
+    let desired_world = effective.or(fallback_effective.as_ref());
+    let desired_tx = desired_world.map(EffectiveDesired::tx);
     let diverged = if late {
         state.applied.adopt_late(reported, tx, desired_tx);
         false
@@ -2292,16 +2331,17 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
     // is an explicit residual: the desired world is not appliable as-is.
     if let Some(desired) = desired_tx
         && state.held_ops.is_empty()
-        && let Some(desired_world) = desired_world.as_deref()
+        && let Some(desired_world) = desired_world
     {
+        let desired_key = desired_world.content_key();
         match state
             .applied
-            .converge_to_desired(desired, &desired_world.content_key)
+            .converge_to_desired(desired, desired_key)
         {
             Ok(true) => info!(
                 event = "BASE_CONVERGED",
                 generation = %generation,
-                desired_key = %desired_world.content_key,
+                desired_key = %desired_key,
                 "report op-set equals the desired world — applied identities converged (no emit)"
             ),
             Ok(false) => {}
@@ -2309,7 +2349,7 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
                 event = "BASE_CONVERGE_RESIDUAL",
                 generation = %generation,
                 applied_key = state.applied.key().unwrap_or(""),
-                desired_key = %desired_world.content_key,
+                desired_key = %desired_key,
                 first_differing_op = %first_differing_op,
                 "report op-set differs from the desired world — NOT adopting"
             ),
@@ -2349,22 +2389,36 @@ fn reconcile_from_report(state: &mut BrokerState, cadence: bool) -> bool {
 }
 
 /// `lqos-74t.101`: before an ACK-silence attempt can be called terminal,
-/// re-read the bridge's applied report. If it proves the CURRENT desired world
-/// (content key + generation), adopt it as a LATE APPLY; no reject, no terminal
-/// fence, and no `BRIDGE_APPLIED_DIVERGENCE` (the interim ack-fold was never the
-/// truth). A non-matching/old/partial report returns false and leaves the
-/// attempt fail-closed; only a bridge-reported fence may terminal it.
-fn adopt_late_from_report(state: &mut BrokerState) -> bool {
+/// re-read the bridge's applied report. If it proves the PENDING attempt's
+/// desired-world key and generation, adopt it as a LATE APPLY; no reject, no
+/// terminal fence, and no `BRIDGE_APPLIED_DIVERGENCE` (the interim ack-fold was
+/// never the truth). A missing pending identity or a non-matching/old/partial
+/// report returns false and leaves the attempt fail-closed; only a
+/// bridge-reported fence may terminal it.
+fn adopt_late_from_report(
+    state: &mut BrokerState,
+    effective: Option<&EffectiveDesired>,
+    pending_generation: &str,
+    pending_desired_key: Option<&str>,
+) -> bool {
     if state.socket_path.is_none() {
         return false;
     }
-    state.late_adopt = true;
-    let adopted = reconcile_from_report(state, true);
-    state.late_adopt = false;
+    let Some(desired_key) = pending_desired_key else {
+        // A pending publish with no captured frame identity cannot prove the
+        // attempt was applied late; stay fail-closed.
+        return false;
+    };
+    let expected = LateAdoptIdentity {
+        generation: pending_generation,
+        desired_key,
+    };
+    let adopted = reconcile_from_report_with(state, true, effective, Some(&expected));
     if adopted {
         info!(
             event = "ACK_SILENCE_LATE_ADOPT",
-            generation = ?state.last_desired_generation,
+            generation = %pending_generation,
+            desired_key = %desired_key,
             "bridge applied report proves the in-flight desired world after ACK_SILENCE — \
              adopted as a late apply (no terminal reject, no divergence surface)"
         );
@@ -2379,7 +2433,7 @@ fn adopt_late_from_report(state: &mut BrokerState) -> bool {
 ///   * `report_reread_due` — a terminal reject (the MINIMUM cadence);
 ///   * NO base (the A1 HOLD) — on the SHORTER retry so recovery is AUTOMATIC;
 ///   * otherwise — the periodic drift reconcile.
-fn maybe_reread_report(state: &mut BrokerState) {
+fn maybe_reread_report(state: &mut BrokerState, effective: Option<&EffectiveDesired>) {
     if state.socket_path.is_none() {
         return;
     }
@@ -2389,7 +2443,7 @@ fn maybe_reread_report(state: &mut BrokerState) {
         return;
     }
     state.report_reread_due = false;
-    reconcile_from_report(state, true);
+    reconcile_from_report_with(state, true, effective, None);
     state.report_reread_at = Some(Instant::now() + next_report_reread_delay(state));
 }
 
@@ -3006,7 +3060,18 @@ fn apply_block_list(
     }
 }
 
+#[cfg(test)]
 fn step(artifact: &PathBuf, state: &mut BrokerState) {
+    let mut effective_cache = EffectiveCache::default();
+    step_with_activity(artifact, state, None, &mut effective_cache);
+}
+
+fn step_with_activity(
+    artifact: &PathBuf,
+    state: &mut BrokerState,
+    peer_activity: Option<&PeerActivity>,
+    effective_cache: &mut EffectiveCache,
+) {
     // Issue #339 U3 (A2): resolve the DESIRED block list at the emit boundary —
     // the list is operator config, so the read happens HERE (per step), not at
     // broker start.
@@ -3014,6 +3079,18 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
     // `lqos-8h8` (c): consume any operator override (apply-now / break-glass).
     refresh_maintenance_control(state);
     // 1. Seam liveness/attach (10s cadence while absent).
+    // A re-attach adopts the bridge's report against the effective desired
+    // world derived from the cached artifact (peer-cap overlay included).
+    let attach_base = if peer_activity.is_some() {
+        state
+            .artifact_cache
+            .as_ref()
+            .map(|(_, _, artifact)| Arc::clone(artifact))
+    } else {
+        None
+    };
+    let attach_effective = attach_base
+        .map(|base| effective_cache.resolve(base, peer_activity, Instant::now()));
     if state.segment.is_none() {
         maybe_report_seam_unrecovered(state, Instant::now());
         state.attach_polls += 1;
@@ -3061,7 +3138,7 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
                     // applied state as the baseline (the report is the TRUTH).
                     // The shared cadence re-reads this periodically so a failed
                     // adopt RECOVERS automatically (A1 HOLD + re-ask).
-                    reconcile_from_report(state, false);
+                    reconcile_from_report_with(state, false, attach_effective.as_deref(), None);
                 }
                 Err(AttachError::Absent) => {}
                 Err(AttachError::ProtocolMismatch { bridge, expected }) => {
@@ -3144,17 +3221,34 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
     // in-flight publish so §2.4(14) can compare the trigger key with the c5
     // desired key on the same step the ack resolves.
     let desired_now = read_artifact_cached(artifact, &mut state.artifact_cache);
-    if let Some(desired) = desired_now.as_deref() {
-        state.last_desired_generation = Some(desired.tx.generation.clone());
-        // W2: the key was computed once, from this exact parse — no per-op hex
-        // strings per tick (it is part of the cached artifact).
-        state.last_desired_world_key = Some(desired.content_key.clone());
+    // Derive the effective world (pristine cached artifact plus the peer-cap
+    // overlay) before recording the desired key or running any adoption,
+    // projection, diff, or encode. Disabled/no-active-peer cases borrow the
+    // original cached artifact without a scan or key recompute.
+    let effective_now = desired_now
+        .as_ref()
+        .map(|base| effective_cache.resolve(Arc::clone(base), peer_activity, Instant::now()));
+    if let Some(effective) = effective_now.as_deref() {
+        state.last_desired_generation = Some(effective.tx().generation.clone());
+        // W2: the key was computed once from this exact parse (or from the
+        // capped effective overlay), never per op per tick.
+        state.last_desired_world_key = Some(effective.content_key().to_string());
+    }
+    // Publish the peer-cap reservation map from the AUTHORITATIVE desired
+    // effective world only (never the preliminary attach resolution above).
+    // An unavailable desired world clears the snapshot so stale values cannot
+    // remain; disabled peer coordination publishes and allocates nothing.
+    if peer_activity.is_some() {
+        let reservations = effective_now
+            .as_deref()
+            .and_then(EffectiveDesired::reservations);
+        crate::peer_coordination::publish_peer_reserved_kbps(reservations);
     }
 
     // 2. Resolve any in-flight publish first (G3: newest-wins only
     //    after the current ack resolves).
     if let Some(pending) = state.pending.take() {
-        match resolve_pending(state, pending) {
+        match resolve_pending(state, pending, effective_now.as_deref()) {
             Resolve::Retained(pending) => state.pending = Some(*pending),
             Resolve::Cleared => {}
         }
@@ -3166,12 +3260,12 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
     //     drift within a session. A pending sequence owns the base — do not
     //     re-base mid-flight. This runs AFTER 2a so the c5 key is live.
     if state.pending.is_none() {
-        maybe_reread_report(state);
+        maybe_reread_report(state, effective_now.as_deref());
     }
 
     // 2c. W3: ONE convergence rule. The capture no longer arms a gate; a
     // mismatch starts the bounded stale timer and never suppresses emission.
-    refresh_placement_stale(state, desired_now.as_deref().map(|artifact| &artifact.tx));
+    refresh_placement_stale(state, effective_now.as_deref().map(EffectiveDesired::tx));
 
     // 3. Start a new publish when idle. C3(b): a consecutive-reject backoff
     // throttles the re-diff instead of a per-tick reject storm.
@@ -3180,9 +3274,9 @@ fn step(artifact: &PathBuf, state: &mut BrokerState) {
         .is_some_and(|deadline| std::time::Instant::now() < deadline);
     if state.pending.is_none()
         && !backoff_active
-        && let Some(artifact) = desired_now.as_deref()
+        && let Some(effective) = effective_now.as_deref()
     {
-        let desired = &artifact.tx;
+        let desired = effective.tx();
         // R3 rider (F8): the steady key must be FLOOR-CONSISTENT —
         // semantic_diff floors desired at entry, and post-adoption the
         // baseline holds PUBLISHED (already-floored) content. Keying the
@@ -3580,7 +3674,11 @@ fn outcome_disposition(outcome: ack_map::PublishOutcome) -> OutcomeDisposition {
 }
 
 
-fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
+fn resolve_pending(
+    state: &mut BrokerState,
+    mut pending: Pending,
+    effective: Option<&EffectiveDesired>,
+) -> Resolve {
     let Some(segment) = state.segment.as_mut() else {
         // No segment: drop the in-flight frames; the artifact diff
         // regenerates them after the next successful attach. The
@@ -3627,7 +3725,12 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
             // inside this 120 s ACK window), so re-read the applied report
             // BEFORE any terminal decision. A matching late report is adopted
             // as the truth; no reject/fence/divergence is raised.
-            if adopt_late_from_report(state) {
+            if adopt_late_from_report(
+                state,
+                effective,
+                &pending.generation,
+                pending.desired_key.as_deref(),
+            ) {
                 state.record_applied_reset();
                 outcomes::record_applied(&pending.generation);
                 state.report_reread_due = false;
@@ -3841,6 +3944,137 @@ fn resolve_pending(state: &mut BrokerState, mut pending: Pending) -> Resolve {
 struct CachedArtifact {
     tx: DataplaneTransaction,
     content_key: String,
+}
+
+/// The effective desired world for one broker step: the pristine cached
+/// artifact, optionally overlaid with peer caps on leaf rates.
+///
+/// The pristine artifact and cache are never mutated; `capped` is present only
+/// when at least one leaf pair actually changed. `reservations` is `None` on
+/// the disabled path (no allocation) and `Some` whenever the world was resolved
+/// with peer coordination enabled, carrying the sparse peer-cap reservations.
+struct EffectiveDesired {
+    base: Arc<CachedArtifact>,
+    capped: Option<CappedWorld>,
+    reservations: Option<Arc<PeerReservations>>,
+}
+
+struct CappedWorld {
+    tx: DataplaneTransaction,
+    content_key: String,
+}
+
+impl EffectiveDesired {
+    fn from_base(base: Arc<CachedArtifact>) -> Self {
+        Self {
+            base,
+            capped: None,
+            reservations: None,
+        }
+    }
+
+    fn tx(&self) -> &DataplaneTransaction {
+        match &self.capped {
+            Some(capped) => &capped.tx,
+            None => &self.base.tx,
+        }
+    }
+
+    fn content_key(&self) -> &str {
+        match &self.capped {
+            Some(capped) => &capped.content_key,
+            None => &self.base.content_key,
+        }
+    }
+
+    fn reservations(&self) -> Option<&Arc<PeerReservations>> {
+        self.reservations.as_ref()
+    }
+}
+
+/// Per-actor cache of the derived effective artifact. A hit requires the exact
+/// same cached base artifact (Arc identity) and the same activity revision.
+/// The revision is obtained from `PeerActivity::pruned_revision_and_counts`
+/// under the activity guard, so time-expired peers bump it even when the
+/// network actor is stalled; on a miss that call materializes directional
+/// counts once under the same guard, then the guard is released before the
+/// cap overlay and content key are computed.
+#[derive(Default)]
+struct EffectiveCache {
+    base: Option<Arc<CachedArtifact>>,
+    /// `None` = disabled (neither peer activity nor an overlay); `Some` = the
+    /// activity revision the capped effective world was derived from.
+    activity_revision: Option<u64>,
+    effective: Option<Arc<EffectiveDesired>>,
+}
+
+impl EffectiveCache {
+    fn resolve(
+        &mut self,
+        base: Arc<CachedArtifact>,
+        peer_activity: Option<&PeerActivity>,
+        now: Instant,
+    ) -> Arc<EffectiveDesired> {
+        let Some(activity) = peer_activity else {
+            if let (Some(cached_base), Some(cached_effective)) = (&self.base, &self.effective)
+                && self.activity_revision.is_none()
+                && Arc::ptr_eq(cached_base, &base)
+            {
+                return Arc::clone(cached_effective);
+            }
+            // Disabled: no scan, no clone, no content-key recompute.
+            let effective = Arc::new(EffectiveDesired::from_base(base.clone()));
+            self.base = Some(base);
+            self.activity_revision = None;
+            self.effective = Some(Arc::clone(&effective));
+            return effective;
+        };
+        let known_revision = self
+            .base
+            .as_ref()
+            .zip(self.effective.as_ref())
+            .filter(|(cached_base, _)| Arc::ptr_eq(cached_base, &base))
+            .and(self.activity_revision);
+        let (revision, counts) = activity.pruned_revision_and_counts(now, known_revision);
+        if let Some(cached_effective) = self.effective.as_ref()
+            && known_revision == Some(revision)
+        {
+            return Arc::clone(cached_effective);
+        }
+        let counts = counts.expect("a cache miss materializes directional active counts");
+        let effective = Arc::new(build_effective_desired(base.clone(), &counts));
+        self.base = Some(base);
+        self.activity_revision = Some(revision);
+        self.effective = Some(Arc::clone(&effective));
+        effective
+    }
+}
+
+fn build_effective_desired(
+    base: Arc<CachedArtifact>,
+    counts: &crate::peer_coordination::allocation::ActiveDirectionCounts,
+) -> EffectiveDesired {
+    let (capped, reservations) =
+        crate::peer_coordination::allocation::apply_peer_caps(
+            &base.tx,
+            |circuit_id, direction| counts.count(circuit_id, direction),
+        );
+    let reservations = Some(Arc::new(reservations));
+    match capped {
+        Cow::Borrowed(_) => EffectiveDesired {
+            base,
+            capped: None,
+            reservations,
+        },
+        Cow::Owned(tx) => {
+            let content_key = translate::content_key(&tx);
+            EffectiveDesired {
+                base,
+                capped: Some(CappedWorld { tx, content_key }),
+                reservations,
+            }
+        }
+    }
 }
 
 /// Reads + parses the artifact unless its stat identity (mtime, size)
@@ -4104,7 +4338,7 @@ mod r3_tests {
 
     /// Serves a SEQUENCE of StateReplies — one per request — over a real
     /// analytics socket (the A3 cadence needs more than one read).
-    fn state_socket_seq(
+    pub(super) fn state_socket_seq(
         dir: &std::path::Path,
         replies: Vec<analytics_ipc::StateReply>,
     ) -> (std::path::PathBuf, std::thread::JoinHandle<()>) {
@@ -4173,7 +4407,6 @@ mod r3_tests {
             backoff_until: None,
             report_reread_at: None,
             report_reread_due: false,
-            late_adopt: false,
             maintenance: lqos_config::MaintenanceWindowConfig::default(),
             maintenance_tz: None,
             maintenance_override_ops: None,
@@ -4278,7 +4511,7 @@ mod r3_tests {
         state.last_desired_world_key = Some(key.clone());
 
         assert!(
-            adopt_late_from_report(&mut state),
+            adopt_late_from_report(&mut state, None, &world.generation, Some(&key)),
             "matching key+generation must be adopted"
         );
         assert_eq!(state.applied.key(), Some(key.as_str()));
@@ -4290,7 +4523,6 @@ mod r3_tests {
             state.terminal_fence.is_none(),
             "a late apply must not leave a terminal fence"
         );
-        assert!(!state.late_adopt, "the late-adopt guard is one-shot");
         feeder.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4334,7 +4566,12 @@ mod r3_tests {
         state.last_desired_world_key = Some(desired_key.clone());
 
         assert!(
-            adopt_late_from_report(&mut state),
+            adopt_late_from_report(
+                &mut state,
+                None,
+                &desired.generation,
+                Some(&desired_key),
+            ),
             "the verbatim desired key is the identity the late guard must accept"
         );
         assert_eq!(state.applied.key(), Some(folded_key.as_str()));
@@ -4380,10 +4617,15 @@ mod r3_tests {
         let (socket, feeder) = state_socket(&dir, analytics_ipc::StateReply::Report(report));
         let mut state = bare_state(Some(socket));
         state.last_desired_generation = Some(desired.generation.clone());
-        state.last_desired_world_key = Some(desired_key);
+        state.last_desired_world_key = Some(desired_key.clone());
 
         assert!(
-            !adopt_late_from_report(&mut state),
+            !adopt_late_from_report(
+                &mut state,
+                None,
+                &desired.generation,
+                Some(&desired_key),
+            ),
             "the folded/old report key must not satisfy the desired-key guard"
         );
         assert!(!state.applied.has_base(), "the old applied belief is kept");
@@ -4442,14 +4684,28 @@ mod r3_tests {
         );
         let mut state = bare_state(Some(socket));
         state.last_desired_generation = Some(world.generation.clone());
-        state.last_desired_world_key = Some(key);
+        state.last_desired_world_key = Some(key.clone());
 
         assert!(
-            !adopt_late_from_report(&mut state),
+            !adopt_late_from_report(&mut state, None, &world.generation, None),
+            "a pending attempt without a captured desired key must fail closed"
+        );
+        assert!(
+            !adopt_late_from_report(
+                &mut state,
+                None,
+                &world.generation,
+                Some(&key),
+            ),
             "matching content key but wrong generation must not late-adopt"
         );
         assert!(
-            !adopt_late_from_report(&mut state),
+            !adopt_late_from_report(
+                &mut state,
+                None,
+                &world.generation,
+                Some(&key),
+            ),
             "matching generation but wrong content key must not late-adopt"
         );
         assert!(!state.applied.has_base(), "the old applied belief is kept");
@@ -4620,7 +4876,7 @@ mod r3_tests {
         );
         // The cadence re-read (not a semantic_diff with base==None): the report
         // returned, so the base is adopted — automatic recovery.
-        maybe_reread_report(&mut state);
+        maybe_reread_report(&mut state, None);
         assert!(
             state.applied.has_base(),
             "the cadence re-read must adopt the returned report"
@@ -6532,7 +6788,7 @@ mod ghost_segment_tests {
             attempt_retries: 0,
             ack_timeouts: 0,
         };
-        assert!(matches!(resolve_pending(&mut state, pending), Resolve::Cleared));
+        assert!(matches!(resolve_pending(&mut state, pending, None), Resolve::Cleared));
         assert!(
             state.report_reread_due,
             "Applied ACK must immediately request an authoritative report re-read"
@@ -6620,7 +6876,7 @@ mod ghost_segment_tests {
             ack_timeouts: 0,
         };
         assert!(matches!(
-            resolve_pending(&mut state, pending),
+            resolve_pending(&mut state, pending, None),
             Resolve::Cleared
         ));
         assert!(
@@ -7158,5 +7414,1272 @@ mod move_status_tests {
         assert_eq!(parsed["available"], serde_json::json!(true));
         assert!(parsed["last"].is_null());
         assert_eq!(parsed["counters"]["gated"]["no_trigger"], serde_json::json!(5));
+    }
+}
+
+#[cfg(test)]
+mod peer_overlay_tests {
+    use super::*;
+    use super::r3_tests::{report_tx_bytes, slot_order_bytes, state_socket, state_socket_seq};
+    use super::seam::{AckFrame, create_full_test_segment, unlink_test_segment};
+    use crate::peer_coordination::allocation::PeerActivity;
+    use crate::peer_coordination::protocol::{PROTOCOL_VERSION, Snapshot, SnapshotRow};
+    use crate::peer_coordination::{
+        PeerReservationsTestGuard, peer_reservations_snapshot_for_test, peer_reserved_kbps,
+    };
+    use lqos_dataplane_types::{DataplaneLeafAqm, DataplaneMappingOp, DataplaneRatePair};
+    use lqos_utils::units::DownUpOrder;
+    use std::net::IpAddr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn pair(commit_kbps: u32, ceil_kbps: u32) -> DataplaneRatePair {
+        DataplaneRatePair {
+            commit_kbps,
+            ceil_kbps,
+        }
+    }
+
+    fn leaf(
+        circuit_id: &str,
+        parent: &str,
+        download: DataplaneRatePair,
+        upload: DataplaneRatePair,
+    ) -> DataplaneLeafOp {
+        DataplaneLeafOp::Upsert {
+            circuit_id: circuit_id.to_string(),
+            parent_node_id: parent.to_string(),
+            download,
+            upload,
+            aqm: DataplaneLeafAqm::None,
+            admin_up: true,
+        }
+    }
+
+    fn world_with(leaves: Vec<DataplaneLeafOp>) -> DataplaneTransaction {
+        DataplaneTransaction {
+            generation: "gen-peer-overlay".to_string(),
+            inner_ops: vec![DataplaneInnerOp::Upsert {
+                node_id: "site-1".to_string(),
+                parent_node_id: "root".to_string(),
+                download: pair(50_000, 100_000),
+                upload: pair(50_000, 100_000),
+            }],
+            leaf_ops: leaves,
+            mapping_ops: vec![DataplaneMappingOp::Map {
+                prefix_len: 32,
+                ip: "192.0.2.1".parse().expect("mapping ip"),
+                circuit_id: "c1".to_string(),
+                device_id: "d1".to_string(),
+            }],
+            lpm_delta: Vec::new(),
+            steering_vlans: vec![10],
+            schema_version: Some(2),
+            apply_mode: Default::default(),
+            circuit_capacity: Some(4096),
+            blocked_prefixes: Vec::new(),
+        }
+    }
+
+    fn local_world() -> DataplaneTransaction {
+        world_with(vec![leaf(
+            "c1",
+            "site-1",
+            pair(4_000, 10_000),
+            pair(2_000, 10_000),
+        )])
+    }
+
+    fn cached_base(tx: &DataplaneTransaction) -> Arc<CachedArtifact> {
+        Arc::new(CachedArtifact {
+            content_key: translate::content_key(tx),
+            tx: tx.clone(),
+        })
+    }
+
+    fn row(circuit_id: &str, down_kbps: u64, up_kbps: u64) -> SnapshotRow {
+        SnapshotRow {
+            circuit_id: circuit_id.to_string(),
+            down_kbps,
+            up_kbps,
+        }
+    }
+
+    fn peer(ip: &str) -> IpAddr {
+        ip.parse().expect("test peer ip")
+    }
+
+    fn activate_rows(
+        activity: &PeerActivity,
+        peer_ip: IpAddr,
+        session_id: u64,
+        rows: Vec<SnapshotRow>,
+        now: Instant,
+    ) {
+        let snapshot = Snapshot {
+            version: PROTOCOL_VERSION,
+            sender_ip: peer_ip,
+            boot_id: session_id,
+            seq: 1,
+            timestamp_ms: 0,
+            rows,
+        };
+        activity
+            .apply_report(peer_ip, session_id, &snapshot, now)
+            .expect("apply test report");
+    }
+
+    fn leaf_pairs(tx: &DataplaneTransaction, circuit_id: &str) -> (DataplaneRatePair, DataplaneRatePair) {
+        tx.leaf_ops
+            .iter()
+            .find_map(|op| match op {
+                DataplaneLeafOp::Upsert {
+                    circuit_id: id,
+                    download,
+                    upload,
+                    ..
+                } if id == circuit_id => Some((*download, *upload)),
+                _ => None,
+            })
+            .expect("leaf present")
+    }
+
+    fn report(
+        world: &DataplaneTransaction,
+        key: &str,
+        names: &[&str],
+    ) -> applied::AppliedGeneration {
+        applied::AppliedGeneration {
+            generation: world.generation.clone(),
+            content_key: key.to_string(),
+            desired_world_content_key: Some(key.to_string()),
+            owners: Some(vec![0; names.len()]),
+            slot_numbers: Some((1..=names.len() as u64).collect()),
+            slot_order: Some(names.iter().map(|name| (*name).to_string()).collect()),
+        }
+    }
+
+    struct TempArtifact {
+        path: PathBuf,
+    }
+
+    impl TempArtifact {
+        fn write(tx: &DataplaneTransaction) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "lqosd-peer-overlay-{}-{}.json",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::write(&path, serde_json::to_string(tx).expect("serialize artifact"))
+                .expect("write artifact");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempArtifact {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// Owned temp directory for a state-report socket; Drop removes it even
+    /// when an assertion panics. The name carries pid, nanos, and a counter so
+    /// concurrent runs and sibling tests cannot collide.
+    struct TempSocketDir {
+        path: PathBuf,
+    }
+
+    impl TempSocketDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let unique = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock should be monotonic enough for tests")
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "lqosd-peer-{label}-{}-{unique}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&path).expect("create test socket dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempSocketDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// Owns the real control-segment lock and unlinks `SEGMENT_NAME` before
+    /// releasing it, including on a panic (the unlink runs in `Drop::drop`
+    /// before the field's mutex guard is dropped).
+    struct TestSegmentLock {
+        _lock: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl TestSegmentLock {
+        fn create(boot_id: [u8; 16]) -> Self {
+            let guard = Self {
+                _lock: super::test_fixtures::seam_segment_lock(),
+            };
+            create_full_test_segment(SEGMENT_NAME, boot_id);
+            guard
+        }
+    }
+
+    impl Drop for TestSegmentLock {
+        fn drop(&mut self) {
+            unlink_test_segment(SEGMENT_NAME);
+        }
+    }
+
+    /// Bounds `wait_ack` inside ACK-silence tests to milliseconds and restores
+    /// the thread-local override on every exit, including panics.
+    struct AckTimeoutOverride;
+
+    impl AckTimeoutOverride {
+        fn milliseconds(ms: u64) -> Self {
+            TEST_ACK_TIMEOUT_MS.with(|cell| cell.set(Some(ms)));
+            Self
+        }
+    }
+
+    impl Drop for AckTimeoutOverride {
+        fn drop(&mut self) {
+            TEST_ACK_TIMEOUT_MS.with(|cell| cell.set(None));
+        }
+    }
+
+    #[test]
+    fn disabled_and_no_active_peer_paths_borrow_the_base_artifact() {
+        let world = local_world();
+        let base = cached_base(&world);
+        let now = Instant::now();
+        let mut cache = EffectiveCache::default();
+
+        let disabled = cache.resolve(Arc::clone(&base), None, now);
+        assert!(disabled.capped.is_none());
+        assert!(std::ptr::eq(disabled.tx(), &base.tx));
+        assert_eq!(disabled.content_key(), base.content_key);
+        assert!(Arc::ptr_eq(&disabled.base, &base));
+
+        let activity = PeerActivity::new();
+        let no_peers = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        assert!(no_peers.capped.is_none());
+        assert!(std::ptr::eq(no_peers.tx(), &base.tx));
+        assert!(matches!(
+            crate::peer_coordination::allocation::apply_peer_caps(&world, |_, _| 0).0,
+            Cow::Borrowed(_)
+        ));
+
+        // A capped effective artifact is reused while base identity and
+        // activity revision are unchanged (no per-poll content-key recompute).
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            now,
+        );
+        let first = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        assert!(first.capped.is_some());
+        assert_ne!(first.content_key(), base.content_key);
+        let second = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        assert!(Arc::ptr_eq(&first, &second));
+
+        // An identical-membership heartbeat refreshes timestamps and session
+        // state without changing the revision, so the cached Arc is reused.
+        let revision = activity.revision();
+        let heartbeat = Snapshot {
+            version: PROTOCOL_VERSION,
+            sender_ip: peer("192.0.2.10"),
+            boot_id: 1,
+            seq: 2,
+            timestamp_ms: 0,
+            rows: Vec::new(),
+        };
+        activity
+            .apply_report(peer("192.0.2.10"), 1, &heartbeat, now)
+            .expect("empty heartbeat");
+        assert_eq!(activity.revision(), revision);
+        let third = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        assert!(
+            Arc::ptr_eq(&first, &third),
+            "a timestamp-only heartbeat reuses the cached effective world"
+        );
+    }
+
+    #[test]
+    fn cap_only_change_emits_a_leaf_upsert_and_preserves_every_other_field() {
+        let world = local_world();
+        let base = cached_base(&world);
+        let activity = PeerActivity::new();
+        let now = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            now,
+        );
+        let mut cache = EffectiveCache::default();
+        let effective = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        let effective_tx = effective.tx();
+        assert_ne!(effective.content_key(), base.content_key);
+        assert_eq!(effective_tx.generation, world.generation);
+        assert_eq!(effective_tx.inner_ops, world.inner_ops);
+        assert_eq!(effective_tx.mapping_ops, world.mapping_ops);
+        assert_eq!(effective_tx.apply_mode, world.apply_mode);
+        assert_eq!(effective_tx.circuit_capacity, world.circuit_capacity);
+        assert_eq!(effective_tx.steering_vlans, world.steering_vlans);
+        assert_eq!(
+            leaf_pairs(effective_tx, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000)),
+            "P=1 caps both ceilings to 10000/2; operator commits below the cap stay"
+        );
+
+        let outcome = translate::semantic_diff(
+            effective_tx,
+            Some(&world),
+            None,
+            &[],
+            false,
+        );
+        let delta = outcome.delta.expect("the cap-only change emits a delta");
+        assert!(delta.inner_ops.is_empty());
+        assert!(delta.mapping_ops.is_empty());
+        assert_eq!(delta.leaf_ops.len(), 1);
+        match &delta.leaf_ops[0] {
+            DataplaneLeafOp::Upsert {
+                circuit_id,
+                download,
+                upload,
+                aqm,
+                admin_up,
+                ..
+            } => {
+                assert_eq!(circuit_id, "c1");
+                assert_eq!(*download, pair(4_000, 5_000));
+                assert_eq!(*upload, pair(2_000, 5_000));
+                assert_eq!(*aqm, DataplaneLeafAqm::None);
+                assert!(*admin_up);
+            }
+            other => panic!("expected a leaf upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn peer_expiry_restores_pristine_rates_and_invalidates_the_effective_cache() {
+        let world = local_world();
+        let base = cached_base(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+        let capped = cache.resolve(Arc::clone(&base), Some(&activity), t0);
+        assert!(capped.capped.is_some());
+        let capped_tx = capped.tx().clone();
+        let revision = activity.revision();
+
+        let expired_at = t0 + crate::peer_coordination::allocation::ACTIVITY_HOLD;
+        let restored = cache.resolve(Arc::clone(&base), Some(&activity), expired_at);
+        assert!(activity.revision() > revision, "maintain pruned the held entry");
+        assert!(restored.capped.is_none());
+        assert!(std::ptr::eq(restored.tx(), &base.tx));
+        assert_eq!(restored.content_key(), base.content_key);
+
+        let outcome = translate::semantic_diff(
+            restored.tx(),
+            Some(&capped_tx),
+            None,
+            &[],
+            false,
+        );
+        let delta = outcome.delta.expect("restoring the pristine rates emits a delta");
+        assert!(delta.inner_ops.is_empty());
+        assert!(delta.mapping_ops.is_empty());
+        assert_eq!(delta.leaf_ops.len(), 1);
+        match &delta.leaf_ops[0] {
+            DataplaneLeafOp::Upsert {
+                circuit_id,
+                download,
+                upload,
+                ..
+            } => {
+                assert_eq!(circuit_id, "c1");
+                assert_eq!(*download, pair(4_000, 10_000));
+                assert_eq!(*upload, pair(2_000, 10_000));
+            }
+            other => panic!("expected a leaf upsert, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn operator_lower_ceiling_and_suspended_pairs_are_unchanged() {
+        let world = world_with(vec![
+            leaf("cap", "site-1", pair(500, 10_000), pair(500, 10_000)),
+            leaf(
+                "floor",
+                "site-1",
+                pair(lqos_dataplane_types::SUSPEND_RATE_KBPS, lqos_dataplane_types::SUSPEND_RATE_KBPS),
+                pair(lqos_dataplane_types::SUSPEND_RATE_KBPS, lqos_dataplane_types::SUSPEND_RATE_KBPS),
+            ),
+            leaf("zero", "site-1", pair(0, 0), pair(0, 0)),
+        ]);
+        let activity = PeerActivity::new();
+        let now = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("cap", 10_000, 10_000), row("floor", 10_000, 10_000), row("zero", 10_000, 10_000)],
+            now,
+        );
+        let mut cache = EffectiveCache::default();
+        let base = cached_base(&world);
+        let effective = cache.resolve(base, Some(&activity), now);
+
+        assert_eq!(
+            leaf_pairs(effective.tx(), "cap"),
+            (pair(500, 5_000), pair(500, 5_000)),
+            "the operator's lower commit is preserved while the ceiling caps"
+        );
+        assert_eq!(
+            leaf_pairs(effective.tx(), "floor"),
+            (
+                pair(lqos_dataplane_types::SUSPEND_RATE_KBPS, lqos_dataplane_types::SUSPEND_RATE_KBPS),
+                pair(lqos_dataplane_types::SUSPEND_RATE_KBPS, lqos_dataplane_types::SUSPEND_RATE_KBPS),
+            )
+        );
+        assert_eq!(leaf_pairs(effective.tx(), "zero"), (pair(0, 0), pair(0, 0)));
+
+        // Against the floored applied world only the cap leaf differs; the
+        // suspended (1024/1024) and zero/zero pairs are exempt from both caps
+        // and the suspend floor emits nothing for them.
+        let applied = translate::apply_suspend_floor(&world).into_owned();
+        let outcome = translate::semantic_diff(effective.tx(), Some(&applied), None, &[], false);
+        let delta = outcome.delta.expect("the cap leaf differs");
+        assert_eq!(delta.leaf_ops.len(), 1);
+        assert!(matches!(
+            &delta.leaf_ops[0],
+            DataplaneLeafOp::Upsert { circuit_id, .. } if circuit_id == "cap"
+        ));
+    }
+
+    #[test]
+    fn held_projection_uses_the_peer_capped_world_and_stays_a_fixed_point() {
+        let mut world = world_with(vec![
+            leaf("c1", "site-1", pair(4_000, 10_000), pair(2_000, 10_000)),
+            leaf("c3", "newT", pair(1_000, 2_000), pair(1_000, 2_000)),
+        ]);
+        world.inner_ops.push(DataplaneInnerOp::Upsert {
+            node_id: "newT".to_string(),
+            parent_node_id: "root".to_string(),
+            download: pair(10_000, 20_000),
+            upload: pair(10_000, 20_000),
+        });
+        let mut applied_base = world.clone();
+        applied_base
+            .inner_ops
+            .retain(|op| !matches!(op, DataplaneInnerOp::Upsert { node_id, .. } if node_id == "newT"));
+        applied_base
+            .leaf_ops
+            .retain(|op| !matches!(op, DataplaneLeafOp::Upsert { circuit_id, .. } if circuit_id == "c3"));
+
+        let activity = PeerActivity::new();
+        let now = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000), row("c3", 10_000, 10_000)],
+            now,
+        );
+        let mut cache = EffectiveCache::default();
+        let effective = cache.resolve(cached_base(&world), Some(&activity), now);
+
+        let mut held = BTreeSet::new();
+        held.insert(translate::HeldOp::Inner {
+            node_id: "newT".to_string(),
+        });
+        let projected = translate::project_desired(effective.tx(), Some(&applied_base), &held);
+        assert!(
+            !projected
+                .inner_ops
+                .iter()
+                .any(|op| matches!(op, DataplaneInnerOp::Upsert { node_id, .. } if node_id == "newT")),
+            "the held new site is dropped from the projection"
+        );
+        assert!(
+            !projected
+                .leaf_ops
+                .iter()
+                .any(|op| matches!(op, DataplaneLeafOp::Upsert { circuit_id, .. } if circuit_id == "c3")),
+            "its dependent new leaf is dropped too"
+        );
+        assert_eq!(
+            leaf_pairs(&projected, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000)),
+            "the cap overlay survives the held projection"
+        );
+        let fixed_point =
+            translate::semantic_diff(&projected, Some(&projected), None, &[], false);
+        assert!(
+            fixed_point.delta.is_none(),
+            "diffing the held projection against itself emits nothing"
+        );
+    }
+
+    #[test]
+    fn cap_change_while_pending_does_not_relabel_the_in_flight_ack() {
+        let _reservations_guard = PeerReservationsTestGuard::new();
+        let world = local_world();
+        let mut state = super::test_fixtures::broker_state(None, world.clone());
+        let artifact = TempArtifact::write(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        let pending = state
+            .pending
+            .take()
+            .expect("the cap-only world change must emit a pending publish");
+        let in_flight_key = pending
+            .desired_key
+            .clone()
+            .expect("the pending carries its frame desired key");
+        assert_eq!(
+            state.last_desired_world_key.as_deref(),
+            Some(in_flight_key.as_str()),
+            "the pending captured the effective capped desired key at encode"
+        );
+        match &pending.current_tx.leaf_ops[0] {
+            DataplaneLeafOp::Upsert { download, upload, .. } => {
+                assert_eq!(*download, pair(4_000, 5_000));
+                assert_eq!(*upload, pair(2_000, 5_000));
+            }
+            other => panic!("expected capped leaf upsert, got {other:?}"),
+        }
+
+        // A second peer joins while the publish is still in flight: the cap moves
+        // to 10000/3 = 3333, and the newer desired key is now current.
+        activate_rows(
+            &activity,
+            peer("192.0.2.11"),
+            2,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let base_arc = state
+            .artifact_cache
+            .as_ref()
+            .map(|(_, _, cached)| Arc::clone(cached))
+            .expect("artifact cache populated");
+        let newer = cache.resolve(base_arc, Some(&activity), t0);
+        let newer_key = newer.content_key().to_string();
+        assert_ne!(newer_key, in_flight_key);
+        assert_eq!(
+            leaf_pairs(newer.tx(), "c1"),
+            (pair(3_333, 3_333), pair(2_000, 3_333)),
+            "the second peer lowers the effective ceiling to 3333"
+        );
+        state.last_desired_world_key = Some(newer_key.clone());
+
+        // The ACK folds the pending's captured baseline/key, never the newer cap.
+        state.applied.fold_ack_with_desired(
+            pending.applied_after_current.clone(),
+            pending.desired_key.clone(),
+            pending.current_tx.blocked_prefixes.clone(),
+        );
+        assert_eq!(state.applied.desired_key(), Some(in_flight_key.as_str()));
+        assert_ne!(state.applied.desired_key(), Some(newer_key.as_str()));
+        let applied_tx = state.applied.tx().expect("folded base tx present");
+        assert_eq!(
+            leaf_pairs(applied_tx, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000)),
+            "the applied belief stays at the in-flight cap, not the newer cap"
+        );
+    }
+
+    #[test]
+    fn adoption_and_restart_restore_the_same_generation_capped_world() {
+        let _reservations_guard = PeerReservationsTestGuard::new();
+        let world = local_world();
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut original_cache = EffectiveCache::default();
+        let original = original_cache.resolve(cached_base(&world), Some(&activity), t0);
+        let key = original.content_key().to_string();
+        let capped_tx = original.tx().clone();
+        assert!(original.capped.is_some());
+
+        // The bridge reports the capped world it applied (same generation/key).
+        let mut state = super::test_fixtures::broker_state(None, world.clone());
+        state
+            .applied
+            .fold_ack_with_desired(world.clone(), None, Vec::new());
+        state.applied.adopt(
+            report(&capped_tx, &key, &["c1"]),
+            capped_tx.clone(),
+            Some(&capped_tx),
+        );
+        assert_eq!(state.applied.key(), Some(key.as_str()));
+
+        // A broker restart rebuilds the effective artifact from scratch: the
+        // same artifact identity, activity state and time derive the same key.
+        let artifact = TempArtifact::write(&world);
+        let mut restarted_cache = EffectiveCache::default();
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut restarted_cache);
+        assert_eq!(state.last_desired_world_key.as_deref(), Some(key.as_str()));
+        assert!(
+            state.pending.is_none(),
+            "the restart report proves the same-generation capped desired world"
+        );
+        assert!(
+            state.placement_stale_since.is_none(),
+            "the capped effective world converges against the restarted report"
+        );
+        assert_eq!(state.applied.key(), Some(key.as_str()));
+    }
+
+    fn cbor_bytes<T: serde::Serialize>(value: &T) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        ciborium::into_writer(value, &mut bytes).expect("cbor encode");
+        bytes
+    }
+
+    fn state_report(
+        tx: &DataplaneTransaction,
+        content_key: &str,
+        desired_world_content_key: &str,
+        circuits: &[&str],
+    ) -> analytics_ipc::StateReport {
+        let owners = vec![0u16; circuits.len()];
+        let slot_numbers: Vec<u64> = (1..=circuits.len() as u64).collect();
+        analytics_ipc::StateReport {
+            generation: tx.generation.clone(),
+            report_schema: 1,
+            transaction: report_tx_bytes(tx),
+            slot_order: slot_order_bytes(circuits),
+            content_key: content_key.to_string(),
+            desired_world_content_key: desired_world_content_key.to_string(),
+            applied_circuit_capacity: None,
+            owners: cbor_bytes(&owners),
+            slot_numbers: cbor_bytes(&slot_numbers),
+            workers: None,
+        }
+    }
+
+    #[test]
+    fn reconcile_from_report_with_uses_the_capped_effective_world() {
+        let world = local_world();
+        let base = cached_base(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+        let effective = cache.resolve(Arc::clone(&base), Some(&activity), t0);
+        assert!(effective.capped.is_some());
+        let effective_key = effective.content_key().to_string();
+        let capped_tx = effective.tx().clone();
+        assert_eq!(
+            leaf_pairs(&capped_tx, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000))
+        );
+        let dir = TempSocketDir::new("reconcile-capped");
+        let report = state_report(&capped_tx, &effective_key, "stale-desired-key", &["c1"]);
+        let (socket, feeder) = state_socket(dir.path(), analytics_ipc::StateReply::Report(report));
+        let mut state = super::test_fixtures::broker_state(None, world);
+        state.applied.reset();
+        state.socket_path = Some(socket);
+        state.last_desired_generation = Some(capped_tx.generation.clone());
+        state.last_desired_world_key = Some(effective_key.clone());
+
+        assert!(reconcile_from_report_with(
+            &mut state,
+            false,
+            Some(&effective),
+            None,
+        ));
+        assert_eq!(state.applied.key(), Some(effective_key.as_str()));
+        assert_eq!(
+            state.applied.desired_key(),
+            Some(effective_key.as_str()),
+            "converge_to_desired adopts the capped effective world key"
+        );
+        assert!(!state.applied.diverged());
+        let applied_tx = state.applied.tx().expect("applied tx");
+        assert_eq!(
+            leaf_pairs(applied_tx, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000))
+        );
+        assert!(placement_identity_check(&state.applied, effective.tx()).is_ok());
+        feeder.join().expect("feeder joined");
+    }
+
+    #[test]
+    fn reconcile_from_report_with_adopts_a_divergent_report_against_effective() {
+        let world = local_world();
+        let base = cached_base(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+        let effective = cache.resolve(Arc::clone(&base), Some(&activity), t0);
+        let effective_key = effective.content_key().to_string();
+        let uncapped_key = base.content_key.clone();
+        assert_ne!(effective_key, uncapped_key);
+
+        let dir = TempSocketDir::new("reconcile-divergent");
+        let report = state_report(&world, &uncapped_key, &uncapped_key, &["c1"]);
+        let (socket, feeder) = state_socket(dir.path(), analytics_ipc::StateReply::Report(report));
+        let mut state = super::test_fixtures::broker_state(None, world);
+        state.applied.fold_ack_with_desired(
+            effective.tx().clone(),
+            Some(effective_key.clone()),
+            Vec::new(),
+        );
+        state.socket_path = Some(socket);
+        state.last_desired_generation = Some(effective.tx().generation.clone());
+        state.last_desired_world_key = Some(effective_key.clone());
+
+        assert!(reconcile_from_report_with(
+            &mut state,
+            false,
+            Some(&effective),
+            None,
+        ));
+        assert!(
+            state.applied.diverged(),
+            "the uncapped report overrides a diverging capped fold"
+        );
+        assert_eq!(state.applied.key(), Some(uncapped_key.as_str()));
+        assert_eq!(
+            state.applied.desired_key(),
+            Some(uncapped_key.as_str()),
+            "a divergent applied op set does not converge to the capped desired key"
+        );
+        let applied_tx = state.applied.tx().expect("applied tx");
+        assert_eq!(
+            leaf_pairs(applied_tx, "c1"),
+            (pair(4_000, 10_000), pair(2_000, 10_000))
+        );
+        feeder.join().expect("feeder joined");
+    }
+
+    #[test]
+    fn adopt_late_from_report_matches_only_the_capped_effective_identity() {
+        let world = local_world();
+        let base = cached_base(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+        let effective = cache.resolve(Arc::clone(&base), Some(&activity), t0);
+        let effective_key = effective.content_key().to_string();
+        let capped_tx = effective.tx().clone();
+        let uncapped_key = base.content_key.clone();
+        assert_ne!(effective_key, uncapped_key);
+
+        let reject_dir = TempSocketDir::new("late-reject");
+        let reject_report = state_report(&world, &uncapped_key, &uncapped_key, &["c1"]);
+        let (reject_socket, reject_feeder) = state_socket(
+            reject_dir.path(),
+            analytics_ipc::StateReply::Report(reject_report),
+        );
+        let mut state = super::test_fixtures::broker_state(None, world);
+        state.applied.reset();
+        state.socket_path = Some(reject_socket);
+        state.last_desired_generation = Some(capped_tx.generation.clone());
+        state.last_desired_world_key = Some(effective_key.clone());
+        assert!(
+            !adopt_late_from_report(
+                &mut state,
+                Some(&effective),
+                &capped_tx.generation,
+                Some(&effective_key),
+            ),
+            "an uncapped/old report does not match the capped desired identity"
+        );
+        assert!(!state.applied.has_base());
+        reject_feeder.join().expect("reject feeder joined");
+
+        let match_dir = TempSocketDir::new("late-match");
+        let match_report = state_report(&capped_tx, &effective_key, &effective_key, &["c1"]);
+        let (match_socket, match_feeder) = state_socket(
+            match_dir.path(),
+            analytics_ipc::StateReply::Report(match_report),
+        );
+        state.socket_path = Some(match_socket);
+        assert!(
+            adopt_late_from_report(
+                &mut state,
+                Some(&effective),
+                &capped_tx.generation,
+                Some(&effective_key),
+            ),
+            "the matching capped report is a late apply"
+        );
+        assert_eq!(state.applied.key(), Some(effective_key.as_str()));
+        assert_eq!(state.applied.desired_key(), Some(effective_key.as_str()));
+        assert!(!state.applied.diverged());
+        assert!(state.terminal_fence.is_none());
+        let applied_tx = state.applied.tx().expect("applied tx");
+        assert_eq!(
+            leaf_pairs(applied_tx, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000))
+        );
+        match_feeder.join().expect("match feeder joined");
+    }
+
+    fn assert_correction_converges(
+        artifact: &PathBuf,
+        state: &mut BrokerState,
+        activity: &PeerActivity,
+        cache: &mut EffectiveCache,
+    ) {
+        let pending = state.pending.as_ref().expect("pending correction for the 3,333 cap");
+        let correction_generation = pending.generation.clone();
+        let newer_key = pending.desired_key.clone().expect("correction carries a desired key");
+        state
+            .segment
+            .as_mut()
+            .expect("segment attached")
+            .push_test_ack(&AckFrame::new(
+                AckOutcome::Applied,
+                &correction_generation,
+                1,
+            ));
+        step_with_activity(artifact, state, Some(activity), cache);
+        assert!(state.pending.is_none(), "the correction applied cleanly");
+        assert_eq!(state.applied.key(), Some(newer_key.as_str()));
+        assert_eq!(state.applied.desired_key(), Some(newer_key.as_str()));
+        let converged = state.applied.tx().expect("converged applied base");
+        assert_eq!(
+            leaf_pairs(converged, "c1"),
+            (pair(3_333, 3_333), pair(2_000, 3_333))
+        );
+        let pushed_after_convergence = state
+            .segment
+            .as_ref()
+            .expect("segment attached")
+            .pushed_frames();
+        step_with_activity(artifact, state, Some(activity), cache);
+        assert!(
+            state.pending.is_none(),
+            "no redundant publish after convergence"
+        );
+        assert_eq!(
+            state
+                .segment
+                .as_ref()
+                .expect("segment attached")
+                .pushed_frames(),
+            pushed_after_convergence,
+            "convergence pushes no further frames"
+        );
+    }
+
+    #[test]
+    fn pending_ack_after_second_peer_joins_corrects_and_converges_without_redundant_publish() {
+        let _reservations_guard = PeerReservationsTestGuard::new();
+        let _segment_lock = TestSegmentLock::create([55u8; 16]);
+        let segment = SeamSegment::attach(SEGMENT_NAME).expect("attach test segment");
+        let world = local_world();
+        let mut state = super::test_fixtures::broker_state(Some(segment), world.clone());
+        let artifact = TempArtifact::write(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        let pending_first = state
+            .pending
+            .as_ref()
+            .expect("the first peer's cap change emits a pending publish");
+        let first_generation = pending_first.generation.clone();
+        let first_key = pending_first
+            .desired_key
+            .clone()
+            .expect("pending carries the capped frame key");
+        assert_eq!(
+            leaf_pairs(&pending_first.applied_after_current, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000))
+        );
+
+        activate_rows(
+            &activity,
+            peer("192.0.2.11"),
+            2,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let base_arc = state
+            .artifact_cache
+            .as_ref()
+            .map(|(_, _, cached)| Arc::clone(cached))
+            .expect("artifact cache populated");
+        let newer = cache.resolve(base_arc, Some(&activity), Instant::now());
+        let newer_key = newer.content_key().to_string();
+        assert_ne!(newer_key, first_key);
+        assert_eq!(
+            leaf_pairs(newer.tx(), "c1"),
+            (pair(3_333, 3_333), pair(2_000, 3_333))
+        );
+
+        state
+            .segment
+            .as_mut()
+            .expect("segment attached")
+            .push_test_ack(&AckFrame::new(AckOutcome::Applied, &first_generation, 1));
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+
+        let applied_after_first = state.applied.tx().expect("applied base after ack");
+        assert_eq!(
+            leaf_pairs(applied_after_first, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000)),
+            "the captured 5,000 world is the applied belief"
+        );
+        assert_eq!(state.applied.desired_key(), Some(first_key.as_str()));
+        assert_eq!(state.last_desired_world_key.as_deref(), Some(newer_key.as_str()));
+        let correction = state
+            .pending
+            .as_ref()
+            .expect("the 3,333 desired world emits a correction");
+        assert_eq!(correction.desired_key.as_deref(), Some(newer_key.as_str()));
+        assert_eq!(
+            leaf_pairs(&correction.applied_after_current, "c1"),
+            (pair(3_333, 3_333), pair(2_000, 3_333))
+        );
+        assert_correction_converges(&artifact.path, &mut state, &activity, &mut cache);
+    }
+
+    #[test]
+    fn ack_silence_late_adopt_uses_the_pending_identity_across_peer_cap_churn() {
+        let _reservations_guard = PeerReservationsTestGuard::new();
+        let _ack_timeout = AckTimeoutOverride::milliseconds(1);
+        let _segment_lock = TestSegmentLock::create([56u8; 16]);
+        let segment = SeamSegment::attach(SEGMENT_NAME).expect("attach test segment");
+        let world = local_world();
+        let initial_key = translate::content_key(&world);
+        let mut state = super::test_fixtures::broker_state(Some(segment), world.clone());
+        let artifact = TempArtifact::write(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        let pending_first = state
+            .pending
+            .as_ref()
+            .expect("the first peer's cap change emits a pending publish");
+        let first_generation = pending_first.generation.clone();
+        let first_key = pending_first
+            .desired_key
+            .clone()
+            .expect("pending carries the capped frame key");
+        let pending_world = pending_first.applied_after_current.clone();
+        assert_eq!(
+            leaf_pairs(&pending_world, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000))
+        );
+        assert_eq!(
+            translate::content_key(&pending_world),
+            first_key,
+            "the pending attempt's captured key identifies its capped world"
+        );
+        assert_eq!(pending_world.generation, first_generation);
+
+        // A second peer joins while the first publish is pending: the live
+        // desired world (and its key) moves to the 3,333 cap.
+        activate_rows(
+            &activity,
+            peer("192.0.2.11"),
+            2,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let base_arc = state
+            .artifact_cache
+            .as_ref()
+            .map(|(_, _, cached)| Arc::clone(cached))
+            .expect("artifact cache populated");
+        let newer = cache.resolve(base_arc, Some(&activity), Instant::now());
+        let newer_key = newer.content_key().to_string();
+        let newer_world = newer.tx().clone();
+        assert_ne!(newer_key, first_key);
+        assert_eq!(
+            leaf_pairs(&newer_world, "c1"),
+            (pair(3_333, 3_333), pair(2_000, 3_333))
+        );
+
+        // First late-adopt probe: a report matching only the NEWER live world
+        // must be rejected; the pending attempt stays fail-closed.
+        let dir = TempSocketDir::new("ack-silence-peer-churn");
+        let newer_report = state_report(&newer_world, &newer_key, &newer_key, &["c1"]);
+        let pending_report = state_report(&pending_world, &first_key, &first_key, &["c1"]);
+        let (socket, feeder) = state_socket_seq(
+            dir.path(),
+            vec![
+                analytics_ipc::StateReply::Report(newer_report),
+                analytics_ipc::StateReply::Report(pending_report),
+            ],
+        );
+        state.socket_path = Some(socket);
+        state.report_reread_at = Some(Instant::now() + REPORT_REREAD_PERIOD);
+        state
+            .pending
+            .as_mut()
+            .expect("first publish pending")
+            .ack_timeouts = ACK_SILENCE_MAX_TIMEOUTS - 1;
+
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        assert!(
+            state.pending.is_some(),
+            "a report matching only the newer world must not resolve the pending attempt"
+        );
+        assert_eq!(
+            state.applied.key(),
+            Some(initial_key.as_str()),
+            "the rejected late report did not adopt the newer world"
+        );
+        assert!(state.terminal_fence.is_none());
+        assert_eq!(
+            state.last_desired_world_key.as_deref(),
+            Some(newer_key.as_str())
+        );
+
+        // Second late-adopt probe: the report proving the PENDING attempt's
+        // captured identity resolves it despite live desired churn.
+        state
+            .pending
+            .as_mut()
+            .expect("pending retained after rejected report")
+            .ack_timeouts = ACK_SILENCE_MAX_TIMEOUTS - 1;
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        assert_eq!(
+            state.applied.key(),
+            Some(first_key.as_str()),
+            "the pending attempt's reported world was adopted late"
+        );
+        assert_eq!(state.applied.desired_key(), Some(first_key.as_str()));
+        assert!(!state.applied.diverged());
+        assert!(state.terminal_fence.is_none());
+        assert_eq!(
+            state.last_desired_world_key.as_deref(),
+            Some(newer_key.as_str())
+        );
+        let applied_tx = state.applied.tx().expect("applied base after late adopt");
+        assert_eq!(
+            leaf_pairs(applied_tx, "c1"),
+            (pair(4_000, 5_000), pair(2_000, 5_000)),
+            "late adopt installed the pending attempt's world"
+        );
+        feeder.join().expect("late-adopt feeder joined");
+
+        // The same step emits the correction for the newer peer cap; ACKing it
+        // converges without a redundant follow-up publish.
+        let correction = state
+            .pending
+            .as_ref()
+            .expect("the 3,333 desired world emits a correction after late adopt");
+        assert_eq!(correction.desired_key.as_deref(), Some(newer_key.as_str()));
+        assert_eq!(
+            leaf_pairs(&correction.applied_after_current, "c1"),
+            (pair(3_333, 3_333), pair(2_000, 3_333))
+        );
+        state.socket_path = None;
+        assert_correction_converges(&artifact.path, &mut state, &activity, &mut cache);
+    }
+
+    #[test]
+    fn effective_world_carries_expected_reserved_map_and_cache_hit_reuses_it() {
+        let _guard = PeerReservationsTestGuard::new();
+        let world = local_world();
+        let base = cached_base(&world);
+        let activity = PeerActivity::new();
+        let now = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            now,
+        );
+        let mut cache = EffectiveCache::default();
+        let before = peer_reservations_snapshot_for_test();
+        let effective = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        let reservations = effective
+            .reservations()
+            .expect("peer-active effective world carries reservations");
+        assert_eq!(reservations.lookup("c1"), DownUpOrder::new(5_000, 5_000));
+        assert_eq!(reservations.lookup("missing"), DownUpOrder::zeroed());
+        let after = peer_reservations_snapshot_for_test();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "resolution (including the preliminary attach path) must not publish the snapshot"
+        );
+        assert_eq!(peer_reserved_kbps("c1"), DownUpOrder::zeroed());
+
+        let hit = cache.resolve(Arc::clone(&base), Some(&activity), now);
+        assert!(Arc::ptr_eq(&effective, &hit));
+        assert!(Arc::ptr_eq(
+            reservations,
+            hit.reservations()
+                .expect("cached effective world keeps its reservations")
+        ));
+    }
+
+    #[test]
+    fn step_publishes_peer_reservations_and_cache_hit_skips_redundant_store() {
+        let _guard = PeerReservationsTestGuard::new();
+        let world = local_world();
+        let mut state = super::test_fixtures::broker_state(None, world.clone());
+        let artifact = TempArtifact::write(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        assert_eq!(peer_reserved_kbps("c1"), DownUpOrder::new(5_000, 5_000));
+        assert_eq!(peer_reserved_kbps("missing"), DownUpOrder::zeroed());
+
+        let before = peer_reservations_snapshot_for_test();
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        let after = peer_reservations_snapshot_for_test();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "a cache hit must not store the reservation snapshot again"
+        );
+        assert_eq!(peer_reserved_kbps("c1"), DownUpOrder::new(5_000, 5_000));
+
+        assert!(activity.maintain(t0 + crate::peer_coordination::allocation::ACTIVITY_HOLD));
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        assert_eq!(
+            peer_reserved_kbps("c1"),
+            DownUpOrder::zeroed(),
+            "expired peer activity publishes an empty reservation map"
+        );
+    }
+
+    #[test]
+    fn unavailable_desired_clears_after_stale_attach_resolution() {
+        let _guard = PeerReservationsTestGuard::new();
+        let world = local_world();
+        let mut state = super::test_fixtures::broker_state(None, world.clone());
+        let artifact = TempArtifact::write(&world);
+        let activity = PeerActivity::new();
+        let t0 = Instant::now();
+        activate_rows(
+            &activity,
+            peer("192.0.2.10"),
+            1,
+            vec![row("c1", 10_000, 10_000)],
+            t0,
+        );
+        let mut cache = EffectiveCache::default();
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        assert_eq!(peer_reserved_kbps("c1"), DownUpOrder::new(5_000, 5_000));
+        assert!(state.artifact_cache.is_some());
+
+        std::fs::remove_file(&artifact.path).expect("remove artifact for unavailable step");
+        step_with_activity(&artifact.path, &mut state, Some(&activity), &mut cache);
+        assert_eq!(peer_reserved_kbps("c1"), DownUpOrder::zeroed());
+        let snapshot = peer_reservations_snapshot_for_test();
+        assert!(
+            (*snapshot).is_none(),
+            "an unavailable desired effective world clears the published snapshot"
+        );
+    }
+
+    #[test]
+    fn disabled_peer_coordination_publishes_and_allocates_no_reservations() {
+        let _guard = PeerReservationsTestGuard::new();
+        let world = local_world();
+        let base = cached_base(&world);
+        let now = Instant::now();
+        let mut cache = EffectiveCache::default();
+        let effective = cache.resolve(Arc::clone(&base), None, now);
+        assert!(effective.capped.is_none());
+        assert!(
+            effective.reservations().is_none(),
+            "disabled effective worlds allocate no reservation map"
+        );
+
+        let mut state = super::test_fixtures::broker_state(None, world.clone());
+        let artifact = TempArtifact::write(&world);
+        let before = peer_reservations_snapshot_for_test();
+        step_with_activity(&artifact.path, &mut state, None, &mut cache);
+        let after = peer_reservations_snapshot_for_test();
+        assert!(
+            Arc::ptr_eq(&before, &after),
+            "a disabled step must not store the reservation snapshot"
+        );
+        assert_eq!(peer_reserved_kbps("c1"), DownUpOrder::zeroed());
     }
 }

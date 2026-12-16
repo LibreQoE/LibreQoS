@@ -37,7 +37,7 @@ from liblqos_python import is_lqosd_alive, validate_shaped_devices, \
     is_insight_enabled, scheduler_error, \
     overrides_circuit_adjustments_effective, \
     automatic_import_uisp, automatic_import_splynx, automatic_import_powercode, automatic_import_sonar, \
-    automatic_import_wispgate, automatic_import_netzur, automatic_import_visp, \
+    automatic_import_wispgate, automatic_import_netzur, automatic_import_ispbox, automatic_import_visp, \
     plan_top_level_cpu_bins, \
     plan_class_identities, \
     shaping_cpu_count

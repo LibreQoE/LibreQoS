@@ -64,6 +64,20 @@ pub struct SupportTicket {
 
 pub const MAX_DECOMPRESSED_WS_MSG_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
 
+/// Lenient CBOR decode for the additive Welcome `protocol` field: only a
+/// checked unsigned integer in `u8` range is `Some`; omitted, null, text, or
+/// out-of-range values decode as `None` without failing the whole Welcome.
+fn deserialize_lenient_protocol<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_cbor::Value::deserialize(deserializer)?;
+    Ok(match value {
+        serde_cbor::Value::Integer(value) => u8::try_from(value).ok(),
+        _ => None,
+    })
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub enum WsMessage {
     // Messages FROM the Shaper
@@ -131,6 +145,11 @@ pub enum WsMessage {
         valid: bool,
         license_state: i32,
         expiration_date: i64,
+        /// Server-advertised ingest wire protocol (`Some(3)` for protocol v3).
+        /// Old servers omit the field, so absence or a malformed value decodes
+        /// as `None` (sticky v2). `Some(3)` enables every populated family.
+        #[serde(default, deserialize_with = "deserialize_lenient_protocol")]
+        protocol: Option<u8>,
     },
     InsightPublicKey {
         public_key: Vec<u8>,
@@ -448,26 +467,29 @@ mod tests {
         }
     }
 
-    /// The decoded CBOR field map of a License message: variant name checked,
-    /// keys flattened to strings so the wire names can be pinned exactly.
-    fn license_cbor_fields(message: &WsMessage) -> Vec<(String, serde_cbor::Value)> {
-        let (_, _, compressed) = message
-            .to_bytes()
-            .expect("license message should serialize for a CBOR field test");
-        let raw = miniz_oxide::inflate::decompress_to_vec(&compressed)
-            .expect("license message should decompress for a CBOR field test");
+    /// The decoded CBOR field map of one `WsMessage` variant: variant name
+    /// checked, keys flattened to strings so the wire names can be pinned
+    /// exactly.
+    fn enum_cbor_fields(
+        message: &WsMessage,
+        expected_variant: &str,
+    ) -> Vec<(String, serde_cbor::Value)> {
+        let raw = serde_cbor::to_vec(message).expect("message should encode to CBOR");
         let value: serde_cbor::Value =
-            serde_cbor::from_slice(&raw).expect("license message should be CBOR");
+            serde_cbor::from_slice(&raw).expect("message should be CBOR");
         let serde_cbor::Value::Map(outer) = value else {
-            panic!("the License enum must encode as a CBOR map");
+            panic!("the enum must encode as a CBOR map");
         };
         let mut outer = outer.into_iter();
         let (serde_cbor::Value::Text(variant), serde_cbor::Value::Map(fields)) =
             outer.next().expect("the enum map must carry one variant")
         else {
-            panic!("the License variant must encode as a CBOR map");
+            panic!("the variant must encode as a CBOR map");
         };
-        assert_eq!(variant, "License", "the wire variant name is load-bearing");
+        assert_eq!(
+            variant, expected_variant,
+            "the wire variant name is load-bearing"
+        );
         assert!(
             outer.next().is_none(),
             "the enum map must carry exactly one variant"
@@ -479,6 +501,10 @@ mod tests {
                 other => panic!("CBOR map keys must be text, got {other:?}"),
             })
             .collect()
+    }
+
+    fn license_cbor_fields(message: &WsMessage) -> Vec<(String, serde_cbor::Value)> {
+        enum_cbor_fields(message, "License")
     }
 
     #[test]
@@ -525,6 +551,200 @@ mod tests {
         assert!(
             matches!(value_of("provenance"), Some(serde_cbor::Value::Null)),
             "an absent provenance is a present key with a null value"
+        );
+    }
+
+    /// A Welcome from a pre-v3 server carries no optional keys.
+    #[derive(Serialize)]
+    enum LegacyWelcome {
+        Welcome {
+            valid: bool,
+            license_state: i32,
+            expiration_date: i64,
+        },
+    }
+
+    #[test]
+    fn protocol_only_welcome_round_trips_and_omits_features_on_wire() {
+        let message = WsMessage::Welcome {
+            valid: true,
+            license_state: 5,
+            expiration_date: 1_800_000_000,
+            protocol: Some(3),
+        };
+        let mut names = enum_cbor_fields(&message, "Welcome")
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(
+            names,
+            ["expiration_date", "license_state", "protocol", "valid"],
+            "Welcome must carry protocol and omit the removed features key"
+        );
+        let (_, _, bytes) = message
+            .to_bytes()
+            .expect("Welcome should serialize for round-trip test");
+        match WsMessage::from_bytes(&bytes).expect("protocol-only Welcome should decode") {
+            WsMessage::Welcome {
+                valid,
+                license_state,
+                expiration_date,
+                protocol,
+            } => {
+                assert!(valid);
+                assert_eq!(license_state, 5);
+                assert_eq!(expiration_date, 1_800_000_000);
+                assert_eq!(protocol, Some(3));
+            }
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn legacy_welcome_without_protocol_decodes_to_none() {
+        let legacy = LegacyWelcome::Welcome {
+            valid: true,
+            license_state: 1,
+            expiration_date: 1_700_000_000,
+        };
+        let raw_bytes =
+            serde_cbor::to_vec(&legacy).expect("legacy Welcome should encode to CBOR");
+        let bytes = miniz_oxide::deflate::compress_to_vec(&raw_bytes, 1);
+
+        match WsMessage::from_bytes(&bytes)
+            .expect("legacy Welcome should decode with protocol defaulted")
+        {
+            WsMessage::Welcome {
+                valid,
+                license_state,
+                expiration_date,
+                protocol,
+            } => {
+                assert!(valid);
+                assert_eq!(license_state, 1);
+                assert_eq!(expiration_date, 1_700_000_000);
+                assert_eq!(protocol, None);
+            }
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    fn welcome_base_fields() -> std::collections::BTreeMap<serde_cbor::Value, serde_cbor::Value> {
+        use serde_cbor::Value;
+        std::collections::BTreeMap::from([
+            (Value::Text("valid".to_string()), Value::Bool(true)),
+            (Value::Text("license_state".to_string()), Value::Integer(5)),
+            (
+                Value::Text("expiration_date".to_string()),
+                Value::Integer(1_800_000_000),
+            ),
+        ])
+    }
+
+    fn compressed_welcome_map(
+        fields: std::collections::BTreeMap<serde_cbor::Value, serde_cbor::Value>,
+    ) -> Vec<u8> {
+        use serde_cbor::Value;
+        let outer = Value::Map(std::collections::BTreeMap::from([(
+            Value::Text("Welcome".to_string()),
+            Value::Map(fields),
+        )]));
+        let raw_bytes = serde_cbor::to_vec(&outer).expect("Welcome map encodes");
+        miniz_oxide::deflate::compress_to_vec(&raw_bytes, 1)
+    }
+
+    fn decode_welcome_protocol(
+        protocol: Option<serde_cbor::Value>,
+        legacy_features: Option<serde_cbor::Value>,
+    ) -> Option<u8> {
+        use serde_cbor::Value;
+        let mut fields = welcome_base_fields();
+        if let Some(protocol) = protocol {
+            fields.insert(Value::Text("protocol".to_string()), protocol);
+        }
+        if let Some(features) = legacy_features {
+            fields.insert(Value::Text("features".to_string()), features);
+        }
+        match WsMessage::from_bytes(&compressed_welcome_map(fields))
+            .expect("lenient Welcome map decodes")
+        {
+            WsMessage::Welcome { protocol, .. } => protocol,
+            other => panic!("unexpected decoded message: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn welcome_lenient_protocol_decodes_through_actual_cbor_maps() {
+        use serde_cbor::Value;
+        let cases: Vec<(Option<Value>, Option<u8>)> = vec![
+            (None, None),
+            (Some(Value::Null), None),
+            (Some(Value::Text("3".to_string())), None),
+            (Some(Value::Integer(-1)), None),
+            (Some(Value::Integer(256)), None),
+            (Some(Value::Integer(3)), Some(3)),
+            (Some(Value::Integer(0)), Some(0)),
+        ];
+        for (protocol, expected) in cases {
+            assert_eq!(
+                decode_welcome_protocol(protocol.clone(), None),
+                expected,
+                "protocol={protocol:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_only_and_legacy_features_welcome_both_enable_v3() {
+        use serde_cbor::Value;
+        for legacy_features in [
+            None,
+            Some(Value::Integer(0)),
+            Some(Value::Text("ignored".to_string())),
+            Some(Value::Integer(0xdead_beef_cafe_f0ff_i128)),
+        ] {
+            assert_eq!(
+                decode_welcome_protocol(Some(Value::Integer(3)), legacy_features.clone()),
+                Some(3),
+                "legacy features {legacy_features:?} must not gate protocol v3"
+            );
+        }
+    }
+
+    #[test]
+    fn welcome_malformed_required_fields_still_fail() {
+        use serde_cbor::Value;
+        let mut missing_license_state = welcome_base_fields();
+        missing_license_state.remove(&Value::Text("license_state".to_string()));
+        assert!(
+            WsMessage::from_bytes(&compressed_welcome_map(missing_license_state)).is_err(),
+            "missing required license_state must still fail"
+        );
+
+        let mut wrong_valid_type = welcome_base_fields();
+        wrong_valid_type.insert(
+            Value::Text("valid".to_string()),
+            Value::Text("yes".to_string()),
+        );
+        assert!(
+            WsMessage::from_bytes(&compressed_welcome_map(wrong_valid_type)).is_err(),
+            "wrong-type required valid must still fail"
+        );
+
+        let mut malformed_optional_with_missing_required = welcome_base_fields();
+        malformed_optional_with_missing_required
+            .remove(&Value::Text("expiration_date".to_string()));
+        malformed_optional_with_missing_required
+            .insert(Value::Text("protocol".to_string()), Value::Text("3".to_string()));
+        malformed_optional_with_missing_required
+            .insert(Value::Text("features".to_string()), Value::Integer(-5));
+        assert!(
+            WsMessage::from_bytes(&compressed_welcome_map(
+                malformed_optional_with_missing_required
+            ))
+            .is_err(),
+            "lenient optional fields must not hide a missing required field"
         );
     }
 }

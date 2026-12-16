@@ -113,6 +113,12 @@ api_key = ""
 api_url = ""
 timeout_secs = 60
 
+[ispbox_integration]
+enable_ispbox = false
+api_key = ""
+api_url = ""
+timeout_secs = 60
+
 [visp_integration]
 enable_visp = false
 client_id = ""

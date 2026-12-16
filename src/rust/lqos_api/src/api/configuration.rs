@@ -6,10 +6,51 @@ use lqos_config::Config;
 fn redacted_api_credentials(mut config: Config) -> Config {
     config.local_api.bearer_token = None;
     config.long_term_stats.license_key = None;
+    config.peer_coordination.shared_key.clear();
     for key in &mut config.local_api.keys {
         key.token_sha256.clear();
     }
     config
+}
+
+/// Returns the 1-based line and column for a byte offset into `text`.
+fn line_column_at(text: &str, byte_offset: usize) -> (usize, usize) {
+    let mut line = 1usize;
+    let mut column = 1usize;
+    for (index, ch) in text.char_indices() {
+        if index >= byte_offset {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
+        }
+    }
+    (line, column)
+}
+
+/// Builds a TOML parse error that reports only line and column, never the raw
+/// config text that the `toml` crate would echo.
+fn toml_parse_error(body: &str, error: &toml::de::Error) -> String {
+    match error.span() {
+        Some(span) => {
+            let (line, column) = line_column_at(body, span.start);
+            format!("Unable to parse TOML configuration at line {line}, column {column}")
+        }
+        None => "Unable to parse TOML configuration".to_string(),
+    }
+}
+
+/// Builds a JSON parse error that reports only line and column, never the raw
+/// config text that serde errors can echo in type-mismatch messages.
+fn json_parse_error(error: &serde_json::Error) -> String {
+    format!(
+        "Unable to parse JSON configuration at line {}, column {}",
+        error.line(),
+        error.column()
+    )
 }
 
 fn load_current_config() -> Result<Config, (StatusCode, String)> {
@@ -138,10 +179,10 @@ pub async fn get_config_hash() -> Result<String, (StatusCode, String)> {
     request_body = String,
 )]
 pub async fn write_config_toml(body: String) -> Result<StatusCode, (StatusCode, String)> {
-    let proposed: Config = toml::from_str(&body).map_err(|e| {
+    let proposed: Config = toml::from_str(&body).map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Unable to parse TOML. {e:?}"),
+            toml_parse_error(&body, &error),
         )
     })?;
     persist_config_preserving_local_api(proposed).await?;
@@ -166,15 +207,20 @@ pub async fn write_config_toml(body: String) -> Result<StatusCode, (StatusCode, 
     ),
     request_body = String,
 )]
-pub async fn write_config_json(config: Json<Config>) -> Result<StatusCode, (StatusCode, String)> {
-    persist_config_preserving_local_api(config.0).await?;
+pub async fn write_config_json(body: String) -> Result<StatusCode, (StatusCode, String)> {
+    let proposed: Config = serde_json::from_str(&body)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, json_parse_error(&error)))?;
+    persist_config_preserving_local_api(proposed).await?;
     Ok(StatusCode::OK)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::redacted_api_credentials;
+    use super::{redacted_api_credentials, write_config_json, write_config_toml};
+    use axum::http::StatusCode;
     use lqos_config::{Config, LocalApiKeyConfig};
+
+    const SHARED_KEY: &str = "0123456789abcdef0123456789abcdef";
 
     fn config_with_local_credentials() -> Config {
         let mut config = Config::default();
@@ -201,5 +247,53 @@ mod tests {
         assert!(!serialized.contains("legacy-secret"));
         assert!(!serialized.contains("license-secret"));
         assert!(!serialized.contains(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn configuration_reads_redact_peer_coordination_shared_key() {
+        let mut config = Config::default();
+        config.peer_coordination.enabled = true;
+        config.peer_coordination.shared_key = SHARED_KEY.to_string();
+        config.peer_coordination.peers = vec!["192.0.2.10".parse().expect("peer")];
+
+        let redacted = redacted_api_credentials(config);
+        assert!(redacted.peer_coordination.shared_key.is_empty());
+        assert!(redacted.peer_coordination.enabled);
+        let json =
+            serde_json::to_string(&redacted).expect("redacted config should serialize as JSON");
+        let toml = toml::to_string(&redacted).expect("redacted config should serialize as TOML");
+        assert!(
+            !json.contains(SHARED_KEY),
+            "shared key leaked in JSON output"
+        );
+        assert!(
+            !toml.contains(SHARED_KEY),
+            "shared key leaked in TOML output"
+        );
+    }
+
+    #[tokio::test]
+    async fn config_write_parse_errors_do_not_echo_raw_input() {
+        let bad_toml = format!("[peer_coordination]\nshared_key = \"{SHARED_KEY}\n");
+        let (status, message) = write_config_toml(bad_toml)
+            .await
+            .expect_err("malformed TOML must fail");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !message.contains(SHARED_KEY),
+            "TOML parse error leaked config input: {message}"
+        );
+        assert!(message.contains("TOML") && message.contains("line "), "{message}");
+
+        let bad_json = format!("{{\"peer_coordination\":{{\"port\":\"{SHARED_KEY}\"}}}}");
+        let (status, message) = write_config_json(bad_json)
+            .await
+            .expect_err("malformed JSON must fail");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !message.contains(SHARED_KEY),
+            "JSON parse error leaked config input: {message}"
+        );
+        assert!(message.contains("JSON") && message.contains("line "), "{message}");
     }
 }

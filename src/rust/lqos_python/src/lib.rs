@@ -962,6 +962,9 @@ fn liblqos_python(m: &Bound<'_, PyModule>) -> PyResult<()> {    ensure_rustls_cr
     m.add_function(wrap_pyfunction!(netzur_api_key, m)?)?;
     m.add_function(wrap_pyfunction!(netzur_api_url, m)?)?;
     m.add_function(wrap_pyfunction!(netzur_api_timeout, m)?)?;
+    m.add_function(wrap_pyfunction!(ispbox_api_key, m)?)?;
+    m.add_function(wrap_pyfunction!(ispbox_api_url, m)?)?;
+    m.add_function(wrap_pyfunction!(ispbox_timeout_secs, m)?)?;
     m.add_function(wrap_pyfunction!(visp_client_id, m)?)?;
     m.add_function(wrap_pyfunction!(visp_client_secret, m)?)?;
     m.add_function(wrap_pyfunction!(visp_username, m)?)?;
@@ -976,6 +979,7 @@ fn liblqos_python(m: &Bound<'_, PyModule>) -> PyResult<()> {    ensure_rustls_cr
     m.add_function(wrap_pyfunction!(automatic_import_uisp, m)?)?;
     m.add_function(wrap_pyfunction!(automatic_import_splynx, m)?)?;
     m.add_function(wrap_pyfunction!(automatic_import_netzur, m)?)?;
+    m.add_function(wrap_pyfunction!(automatic_import_ispbox, m)?)?;
     m.add_function(wrap_pyfunction!(automatic_import_visp, m)?)?;
     m.add_function(wrap_pyfunction!(queue_refresh_interval_mins, m)?)?;
     m.add_function(wrap_pyfunction!(automatic_import_powercode, m)?)?;
@@ -2359,6 +2363,36 @@ fn netzur_api_timeout() -> PyResult<u64> {
 }
 
 #[pyfunction]
+fn ispbox_api_key() -> PyResult<String> {
+    let config = lqos_config::load_config().unwrap();
+    Ok(config
+        .ispbox_integration
+        .as_ref()
+        .map(|cfg| cfg.api_key.clone())
+        .unwrap_or_default())
+}
+
+#[pyfunction]
+fn ispbox_api_url() -> PyResult<String> {
+    let config = lqos_config::load_config().unwrap();
+    Ok(config
+        .ispbox_integration
+        .as_ref()
+        .map(|cfg| cfg.api_url.clone())
+        .unwrap_or_default())
+}
+
+#[pyfunction]
+fn ispbox_timeout_secs() -> PyResult<u64> {
+    let config = lqos_config::load_config().unwrap();
+    Ok(config
+        .ispbox_integration
+        .as_ref()
+        .map(|cfg| cfg.timeout_secs)
+        .unwrap_or(60))
+}
+
+#[pyfunction]
 fn visp_client_id() -> PyResult<String> {
     let config = lqos_config::load_config().unwrap();
     Ok(config
@@ -2509,6 +2543,14 @@ fn automatic_import_netzur() -> PyResult<bool> {
     Ok(topology_source_selects(
         loaded_topology_source(),
         lqos_config::TopologySource::Netzur,
+    ))
+}
+
+#[pyfunction]
+fn automatic_import_ispbox() -> PyResult<bool> {
+    Ok(topology_source_selects(
+        loaded_topology_source(),
+        lqos_config::TopologySource::Ispbox,
     ))
 }
 
@@ -3794,6 +3836,7 @@ mod tests {
             (TopologySource::Uisp, TopologySource::Uisp),
             (TopologySource::Splynx, TopologySource::Splynx),
             (TopologySource::Netzur, TopologySource::Netzur),
+            (TopologySource::Ispbox, TopologySource::Ispbox),
             (TopologySource::Visp, TopologySource::Visp),
             (TopologySource::Sonar, TopologySource::Sonar),
             (TopologySource::Powercode, TopologySource::Powercode),

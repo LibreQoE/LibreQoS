@@ -91,9 +91,21 @@ pub struct NetzurSecretState {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct IspboxSecretState {
+    #[serde(default)]
+    pub api_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PowercodeSecretState {
     #[serde(default)]
     pub powercode_api_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerCoordinationSecretState {
+    #[serde(default)]
+    pub shared_key: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -115,7 +127,11 @@ pub struct ConfigSecretState {
     #[serde(default)]
     pub netzur_integration: NetzurSecretState,
     #[serde(default)]
+    pub ispbox_integration: IspboxSecretState,
+    #[serde(default)]
     pub powercode_integration: PowercodeSecretState,
+    #[serde(default)]
+    pub peer_coordination: PeerCoordinationSecretState,
     #[serde(default)]
     pub local_api: LocalApiSecretState,
     #[serde(default)]
@@ -185,9 +201,21 @@ pub struct NetzurSecretClearRequest {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct IspboxSecretClearRequest {
+    #[serde(default)]
+    pub api_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct PowercodeSecretClearRequest {
     #[serde(default)]
     pub powercode_api_key: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct PeerCoordinationSecretClearRequest {
+    #[serde(default)]
+    pub shared_key: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -203,7 +231,11 @@ pub struct ConfigSecretClearRequest {
     #[serde(default)]
     pub netzur_integration: NetzurSecretClearRequest,
     #[serde(default)]
+    pub ispbox_integration: IspboxSecretClearRequest,
+    #[serde(default)]
     pub powercode_integration: PowercodeSecretClearRequest,
+    #[serde(default)]
+    pub peer_coordination: PeerCoordinationSecretClearRequest,
     #[serde(default)]
     pub wispgate_integration: WispGateSecretClearRequest,
     #[serde(default)]
@@ -472,6 +504,8 @@ fn redact_config_secrets(config: &mut Config) -> ConfigSecretState {
         redact_string_secret(&mut config.ap_polling.v3_priv_pass);
     secret_state.powercode_integration.powercode_api_key =
         redact_string_secret(&mut config.powercode_integration.powercode_api_key);
+    secret_state.peer_coordination.shared_key =
+        redact_string_secret(&mut config.peer_coordination.shared_key);
     secret_state.local_api.bearer_token =
         redact_optional_string_secret(&mut config.local_api.bearer_token);
     for key in &mut config.local_api.keys {
@@ -480,6 +514,10 @@ fn redact_config_secrets(config: &mut Config) -> ConfigSecretState {
 
     if let Some(netzur) = config.netzur_integration.as_mut() {
         secret_state.netzur_integration.api_key = redact_string_secret(&mut netzur.api_key);
+    }
+
+    if let Some(ispbox) = config.ispbox_integration.as_mut() {
+        secret_state.ispbox_integration.api_key = redact_string_secret(&mut ispbox.api_key);
     }
 
     if let Some(visp) = config.visp_integration.as_mut() {
@@ -560,6 +598,11 @@ fn apply_secret_updates(
         clear_secrets.powercode_integration.powercode_api_key,
     );
     merge_string_secret(
+        &mut incoming.peer_coordination.shared_key,
+        &existing.peer_coordination.shared_key,
+        clear_secrets.peer_coordination.shared_key,
+    );
+    merge_string_secret(
         &mut incoming.sonar_integration.snmp_community,
         &existing.sonar_integration.snmp_community,
         clear_secrets.sonar_integration.snmp_community,
@@ -588,6 +631,18 @@ fn apply_secret_updates(
                 &mut incoming_section.wispgate_api_token,
                 existing_section.map_or("", |section| section.wispgate_api_token.as_str()),
                 wispgate_clear,
+            );
+        },
+    );
+    let ispbox_clear = clear_secrets.ispbox_integration.api_key;
+    merge_optional_section_secrets(
+        existing.ispbox_integration.as_ref(),
+        &mut incoming.ispbox_integration,
+        |incoming_section, existing_section| {
+            merge_string_secret(
+                &mut incoming_section.api_key,
+                existing_section.map_or("", |section| section.api_key.as_str()),
+                ispbox_clear,
             );
         },
     );
@@ -1334,6 +1389,9 @@ pub async fn update_lqosd_config_data(
     let existing =
         lqos_config::load_config().map_err(|_| "Unable to load the current config".to_string())?;
     apply_secret_updates(existing.as_ref(), &mut config, &clear_secrets);
+    // Validate the merged config so blank-preserve and explicit-clear semantics
+    // are applied before the enabled-section checks run.
+    config.validate()?;
     super::local_api_keys::persist_config(config).await
 }
 
@@ -1612,9 +1670,10 @@ C 02  Network controller\n\
 #[cfg(test)]
 mod tests {
     use super::{
-        CobrandUploadValidationError, ConfigSecretClearRequest, apply_secret_updates, cobrand_path,
-        network_json_data, persist_cobrand_png, redact_config_secrets, update_lqosd_config_data,
-        upload_cobrand, validate_cobrand_upload, validate_network_json,
+        CobrandUploadValidationError, ConfigSecretClearRequest, ConfigSecretState,
+        apply_secret_updates, cobrand_path, network_json_data, persist_cobrand_png,
+        redact_config_secrets, update_lqosd_config_data, upload_cobrand, validate_cobrand_upload,
+        validate_network_json,
     };
     use crate::node_manager::auth::LoginResult;
     use crate::test_support::runtime_config_test_lock;
@@ -1943,6 +2002,11 @@ mod tests {
             wispgate.wispgate_api_token = "wispgate-token".to_string();
             wispgate.wispgate_api_url = "https://wispgate.example".to_string();
         }
+        existing.ispbox_integration = Some(Default::default());
+        if let Some(ispbox) = existing.ispbox_integration.as_mut() {
+            ispbox.api_key = "ispbox-key".to_string();
+            ispbox.api_url = "https://example.ispbox.net/api/v1/libreqos".to_string();
+        }
         existing.influxdb = Some(Default::default());
         if let Some(influx) = existing.influxdb.as_mut() {
             influx.token = "influx-token".to_string();
@@ -1955,6 +2019,7 @@ mod tests {
         assert!(state.ap_polling.v3_auth_pass);
         assert!(state.ap_polling.v3_priv_pass);
         assert!(state.wispgate_integration.wispgate_api_token);
+        assert!(state.ispbox_integration.api_key);
         assert!(state.influxdb.token);
         let rendered = serde_json::to_string(&view).expect("config serializes");
         for secret in [
@@ -1963,6 +2028,7 @@ mod tests {
             "auth-pass",
             "priv-pass",
             "wispgate-token",
+            "ispbox-key",
             "influx-token",
         ] {
             assert!(!rendered.contains(secret), "{secret} reached the view");
@@ -1980,6 +2046,10 @@ mod tests {
             Some("wispgate-token")
         );
         assert_eq!(
+            saved.ispbox_integration.as_ref().map(|i| i.api_key.as_str()),
+            Some("ispbox-key")
+        );
+        assert_eq!(
             saved.influxdb.as_ref().map(|i| i.token.as_str()),
             Some("influx-token")
         );
@@ -1987,9 +2057,11 @@ mod tests {
         // A section the browser dropped keeps the stored one.
         let mut dropped = view.clone();
         dropped.wispgate_integration = None;
+        dropped.ispbox_integration = None;
         dropped.influxdb = None;
         apply_secret_updates(&existing, &mut dropped, &ConfigSecretClearRequest::default());
         assert_eq!(dropped.wispgate_integration, existing.wispgate_integration);
+        assert_eq!(dropped.ispbox_integration, existing.ispbox_integration);
         assert_eq!(dropped.influxdb, existing.influxdb);
 
         // Replace and clear still work.
@@ -1998,6 +2070,7 @@ mod tests {
         let mut clear = ConfigSecretClearRequest::default();
         clear.ap_polling.v3_priv_pass = true;
         clear.wispgate_integration.wispgate_api_token = true;
+        clear.ispbox_integration.api_key = true;
         apply_secret_updates(&existing, &mut changed, &clear);
         assert_eq!(changed.ap_polling.community, "new-community");
         assert!(changed.ap_polling.v3_priv_pass.is_empty());
@@ -2006,6 +2079,146 @@ mod tests {
             changed.wispgate_integration.as_ref().map(|w| w.wispgate_api_token.as_str()),
             Some("")
         );
+        assert_eq!(
+            changed.ispbox_integration.as_ref().map(|i| i.api_key.as_str()),
+            Some("")
+        );
+    }
+
+    #[test]
+    fn peer_coordination_shared_key_is_redacted_preserved_replaced_and_cleared() {
+        let key = "p".repeat(32);
+        let mut existing = Config::default();
+        existing.peer_coordination.enabled = true;
+        existing.peer_coordination.shared_key = key.clone();
+        existing.peer_coordination.peers = vec!["192.0.2.10".parse().expect("peer")];
+
+        let mut view = existing.clone();
+        let state = redact_config_secrets(&mut view);
+        assert!(state.peer_coordination.shared_key);
+        assert!(view.peer_coordination.shared_key.is_empty());
+        assert!(view.peer_coordination.enabled);
+        assert_eq!(
+            view.peer_coordination.peers,
+            existing.peer_coordination.peers
+        );
+        let rendered = serde_json::to_string(&view).expect("view serializes");
+        assert!(!rendered.contains(&key), "shared key reached the view");
+        // The redacted view is still valid because the stored key is merged
+        // back before validation.
+        let mut preserved = view.clone();
+        apply_secret_updates(
+            &existing,
+            &mut preserved,
+            &ConfigSecretClearRequest::default(),
+        );
+        assert_eq!(preserved.peer_coordination.shared_key, key);
+        assert!(preserved.validate().is_ok());
+
+        let replacement = "r".repeat(32);
+        let mut replaced = view.clone();
+        replaced.peer_coordination.shared_key = replacement.clone();
+        apply_secret_updates(
+            &existing,
+            &mut replaced,
+            &ConfigSecretClearRequest::default(),
+        );
+        assert_eq!(replaced.peer_coordination.shared_key, replacement);
+
+        let mut clear = ConfigSecretClearRequest::default();
+        clear.peer_coordination.shared_key = true;
+        let mut cleared = view.clone();
+        apply_secret_updates(&existing, &mut cleared, &clear);
+        assert!(cleared.peer_coordination.shared_key.is_empty());
+        assert!(
+            cleared.validate().is_err(),
+            "clearing the key while enabled must fail validation"
+        );
+    }
+
+    #[test]
+    fn secret_clear_request_deserializes_peer_coordination_shared_key() {
+        let request: ConfigSecretClearRequest =
+            serde_json::from_str(r#"{"peer_coordination":{"shared_key":true}}"#)
+                .expect("secret clear request deserializes");
+        assert!(request.peer_coordination.shared_key);
+        assert!(!request.splynx_integration.api_key);
+        assert!(!request.uisp_integration.token);
+
+        let empty: ConfigSecretClearRequest =
+            serde_json::from_str("{}").expect("empty secret clear request defaults");
+        assert!(!empty.peer_coordination.shared_key);
+    }
+
+    #[test]
+    fn secret_state_serializes_peer_coordination_shared_key_path() {
+        let mut state = ConfigSecretState::default();
+        state.peer_coordination.shared_key = true;
+        state.uisp_integration.token = true;
+        state.local_api.bearer_token = true;
+
+        let payload = serde_json::to_value(&state).expect("secret state serializes");
+        assert_eq!(payload["peer_coordination"]["shared_key"], json!(true));
+        assert_eq!(payload["uisp_integration"]["token"], json!(true));
+        assert_eq!(payload["local_api"]["bearer_token"], json!(true));
+        for section in [
+            "splynx_integration",
+            "visp_integration",
+            "sonar_integration",
+            "netzur_integration",
+            "powercode_integration",
+            "wispgate_integration",
+            "ap_polling",
+            "influxdb",
+        ] {
+            assert!(
+                payload
+                    .get(section)
+                    .is_some_and(serde_json::Value::is_object),
+                "missing secret state section {section}: {payload}"
+            );
+        }
+
+        let legacy: ConfigSecretState =
+            serde_json::from_str(r#"{"local_api":{"bearer_token":true}}"#)
+                .expect("legacy secret state deserializes");
+        assert!(legacy.local_api.bearer_token);
+        assert!(!legacy.peer_coordination.shared_key);
+    }
+
+    #[tokio::test]
+    async fn update_config_data_refuses_clearing_peer_coordination_key_while_enabled() {
+        let context = RuntimeConfigTestContext::new();
+        let config_path = context.runtime_dir.join("lqos.conf");
+        let key = "p".repeat(32);
+        let raw = fs::read_to_string(&config_path).expect("read fixture config");
+        fs::write(
+            &config_path,
+            format!(
+                "{raw}\n[peer_coordination]\nenabled = true\nshared_key = \"{key}\"\npeers = [\"192.0.2.10\"]\n"
+            ),
+        )
+        .expect("write peer_coordination fixture");
+        lqos_config::clear_cached_config();
+
+        let mut incoming = (*lqos_config::load_config().expect("fixture config loads")).clone();
+        assert!(incoming.peer_coordination.enabled);
+        incoming.peer_coordination.shared_key.clear();
+        let mut clear = ConfigSecretClearRequest::default();
+        clear.peer_coordination.shared_key = true;
+
+        let error = update_lqosd_config_data(LoginResult::Admin, incoming, clear)
+            .await
+            .expect_err("clearing the key while enabled must fail the save");
+        assert!(
+            error.contains("peer_coordination.shared_key"),
+            "the refusal names the field: {error:?}"
+        );
+        let reloaded = Config::load_from_string(
+            &fs::read_to_string(&config_path).expect("read config after refusal"),
+        )
+        .expect("the stored config is untouched");
+        assert_eq!(reloaded.peer_coordination.shared_key, key);
     }
 
     #[test]

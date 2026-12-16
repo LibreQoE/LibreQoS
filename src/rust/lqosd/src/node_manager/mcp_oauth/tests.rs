@@ -3,7 +3,8 @@
 //! is built.
 
 use super::browser::{
-    check_request, escape_html, is_return_to_authorize, is_same_origin, normalize_client_id,
+    check_request, consent_form, escape_html, is_return_to_authorize, is_same_origin, login_form,
+    normalize_client_id,
 };
 use super::*;
 use axum::http::HeaderMap;
@@ -144,6 +145,63 @@ fn consent_requires_the_configured_origin() {
 fn interpolated_page_text_is_escaped() {
     assert_eq!(escape_html(r##"<b>&"'"##), "&lt;b&gt;&amp;&quot;&#39;");
     assert_eq!(escape_html("plain"), "plain");
+}
+
+async fn response_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+        .await
+        .expect("the page body reads");
+    String::from_utf8(bytes.to_vec()).expect("the page body is UTF-8")
+}
+
+/// Both browser pages disclose the suggestion tool: anonymous suggestions go to
+/// the Insight team, and account data remains read-only (no writes, no reads by
+/// the suggestion tool).
+#[test]
+fn rendered_login_and_consent_pages_disclose_suggestion_submission() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        let login = response_text(login_form(
+            "/oauth/mcp/authorize?client_id=hermes",
+            None,
+            StatusCode::OK,
+        ))
+        .await;
+        for expected in [
+            "read this node's current status",
+            "anonymous suggestions to the Insight team",
+            "cannot change shaping or configuration",
+            "no account data",
+        ] {
+            assert!(
+                login.contains(expected),
+                "the login form must disclose {expected:?}: {login}"
+            );
+        }
+
+        let consent = response_text(consent_form(
+            "hermes-mcp",
+            SCOPE,
+            TEST_REDIRECT,
+            "csrf-value",
+            "pending-value",
+        ))
+        .await;
+        for expected in [
+            "anonymous suggestions to the Insight team",
+            "read-only access",
+            "cannot change shaping or configuration",
+            "no account data",
+        ] {
+            assert!(
+                consent.contains(expected),
+                "the consent page must disclose {expected:?}: {consent}"
+            );
+        }
+    });
 }
 
 #[test]
